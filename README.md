@@ -22,3 +22,11 @@ Work in progress; nothing here is released yet.
 ## License
 
 Apache-2.0, see [LICENSE](LICENSE).
+
+## Checking
+
+From a checkout of the i3cm base (`i3cm-org/i3cm-base`):
+
+```sh
+node tools/typecat/typecat.mjs types --module /path/to/i3cm-tasks --out /tmp/catalog.json
+```
