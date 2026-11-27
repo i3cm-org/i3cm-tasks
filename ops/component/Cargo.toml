@@ -1,0 +1,16 @@
+[package]
+name = "tasks-ops"
+description = "WebAssembly component with the operations of the tasks module"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lib]
+crate-type = ["cdylib"]
+
+[dependencies]
+tasks-logic = { path = "../logic" }
+wit-bindgen = "0.63"
+serde_json = "1"
+chrono = { version = "0.4", default-features = false, features = ["std"] }

@@ -1,0 +1,11 @@
+[package]
+name = "tasks-logic"
+description = "Recurrence rules and order building for the tasks module, free of host bindings"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+serde_json = "1"
+chrono = { version = "0.4", default-features = false, features = ["std"] }
