@@ -38,6 +38,7 @@ export const overdue = aspect("overdue", {
 const deadlineNode = {
   attributes: { subject: "subject", due: "due", direction: "direction", reminderAt: "reminderAt",
     status: "status", basis: "basis" },
+  tabs: { assignees: { path: "assignees" }, concerns: { path: "concerns" } },
 };
 
 /** Deadline book: open weighted deadlines, by month of the task's due date. */
