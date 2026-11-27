@@ -2,12 +2,14 @@ import { aspect } from "@i3cm/lib";
 
 const taskNode = {
   attributes: { subject: "subject", status: "status", due: "due", deferredTo: "deferredTo",
-    followUpAt: "followUpAt", plannedAt: "plannedAt", waitingFor: "waitingFor", subtaskCount: "subtasks.count()" },
+    followUpAt: "followUpAt", plannedAt: "plannedAt", waitingFor: "waitingFor", escalatedAt: "escalatedAt",
+    subtaskCount: "subtasks.count()" },
   subNodes: { subtasks: { path: "subtasks", folder: true, dropType: "tasks:Task" } },
   tabs: {
     subtasks: { path: "subtasks", columns: { subject: "subject", status: "status", due: "due" } },
     assignees: { path: "assignees" },
     concerns: { path: "concerns" },
+    escalateTo: { path: "escalateTo" },
   },
 };
 
@@ -37,8 +39,8 @@ export const overdue = aspect("overdue", {
 
 const deadlineNode = {
   attributes: { subject: "subject", due: "due", direction: "direction", reminderAt: "reminderAt",
-    status: "status", basis: "basis" },
-  tabs: { assignees: { path: "assignees" }, concerns: { path: "concerns" } },
+    status: "status", basis: "basis", escalatedAt: "escalatedAt" },
+  tabs: { assignees: { path: "assignees" }, concerns: { path: "concerns" }, escalateTo: { path: "escalateTo" } },
 };
 
 /** Deadline book: open weighted deadlines, by month of the task's due date. */
@@ -68,5 +70,11 @@ export const followUps = aspect("followUps", {
 /** Projects: top-level tasks with subtasks, by status. */
 export const projects = aspect("projects", {
   entry: { type: "tasks:Task", groupBy: ["status"], where: "parent.empty() and subtasks.exists()" },
+  nodes: { "tasks:Task": taskNode },
+});
+
+/** Escalated: open tasks that were escalated, by day of escalation. */
+export const escalated = aspect("escalated", {
+  entry: { type: "tasks:Task", groupBy: ["escalatedAt.toString().substring(0, 10)"], where: "escalatedAt.exists() and status != 'done'" },
   nodes: { "tasks:Task": taskNode },
 });

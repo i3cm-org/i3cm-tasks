@@ -3,6 +3,7 @@
     <div><span data-label="status"></span>: <span data-attr="status"></span></div>
     <div><span data-label="due"></span>: <span data-attr="due"></span></div>
     <div><span data-label="subtaskCount"></span>: <span data-attr="subtaskCount"></span></div>
+    <base-action op="tasks/complete" params='{"id": "{id}"}'><span data-label="doneAction">Done</span></base-action>
   </div>
 </template>
 <template data-aspect="due" data-type="tasks:Task">
@@ -10,6 +11,7 @@
     <div><span data-label="status"></span>: <span data-attr="status"></span></div>
     <div><span data-label="due"></span>: <span data-attr="due"></span></div>
     <div><span data-label="subtaskCount"></span>: <span data-attr="subtaskCount"></span></div>
+    <base-action op="tasks/complete" params='{"id": "{id}"}'><span data-label="doneAction">Done</span></base-action>
   </div>
 </template>
 <template data-aspect="upcoming" data-type="tasks:Task">
@@ -17,6 +19,7 @@
     <div><span data-label="status"></span>: <span data-attr="status"></span></div>
     <div><span data-label="due"></span>: <span data-attr="due"></span></div>
     <div><span data-label="subtaskCount"></span>: <span data-attr="subtaskCount"></span></div>
+    <base-action op="tasks/complete" params='{"id": "{id}"}'><span data-label="doneAction">Done</span></base-action>
   </div>
 </template>
 <template data-aspect="overdue" data-type="tasks:Task">
@@ -24,6 +27,7 @@
     <div><span data-label="status"></span>: <span data-attr="status"></span></div>
     <div><span data-label="due"></span>: <span data-attr="due"></span></div>
     <div><span data-label="subtaskCount"></span>: <span data-attr="subtaskCount"></span></div>
+    <base-action op="tasks/complete" params='{"id": "{id}"}'><span data-label="doneAction">Done</span></base-action>
   </div>
 </template>
 <template data-aspect="resubmissions" data-type="tasks:Task">
@@ -31,6 +35,7 @@
     <div><span data-label="status"></span>: <span data-attr="status"></span></div>
     <div><span data-label="due"></span>: <span data-attr="due"></span></div>
     <div><span data-label="subtaskCount"></span>: <span data-attr="subtaskCount"></span></div>
+    <base-action op="tasks/complete" params='{"id": "{id}"}'><span data-label="doneAction">Done</span></base-action>
   </div>
 </template>
 <template data-aspect="followUps" data-type="tasks:Task">
@@ -38,6 +43,7 @@
     <div><span data-label="status"></span>: <span data-attr="status"></span></div>
     <div><span data-label="due"></span>: <span data-attr="due"></span></div>
     <div><span data-label="subtaskCount"></span>: <span data-attr="subtaskCount"></span></div>
+    <base-action op="tasks/complete" params='{"id": "{id}"}'><span data-label="doneAction">Done</span></base-action>
   </div>
 </template>
 <template data-aspect="projects" data-type="tasks:Task">
@@ -45,6 +51,7 @@
     <div><span data-label="status"></span>: <span data-attr="status"></span></div>
     <div><span data-label="due"></span>: <span data-attr="due"></span></div>
     <div><span data-label="subtaskCount"></span>: <span data-attr="subtaskCount"></span></div>
+    <base-action op="tasks/complete" params='{"id": "{id}"}'><span data-label="doneAction">Done</span></base-action>
   </div>
 </template>
 <template data-aspect="deadlines" data-type="tasks:Deadline">
@@ -52,6 +59,7 @@
     <div><span data-label="due"></span>: <span data-attr="due"></span></div>
     <div><span data-label="direction"></span>: <span data-attr="direction"></span></div>
     <div><span data-label="reminderAt"></span>: <span data-attr="reminderAt"></span></div>
+    <base-action op="tasks/complete" params='{"id": "{id}"}'><span data-label="doneAction">Done</span></base-action>
   </div>
 </template>
 <template data-aspect="deadlineReminders" data-type="tasks:Deadline">
@@ -59,5 +67,15 @@
     <div><span data-label="due"></span>: <span data-attr="due"></span></div>
     <div><span data-label="direction"></span>: <span data-attr="direction"></span></div>
     <div><span data-label="reminderAt"></span>: <span data-attr="reminderAt"></span></div>
+    <base-action op="tasks/complete" params='{"id": "{id}"}'><span data-label="doneAction">Done</span></base-action>
+  </div>
+</template>
+<template data-aspect="escalated" data-type="tasks:Task">
+  <div class="tasks-task">
+    <div><span data-label="status"></span>: <span data-attr="status"></span></div>
+    <div><span data-label="due"></span>: <span data-attr="due"></span></div>
+    <div><span data-label="escalatedAt"></span>: <span data-attr="escalatedAt"></span></div>
+    <div><span data-label="subtaskCount"></span>: <span data-attr="subtaskCount"></span></div>
+    <base-action op="tasks/complete" params='{"id": "{id}"}'><span data-label="doneAction">Done</span></base-action>
   </div>
 </template>

@@ -5,20 +5,49 @@ wit_bindgen::generate!({ path: "../wit", world: "module" });
 
 use chrono::{DateTime, Utc};
 use serde_json::{Value, json};
+use tasks_logic::Host;
 
 struct Tasks;
 
-struct Kernel<'a>(&'a Connection);
+/// The kernel's connection, borrowed from the call or owned after `impersonate`.
+enum Kernel<'a> {
+    Call(&'a Connection),
+    Carrier(Connection),
+}
 
-impl tasks_logic::Host for Kernel<'_> {
+impl Kernel<'_> {
+    fn conn(&self) -> &Connection {
+        match self {
+            Kernel::Call(c) => c,
+            Kernel::Carrier(c) => c,
+        }
+    }
+}
+
+fn parse(text: Result<String, String>) -> Result<Value, String> {
+    serde_json::from_str(&text?).map_err(|e| e.to_string())
+}
+
+impl Host for Kernel<'_> {
     fn get(&self, id: &str) -> Result<Value, String> {
-        let text = self.0.get(id)?;
-        serde_json::from_str(&text).map_err(|e| e.to_string())
+        parse(self.conn().get(id))
+    }
+
+    fn query(&self, t: &str, filter: &Value) -> Result<Value, String> {
+        parse(self.conn().query(t, &filter.to_string()))
+    }
+
+    fn ends(&self, id: &str, end: &str, offset: u32, limit: u32) -> Result<Vec<String>, String> {
+        let v = parse(self.conn().ends(id, end, offset, limit))?;
+        Ok(v.as_array().map(|a| a.iter().filter_map(|x| x.as_str().map(String::from)).collect()).unwrap_or_default())
     }
 
     fn order(&self, ops: &Value) -> Result<Value, String> {
-        let text = self.0.order(&ops.to_string())?;
-        serde_json::from_str(&text).map_err(|e| e.to_string())
+        parse(self.conn().order(&ops.to_string()))
+    }
+
+    fn system(&self) -> Result<Box<dyn Host + '_>, String> {
+        Ok(Box::new(Kernel::Carrier(self.conn().impersonate(tasks_logic::CARRIER)?)))
     }
 
     fn now(&self) -> DateTime<Utc> {
@@ -30,11 +59,14 @@ impl tasks_logic::Host for Kernel<'_> {
 impl Guest for Tasks {
     fn run(conn: &Connection, op: String, params: String) -> Result<String, String> {
         let params: Value = serde_json::from_str(&params).unwrap_or(Value::Null);
-        let host = Kernel(conn);
-        match op.as_str() {
-            "complete" => tasks_logic::complete(&host, &params).map(|v| v.to_string()),
+        let host = Kernel::Call(conn);
+        let out = match op.as_str() {
+            "complete" => tasks_logic::complete(&host, &params),
+            "onDone" => tasks_logic::on_done(&host, &params),
+            "escalate" => tasks_logic::escalate(&host),
             other => Err(tasks_logic::error("tasks.unknown_operation", "no such operation", json!({ "op": other }))),
-        }
+        };
+        out.map(|v| v.to_string())
     }
 }
 

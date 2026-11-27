@@ -1,4 +1,4 @@
-import type { ProfileDef, OperationDef } from "@i3cm/lib";
+import type { ProfileDef, OperationDef, HookDef, ScheduleDef, CarrierDef } from "@i3cm/lib";
 
 /** Mandatory module: delivered with the base and active in every tenant from its creation. */
 export const module = { name: "tasks", requires: ["base"], mandatory: true };
@@ -12,5 +12,17 @@ export const profiles: ProfileDef[] = [
   { name: "assignee", rights: [
     { sign: "+", art: ["read", "write"], types: ["tasks:Task", "tasks:Deadline"], room: "root", when: "assignees = %me" } ] },
 ];
-/** Code in ops/: `complete` marks a task done, sets doneAt and creates the next occurrence of a series. */
-export const operations: OperationDef[] = [ { name: "complete" } ];
+/** The module's own account: writes next occurrences of series and escalates. */
+export const carriers: CarrierDef[] = [ { name: "system", profiles: ["worker"] } ];
+/**
+ * Code in ops/. `complete` marks a task done, sets doneAt and creates the next occurrence of a
+ * series; `onDone` does the same when a task is set to done in any other way; `escalate` marks
+ * overdue tasks and deadlines whose reminder date has come and adds `escalateTo` to the assignees.
+ */
+export const operations: OperationDef[] = [
+  { name: "complete", impersonates: ["system"] },
+  { name: "onDone", impersonates: ["system"] },
+  { name: "escalate" },
+];
+export const hooks: HookDef[] = [ { type: "tasks:Task", on: "update", phase: "after", op: "onDone" } ];
+export const schedules: ScheduleDef[] = [ { op: "escalate", rrule: "FREQ=HOURLY" } ];

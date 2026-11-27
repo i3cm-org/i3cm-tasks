@@ -9,7 +9,8 @@ import { Carrier, Person } from "@i3cm/base";
  * Dates: `due` is the due date of every task. `deferredTo` puts a task aside until that time
  * (resubmission), `followUpAt` is when to follow up on a task that waits for someone else,
  * `plannedAt` is an appointment for doing it. "Overdue" is not a status; it is derived from
- * `due` and the current time.
+ * `due` and the current time. Completing a task (the operation `complete` or setting `status` to
+ * `done`) sets `doneAt` and creates the next occurrence of a series.
  */
 @ns("tasks")
 export class Task {
@@ -32,6 +33,10 @@ export class Task {
   @partOf @ordered parent?: Ref<Task, "subtasks">;
   series?: Ref<Task, "occurrences">;
   concerns!: Ref<AnyObject, "relatedTasks">[];
+  /** When the task was escalated; empty means not escalated. Emptying it arms the escalation again. */
+  @indexed escalatedAt?: DateTime;
+  /** Who is added to the assignees when the task is escalated. */
+  escalateTo!: Ref<Carrier, "escalationTasks">[];
 }
 
 /**

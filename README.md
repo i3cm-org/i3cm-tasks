@@ -23,33 +23,67 @@ its code (`ops/`, a WebAssembly component).
 
 ## Operations
 
-`complete` — `POST /v1/modules/tasks/ops/complete` with
+### Completing a task
+
+There are two ways to complete a task:
+
+- the operation `complete`: `POST /v1/modules/tasks/ops/complete`, or the "Done" button in
+  every task snippet;
+- setting `status` to `done` in any other way (form, view, `PATCH`).
 
 ```json
-{ "id": "<task>", "assignees": ["<carrier>"], "concerns": ["<object>"], "parent": "<task>", "series": "<template task>" }
+{ "id": "<task>", "assignees": ["<carrier>"], "concerns": ["<object>"], "parent": "<task>", "series": "<template task>", "escalateTo": ["<carrier>"] }
 ```
 
-Marks the task `done` and sets `doneAt`. A task that is already done stays unchanged.
-If the task has a `recurrence` rule, the next occurrence is created:
+`complete` needs only `id`. The other parameters replace the reference end of the same name.
+Without them, the task's own references are used.
 
-- it gets the first date of the rule after the completed task's `due`, or after now
-  if there is no `due`;
-- it keeps `subject`, `description` and `recurrence`;
-- `plannedAt`, `deferredTo` and a deadline's `reminderAt` move by the same distance;
-- a `tasks:Deadline` facet is carried over with `direction`, `effect` and `basis`;
-- it is linked to the given assignees, related objects and parent;
-- `series` points to the given template, or to the completed task.
+When a task is completed:
 
-All parameters except `id` are optional. References are passed because module code
-cannot read reference ends yet. Every given ID must be readable by the caller,
-otherwise the call fails with `tasks.unreadable_ref` before anything is written. All
-reads and writes run with the caller's rights.
+- it gets `doneAt`. A task that is already done stays unchanged. Setting a done task back to
+  another status clears `doneAt`.
+- if it belongs to a series, the next occurrence is created exactly once:
+  - the rule comes from the task's `recurrence`, or else from its template (`series`);
+  - the occurrence gets the first date of the rule after the completed task's `due`, or after now
+    if there is no `due`;
+  - it keeps `subject`, `description` and `recurrence`;
+  - `plannedAt`, `deferredTo` and a deadline's `reminderAt` move by the same distance;
+  - a `tasks:Deadline` facet is carried over with `direction`, `effect` and `basis`;
+  - it is linked to the same assignees, related objects, parent and escalation targets;
+  - `series` points to the template.
 
-Supported rules: `FREQ=DAILY|WEEKLY|MONTHLY|YEARLY`, `INTERVAL`, `BYDAY` (with
-ordinals such as `1MO` and `-1FR` for `MONTHLY`), `BYMONTHDAY` (negative values count
-from the end of the month), and `UNTIL`. `COUNT` is accepted but not enforced. Other
-parts fail with `tasks.unsupported_rrule`. Dates that do not exist are skipped, as in
-RFC 5545. Times are UTC.
+Rights:
+
+- references are read with the caller's rights, and each ID passed as a parameter must be
+  readable by the caller (`tasks.unreadable_ref`);
+- the occurrence is written by the module's account `tasks:system`, so assignees can complete
+  series tasks without the right to create tasks.
+
+Supported rules:
+
+- `FREQ=DAILY|WEEKLY|MONTHLY|YEARLY`, `INTERVAL`, `BYDAY` (with ordinals such as `1MO` and `-1FR`
+  for `MONTHLY`), `BYMONTHDAY` (negative values count from the end of the month), `UNTIL` and
+  `COUNT`;
+- `COUNT` counts the template and its occurrences;
+- other parts fail with `tasks.unsupported_rrule` in `complete`; setting `status` completes the
+  task without creating an occurrence;
+- dates that do not exist are skipped, as in RFC 5545, and times are UTC.
+
+### Escalation
+
+Every hour, `escalate` runs as `tasks:system` and escalates open tasks with an empty
+`escalatedAt`:
+
+- tasks with a deadline against us whose `reminderAt` has come (without a reminder date: whose
+  `due` has passed);
+- overdue tasks without a deadline.
+
+Deadlines for us are not escalated.
+
+An escalated task gets `escalatedAt`, and the targets of `escalateTo` are added to its assignees,
+so it shows under "my tasks". The view "Escalated" lists open escalated tasks. A task is escalated
+once; emptying `escalatedAt` arms it again. One run handles at most 200 tasks, and the rest follow
+in the next run.
 
 ## License
 

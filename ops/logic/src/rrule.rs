@@ -2,9 +2,9 @@
 //!
 //! Supported: `FREQ=DAILY|WEEKLY|MONTHLY|YEARLY`, `INTERVAL`, `BYDAY` (weekdays; with an ordinal
 //! such as `1MO` or `-1FR` for `MONTHLY`), `BYMONTHDAY` (also negative, counted from the month's
-//! end), `UNTIL`. `COUNT` is accepted and not enforced. `YEARLY` takes no `BY…` parts. Dates that
-//! do not exist (e.g. day 31 in a 30-day month) are skipped, as RFC 5545 requires. Computation is in
-//! UTC; the time of day of the anchor is kept.
+//! end), `UNTIL`, `COUNT` (kept in the rule; the caller counts the occurrences). `YEARLY` takes
+//! no `BY…` parts. Dates that do not exist (e.g. day 31 in a 30-day month) are skipped, as
+//! RFC 5545 requires. Computation is in UTC; the time of day of the anchor is kept.
 
 use chrono::{DateTime, Datelike, Duration, NaiveDate, NaiveDateTime, NaiveTime, Utc, Weekday};
 
@@ -30,6 +30,8 @@ pub struct Rule {
     pub by_day: Vec<ByDay>,
     pub by_month_day: Vec<i32>,
     pub until: Option<DateTime<Utc>>,
+    /// Number of occurrences of the whole series, the first one included.
+    pub count: Option<u32>,
 }
 
 /// Why a rule cannot be used; `part` names the offending part of the rule.
@@ -68,7 +70,7 @@ fn parse_until(v: &str) -> Option<DateTime<Utc>> {
 impl Rule {
     pub fn parse(text: &str) -> Result<Rule, RuleError> {
         let text = text.trim().trim_start_matches("RRULE:");
-        let (mut freq, mut interval, mut by_day, mut by_month_day, mut until) = (None, 1u32, vec![], vec![], None);
+        let (mut freq, mut interval, mut by_day, mut by_month_day, mut until, mut count) = (None, 1u32, vec![], vec![], None, None);
         for part in text.split(';').filter(|p| !p.is_empty()) {
             let (k, v) = part.split_once('=').ok_or_else(|| bad(part, "not KEY=VALUE"))?;
             match k {
@@ -103,7 +105,7 @@ impl Rule {
                 }
                 "UNTIL" => until = Some(parse_until(v).ok_or_else(|| bad(part, "UNTIL must be YYYYMMDD or YYYYMMDDTHHMMSSZ"))?),
                 "COUNT" => {
-                    v.parse::<u32>().map_err(|_| bad(part, "COUNT must be a number"))?;
+                    count = Some(v.parse::<u32>().ok().filter(|n| *n >= 1).ok_or_else(|| bad(part, "COUNT must be a positive number"))?);
                 }
                 "WKST" if v == "MO" => {}
                 _ => return Err(bad(part, "unsupported part")),
@@ -116,7 +118,7 @@ impl Rule {
         if freq == Freq::Yearly && (!by_day.is_empty() || !by_month_day.is_empty()) {
             return Err(bad("FREQ=YEARLY", "no BYDAY or BYMONTHDAY with FREQ=YEARLY"));
         }
-        Ok(Rule { freq, interval, by_day, by_month_day, until })
+        Ok(Rule { freq, interval, by_day, by_month_day, until, count })
     }
 
     /// The first date of the series strictly after `anchor`'s day, at `anchor`'s time of day, or
@@ -289,8 +291,9 @@ mod tests {
     }
 
     #[test]
-    fn count_is_accepted() {
-        assert!(next("FREQ=WEEKLY;COUNT=5", "2026-11-27T00:00:00Z").is_some());
+    fn count_is_kept() {
+        assert_eq!(Rule::parse("FREQ=WEEKLY;COUNT=5").unwrap().count, Some(5));
+        assert!(Rule::parse("FREQ=WEEKLY;COUNT=0").is_err());
     }
 
     #[test]

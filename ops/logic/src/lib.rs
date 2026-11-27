@@ -1,5 +1,9 @@
 //! Operations of the tasks module, written against a small `Host` trait so that they can be tested
 //! without the kernel. The component (`tasks-ops`) implements `Host` on the kernel's connection.
+//!
+//! Reads that decide what is linked run in the caller's identity, so nobody can link what they
+//! cannot read. The next occurrence of a series is written by the module's carrier `tasks:system`,
+//! so that an assignee who may change but not create tasks can still complete a series task.
 
 pub mod rrule;
 
@@ -10,14 +14,33 @@ pub use rrule::{Rule, RuleError};
 
 pub const TASK: &str = "tasks:Task";
 pub const DEADLINE: &str = "tasks:Deadline";
+pub const CARRIER: &str = "tasks:system";
 
-/// What the operations need from the kernel. All calls act in the caller's identity, so the
-/// kernel checks every read and write against the caller's rights.
+/// Reference ends carried over to the next occurrence (besides `series`), with their reference.
+const CARRIED: [(&str, &str); 4] = [
+    ("assignees", "tasks:Task.assignees"),
+    ("concerns", "tasks:Task.concerns"),
+    ("parent", "tasks:Task.parent"),
+    ("escalateTo", "tasks:Task.escalateTo"),
+];
+
+/// Most tasks one run of `escalate` handles; the rest follows in the next run.
+pub const ESCALATE_BUDGET: usize = 200;
+
+/// What the operations need from the kernel. Every call is checked against the rights of the
+/// handle's identity.
 pub trait Host {
-    /// One object as the kernel's object view (`parts` with attributes per type).
+    /// One object as the kernel's object view: `parts` with attributes per type, `references`
+    /// (`{end: [id, …]}`, at most 100 per end) and `referencesTruncated` (ends with more).
     fn get(&self, id: &str) -> Result<Value, String>;
+    /// `{"where", "after"?, "limit"?}` on a type; answers `{"items": [...], "next": id | null}`.
+    fn query(&self, t: &str, filter: &Value) -> Result<Value, String>;
+    /// IDs at a reference end, from `offset`, at most `limit`.
+    fn ends(&self, id: &str, end: &str, offset: u32, limit: u32) -> Result<Vec<String>, String>;
     /// Apply operations in the open order; returns `{local name or index: id}`.
     fn order(&self, ops: &Value) -> Result<Value, String>;
+    /// A handle acting as the module's carrier `tasks:system`.
+    fn system(&self) -> Result<Box<dyn Host + '_>, String>;
     fn now(&self) -> DateTime<Utc>;
 }
 
@@ -39,72 +62,232 @@ fn part<'a>(view: &'a Value, t: &str) -> Option<&'a Map<String, Value>> {
     view["parts"].as_array()?.iter().find(|p| p["type"] == t)?["attributes"].as_object()
 }
 
-/// IDs given for one reference in the parameters: a string or an array of strings.
-fn ids(params: &Value, key: &str) -> Result<Vec<String>, String> {
-    match &params[key] {
-        Value::Null => Ok(vec![]),
-        Value::String(s) => Ok(vec![s.clone()]),
-        Value::Array(a) => a
-            .iter()
-            .map(|x| x.as_str().map(String::from).ok_or_else(|| error("tasks.bad_params", "references are given as IDs", json!({ "param": key }))))
-            .collect(),
-        _ => Err(error("tasks.bad_params", "references are given as IDs", json!({ "param": key }))),
+fn text<'a>(attrs: &'a Map<String, Value>, key: &str) -> Option<&'a str> {
+    attrs.get(key).and_then(Value::as_str).filter(|s| !s.trim().is_empty())
+}
+
+/// All IDs at a reference end, page by page.
+fn all_ends(host: &dyn Host, id: &str, end: &str) -> Result<Vec<String>, String> {
+    let mut out = vec![];
+    loop {
+        let page = host.ends(id, end, out.len() as u32, 500)?;
+        let n = page.len();
+        out.extend(page);
+        if n < 500 {
+            return Ok(out);
+        }
     }
 }
 
-/// `complete {id, assignees?, concerns?, parent?, series?}`: marks the task done, sets `doneAt`
-/// and, for a task with a recurrence rule, creates the next occurrence.
-///
-/// Until the kernel lets module code read reference ends, the references to carry over to the
-/// next occurrence come as parameters. Each given ID must be readable by the caller; it is read
-/// before anything is written, and links are made through orders in the caller's identity.
+/// The IDs at one reference end of a viewed object, complete even when the view truncated them.
+fn end_of(host: &dyn Host, view: &Value, id: &str, end: &str) -> Result<Vec<String>, String> {
+    let truncated = view["referencesTruncated"].as_array().is_some_and(|a| a.iter().any(|e| e == end));
+    if truncated {
+        return all_ends(host, id, end);
+    }
+    Ok(view["references"][end].as_array().map(|a| a.iter().filter_map(|x| x.as_str().map(String::from)).collect()).unwrap_or_default())
+}
+
+/// IDs given for one reference in the parameters: `None` when absent, else a string or an array.
+fn param_ids(params: &Value, key: &str) -> Result<Option<Vec<String>>, String> {
+    let bad = || error("tasks.bad_params", "references are given as IDs", json!({ "param": key }));
+    match &params[key] {
+        Value::Null => Ok(None),
+        Value::String(s) => Ok(Some(vec![s.clone()])),
+        Value::Array(a) => a.iter().map(|x| x.as_str().map(String::from).ok_or_else(bad)).collect::<Result<_, _>>().map(Some),
+        _ => Err(bad()),
+    }
+}
+
+/// The references of a task that the next occurrence takes over, keyed by end (`series` too).
+type Refs = Vec<(String, Vec<String>)>;
+
+fn refs_get<'a>(refs: &'a Refs, end: &str) -> &'a [String] {
+    refs.iter().find(|(e, _)| e == end).map(|(_, v)| v.as_slice()).unwrap_or(&[])
+}
+
+/// The task's own references, read in the caller's identity; a parameter replaces an end and
+/// each of its IDs must be readable by the caller.
+fn read_refs(host: &dyn Host, view: &Value, id: &str, params: &Value) -> Result<Refs, String> {
+    let mut refs = Refs::new();
+    for end in CARRIED.iter().map(|(e, _)| *e).chain(["series"]) {
+        let ids = match param_ids(params, end)? {
+            Some(given) => {
+                for r in &given {
+                    host.get(r).map_err(|e| error("tasks.unreadable_ref", "a given reference is not readable for the caller", json!({ "id": r, "detail": e })))?;
+                }
+                given
+            }
+            None => end_of(host, view, id, end)?,
+        };
+        if (end == "parent" || end == "series") && ids.len() > 1 {
+            return Err(error("tasks.bad_params", "parent and series take one ID", json!({ "param": end })));
+        }
+        refs.push((end.to_string(), ids));
+    }
+    Ok(refs)
+}
+
+/// What the series generator needs: the rule (from the task or its template) and the template.
+struct Series {
+    rule: Rule,
+    template: String,
+}
+
+fn rule_error(e: RuleError) -> String {
+    error("tasks.unsupported_rrule", "the recurrence rule uses parts this module does not support", json!({ "part": e.part, "reason": e.reason }))
+}
+
+/// The series a task belongs to, or `None` when neither the task nor its template has a rule.
+fn series_of(host: &dyn Host, id: &str, task: &Map<String, Value>, refs: &Refs) -> Result<Option<Series>, String> {
+    let template = refs_get(refs, "series").first().cloned().unwrap_or_else(|| id.to_string());
+    let rule_text = match text(task, "recurrence") {
+        Some(t) => Some(t.to_string()),
+        None if template != id => part(&host.get(&template)?, TASK).and_then(|t| text(t, "recurrence")).map(String::from),
+        None => None,
+    };
+    match rule_text {
+        Some(t) => Ok(Some(Series { rule: Rule::parse(&t).map_err(rule_error)?, template })),
+        None => Ok(None),
+    }
+}
+
+/// Creates the next occurrence of a series after the completed task, as the module's carrier.
+/// Returns the result fields `next`, `due` or `seriesEnded`.
+fn generate(host: &dyn Host, view: &Value, task: &Map<String, Value>, series: &Series, refs: &Refs, now: DateTime<Utc>) -> Result<Value, String> {
+    if let Some(count) = series.rule.count {
+        let existing = 1 + all_ends(host, &series.template, "occurrences")?.len();
+        if existing >= count as usize {
+            return Ok(json!({ "next": null, "seriesEnded": true }));
+        }
+    }
+    let due = time(task.get("due"));
+    let Some(next_due) = series.rule.next_after(due.unwrap_or(now)) else {
+        return Ok(json!({ "next": null, "seriesEnded": true }));
+    };
+    let system = host.system()?;
+    let types = next_occurrence(task, part(view, DEADLINE), due, next_due);
+    let created = system.order(&json!([{ "op": "create", "ref": "next", "types": types }]))?;
+    let next = created["next"].as_str().ok_or_else(|| error("tasks.internal", "the kernel returned no ID for the new occurrence", json!({})))?.to_string();
+    let mut links = vec![json!({ "op": "link", "reference": "tasks:Task.series", "from": next, "to": series.template })];
+    for (end, reference) in CARRIED {
+        links.extend(refs_get(refs, end).iter().map(|t| json!({ "op": "link", "reference": reference, "from": next, "to": t })));
+    }
+    system.order(&Value::Array(links))?;
+    Ok(json!({ "next": next, "due": stamp(next_due) }))
+}
+
+fn merge(mut a: Value, b: Value) -> Value {
+    if let (Some(a), Value::Object(b)) = (a.as_object_mut(), b) {
+        a.extend(b);
+    }
+    a
+}
+
+/// `complete {id, assignees?, concerns?, parent?, series?, escalateTo?}`: marks the task done,
+/// sets `doneAt` and, for a task of a series, creates the next occurrence. The references come
+/// from the task; a parameter replaces one end.
 pub fn complete(host: &dyn Host, params: &Value) -> Result<Value, String> {
     let id = params["id"].as_str().ok_or_else(|| error("tasks.bad_params", "parameter id (the task) is required", json!({})))?;
     let view = host.get(id)?;
     let task = part(&view, TASK).ok_or_else(|| error("tasks.not_a_task", "the object is not a task", json!({ "id": id })))?;
-    if task.get("status").and_then(Value::as_str) == Some("done") {
+    if text(task, "status") == Some("done") {
         return Ok(json!({ "id": id, "changed": false }));
     }
-
-    let assignees = ids(params, "assignees")?;
-    let concerns = ids(params, "concerns")?;
-    let parent = ids(params, "parent")?;
-    let series = ids(params, "series")?;
-    if parent.len() > 1 || series.len() > 1 {
-        return Err(error("tasks.bad_params", "parent and series take one ID", json!({})));
-    }
-    for r in assignees.iter().chain(&concerns).chain(&parent).chain(&series) {
-        host.get(r).map_err(|e| error("tasks.unreadable_ref", "a given reference is not readable for the caller", json!({ "id": r, "detail": e })))?;
-    }
-
-    let rule = match task.get("recurrence").and_then(Value::as_str).filter(|s| !s.trim().is_empty()) {
-        Some(text) => Some(Rule::parse(text).map_err(|e| error("tasks.unsupported_rrule", "the recurrence rule uses parts this module does not support", json!({ "part": e.part, "reason": e.reason })))?),
-        None => None,
-    };
-
+    let refs = read_refs(host, &view, id, params)?;
+    let series = series_of(host, id, task, &refs)?;
     let now = host.now();
+    // status and doneAt together: the hook onDone then finds doneAt set and leaves the rest to us
     host.order(&json!([{ "op": "update", "id": id, "types": { TASK: { "status": "done", "doneAt": stamp(now) } } }]))?;
+    let out = json!({ "id": id, "changed": true, "next": null });
+    match series {
+        Some(s) => Ok(merge(out, generate(host, &view, task, &s, &refs, now)?)),
+        None => Ok(out),
+    }
+}
 
-    let Some(rule) = rule else {
-        return Ok(json!({ "id": id, "changed": true, "next": null }));
-    };
-    let due = time(task.get("due"));
-    let Some(next_due) = rule.next_after(due.unwrap_or(now)) else {
-        return Ok(json!({ "id": id, "changed": true, "next": null, "seriesEnded": true }));
-    };
+/// Hook `onDone` (after update of a task): a done task without `doneAt` gets it and, in a series,
+/// its next occurrence; a task set back from done loses `doneAt`. Its own updates find nothing
+/// left to do, which ends the chain of hooks.
+pub fn on_done(host: &dyn Host, params: &Value) -> Result<Value, String> {
+    let Some(id) = params["id"].as_str() else { return Ok(json!({ "changed": false })) };
+    let view = host.get(id)?;
+    let Some(task) = part(&view, TASK) else { return Ok(json!({ "changed": false })) };
+    let done = text(task, "status") == Some("done");
+    let has_done_at = text(task, "doneAt").is_some();
+    if !done && has_done_at {
+        host.order(&json!([{ "op": "update", "id": id, "types": { TASK: { "doneAt": null } } }]))?;
+        return Ok(json!({ "id": id, "changed": true, "reopened": true }));
+    }
+    if !done || has_done_at {
+        return Ok(json!({ "id": id, "changed": false }));
+    }
+    let now = host.now();
+    host.order(&json!([{ "op": "update", "id": id, "types": { TASK: { "doneAt": stamp(now) } } }]))?;
+    let out = json!({ "id": id, "changed": true, "next": null });
+    let refs = read_refs(host, &view, id, &Value::Null)?;
+    // an unusable rule must not block completing the task; complete reports it instead
+    match series_of(host, id, task, &refs) {
+        Ok(Some(s)) => Ok(merge(out, generate(host, &view, task, &s, &refs, now)?)),
+        Ok(None) => Ok(out),
+        Err(e) if e.contains("\"tasks.unsupported_rrule\"") => Ok(merge(out, json!({ "skipped": "tasks.unsupported_rrule" }))),
+        Err(e) => Err(e),
+    }
+}
 
-    let types = next_occurrence(task, part(&view, DEADLINE), due, next_due);
-    let created = host.order(&json!([{ "op": "create", "ref": "next", "types": types }]))?;
-    let next = created["next"].as_str().ok_or_else(|| error("tasks.internal", "the kernel returned no ID for the new occurrence", json!({})))?.to_string();
+/// Deadlines against us whose reminder date has come (or, without one, whose due date passed).
+pub const ESCALATE_DEADLINES: &str = "direction = 'against_us' and status != 'done' and escalatedAt.empty() and (reminderAt <= now() or (reminderAt.empty() and due < now()))";
+/// Overdue tasks; those with a deadline facet are left to `ESCALATE_DEADLINES`.
+pub const ESCALATE_TASKS: &str = "due < now() and status != 'done' and escalatedAt.empty()";
 
-    let template = series.first().map(String::as_str).unwrap_or(id);
-    let mut links = vec![json!({ "op": "link", "reference": "tasks:Task.series", "from": next, "to": template })];
-    links.extend(assignees.iter().map(|a| json!({ "op": "link", "reference": "tasks:Task.assignees", "from": next, "to": a })));
-    links.extend(concerns.iter().map(|c| json!({ "op": "link", "reference": "tasks:Task.concerns", "from": next, "to": c })));
-    links.extend(parent.iter().map(|p| json!({ "op": "link", "reference": "tasks:Task.parent", "from": next, "to": p })));
-    host.order(&Value::Array(links))?;
+/// IDs of the tasks to escalate now, at most `ESCALATE_BUDGET`.
+fn escalation_candidates(host: &dyn Host) -> Result<Vec<String>, String> {
+    let mut out: Vec<String> = vec![];
+    for (t, wh, skip_deadlines) in [(DEADLINE, ESCALATE_DEADLINES, false), (TASK, ESCALATE_TASKS, true)] {
+        let mut after = Value::Null;
+        while out.len() < ESCALATE_BUDGET {
+            let page = host.query(t, &json!({ "where": wh, "after": after, "limit": 100 }))?;
+            for item in page["items"].as_array().into_iter().flatten() {
+                if skip_deadlines && part(item, DEADLINE).is_some() {
+                    continue;
+                }
+                if let Some(id) = item["id"].as_str().filter(|id| !out.iter().any(|o| o == id)) {
+                    out.push(id.to_string());
+                }
+            }
+            after = page["next"].clone();
+            if after.is_null() {
+                break;
+            }
+        }
+    }
+    out.truncate(ESCALATE_BUDGET);
+    Ok(out)
+}
 
-    Ok(json!({ "id": id, "changed": true, "next": next, "due": stamp(next_due) }))
+/// Schedule `escalate` (hourly, as `tasks:system`): marks due tasks with `escalatedAt` and adds the
+/// targets of `escalateTo` to `assignees`. Each task is escalated once; emptying `escalatedAt` arms
+/// it again.
+pub fn escalate(host: &dyn Host) -> Result<Value, String> {
+    let now = stamp(host.now());
+    let mut done = vec![];
+    for id in escalation_candidates(host)? {
+        let view = host.get(&id)?;
+        let Some(task) = part(&view, TASK) else { continue };
+        if text(task, "escalatedAt").is_some() {
+            continue;
+        }
+        let assignees = end_of(host, &view, &id, "assignees")?;
+        let mut ops = vec![json!({ "op": "update", "id": id, "types": { TASK: { "escalatedAt": now } } })];
+        for target in end_of(host, &view, &id, "escalateTo")? {
+            if !assignees.contains(&target) {
+                ops.push(json!({ "op": "link", "reference": "tasks:Task.assignees", "from": id, "to": target }));
+            }
+        }
+        host.order(&Value::Array(ops))?;
+        done.push(id);
+    }
+    Ok(json!({ "escalated": done }))
 }
 
 /// The type parts of the next occurrence: copied fields, the new `due`, date fields shifted by the
@@ -144,130 +327,4 @@ pub fn next_occurrence(task: &Map<String, Value>, deadline: Option<&Map<String, 
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use std::cell::RefCell;
-    use std::collections::HashMap;
-
-    /// Objects readable by the caller; anything else is refused like the kernel would.
-    struct Mock {
-        objects: HashMap<String, Value>,
-        orders: RefCell<Vec<Value>>,
-    }
-
-    impl Mock {
-        fn new(objects: &[(&str, Value)]) -> Mock {
-            Mock { objects: objects.iter().map(|(k, v)| (k.to_string(), v.clone())).collect(), orders: RefCell::new(vec![]) }
-        }
-    }
-
-    impl Host for Mock {
-        fn get(&self, id: &str) -> Result<Value, String> {
-            self.objects.get(id).cloned().ok_or_else(|| r#"{"error_id":"object.not_found"}"#.to_string())
-        }
-        fn order(&self, ops: &Value) -> Result<Value, String> {
-            self.orders.borrow_mut().push(ops.clone());
-            let created: Map<String, Value> = ops.as_array().unwrap().iter().filter(|o| o["op"] == "create").map(|o| (o["ref"].as_str().unwrap().to_string(), json!("new-1"))).collect();
-            Ok(Value::Object(created))
-        }
-        fn now(&self) -> DateTime<Utc> {
-            DateTime::parse_from_rfc3339("2026-11-27T15:00:00Z").unwrap().with_timezone(&Utc)
-        }
-    }
-
-    fn task(attrs: Value) -> Value {
-        json!({ "id": "t1", "parts": [{ "type": TASK, "attributes": attrs }] })
-    }
-
-    fn other() -> Value {
-        json!({ "id": "x", "parts": [] })
-    }
-
-    #[test]
-    fn plain_task_gets_done_and_done_at() {
-        let h = Mock::new(&[("t1", task(json!({ "subject": "Call back", "status": "open" })))]);
-        let r = complete(&h, &json!({ "id": "t1" })).unwrap();
-        assert_eq!(r, json!({ "id": "t1", "changed": true, "next": null }));
-        let orders = h.orders.borrow();
-        assert_eq!(orders.len(), 1);
-        assert_eq!(orders[0], json!([{ "op": "update", "id": "t1", "types": { TASK: { "status": "done", "doneAt": "2026-11-27T15:00:00Z" } } }]));
-    }
-
-    #[test]
-    fn completing_twice_changes_nothing() {
-        let h = Mock::new(&[("t1", task(json!({ "status": "done", "recurrence": "FREQ=DAILY" })))]);
-        assert_eq!(complete(&h, &json!({ "id": "t1" })).unwrap()["changed"], false);
-        assert!(h.orders.borrow().is_empty());
-    }
-
-    #[test]
-    fn series_creates_next_occurrence_with_deadline_and_links() {
-        let view = json!({ "id": "t1", "parts": [
-            { "type": TASK, "attributes": { "subject": "Monthly report", "status": "in_progress", "recurrence": "FREQ=MONTHLY;BYDAY=1MO",
-                "due": "2026-11-02T09:00:00Z", "plannedAt": "2026-10-30T09:00:00Z", "followUpAt": "2026-11-01T09:00:00Z" } },
-            { "type": DEADLINE, "attributes": { "direction": "against_us", "reminderAt": "2026-10-26T09:00:00Z", "effect": "Penalty", "basis": null } } ] });
-        let h = Mock::new(&[("t1", view), ("p1", other()), ("g1", other()), ("tpl", other())]);
-        let r = complete(&h, &json!({ "id": "t1", "assignees": ["p1"], "concerns": "g1", "series": "tpl" })).unwrap();
-        assert_eq!(r, json!({ "id": "t1", "changed": true, "next": "new-1", "due": "2026-12-07T09:00:00Z" }));
-        let orders = h.orders.borrow();
-        assert_eq!(orders.len(), 3);
-        assert_eq!(orders[1][0]["types"], json!({
-            TASK: { "subject": "Monthly report", "recurrence": "FREQ=MONTHLY;BYDAY=1MO", "status": "open",
-                    "due": "2026-12-07T09:00:00Z", "plannedAt": "2026-12-04T09:00:00Z" },
-            DEADLINE: { "direction": "against_us", "effect": "Penalty", "reminderAt": "2026-11-30T09:00:00Z" } }));
-        assert_eq!(orders[2], json!([
-            { "op": "link", "reference": "tasks:Task.series", "from": "new-1", "to": "tpl" },
-            { "op": "link", "reference": "tasks:Task.assignees", "from": "new-1", "to": "p1" },
-            { "op": "link", "reference": "tasks:Task.concerns", "from": "new-1", "to": "g1" } ]));
-    }
-
-    #[test]
-    fn without_series_parameter_the_task_is_the_template() {
-        let h = Mock::new(&[("t1", task(json!({ "status": "open", "recurrence": "FREQ=WEEKLY", "due": "2026-11-27T08:00:00Z" })))]);
-        complete(&h, &json!({ "id": "t1" })).unwrap();
-        assert_eq!(h.orders.borrow()[2], json!([{ "op": "link", "reference": "tasks:Task.series", "from": "new-1", "to": "t1" }]));
-    }
-
-    #[test]
-    fn series_without_due_counts_from_now() {
-        let h = Mock::new(&[("t1", task(json!({ "status": "open", "recurrence": "FREQ=DAILY" })))]);
-        assert_eq!(complete(&h, &json!({ "id": "t1" })).unwrap()["due"], "2026-11-28T15:00:00Z");
-    }
-
-    #[test]
-    fn unreadable_reference_is_rejected_before_any_write() {
-        let h = Mock::new(&[("t1", task(json!({ "status": "open", "recurrence": "FREQ=DAILY" }))), ("p1", other())]);
-        let e = complete(&h, &json!({ "id": "t1", "assignees": ["p1", "secret"] })).unwrap_err();
-        let e: Value = serde_json::from_str(&e).unwrap();
-        assert_eq!(e["error_id"], "tasks.unreadable_ref");
-        assert_eq!(e["params"]["id"], "secret");
-        assert!(h.orders.borrow().is_empty());
-    }
-
-    #[test]
-    fn unsupported_rule_is_rejected_before_any_write() {
-        let h = Mock::new(&[("t1", task(json!({ "status": "open", "recurrence": "FREQ=MONTHLY;BYSETPOS=-1" })))]);
-        let e: Value = serde_json::from_str(&complete(&h, &json!({ "id": "t1" })).unwrap_err()).unwrap();
-        assert_eq!(e["error_id"], "tasks.unsupported_rrule");
-        assert_eq!(e["params"]["part"], "BYSETPOS=-1");
-        assert!(h.orders.borrow().is_empty());
-    }
-
-    #[test]
-    fn ended_series_only_completes() {
-        let h = Mock::new(&[("t1", task(json!({ "status": "open", "recurrence": "FREQ=MONTHLY;UNTIL=20261231", "due": "2026-12-15T00:00:00Z" })))]);
-        assert_eq!(complete(&h, &json!({ "id": "t1" })).unwrap()["seriesEnded"], true);
-        assert_eq!(h.orders.borrow().len(), 1);
-    }
-
-    #[test]
-    fn bad_parameters() {
-        let h = Mock::new(&[("t1", task(json!({ "status": "open" }))), ("x", other())]);
-        let id = |r: Result<Value, String>| serde_json::from_str::<Value>(&r.unwrap_err()).unwrap()["error_id"].clone();
-        assert_eq!(id(complete(&h, &json!({}))), "tasks.bad_params");
-        assert_eq!(id(complete(&h, &json!({ "id": "x" }))), "tasks.not_a_task");
-        assert_eq!(id(complete(&h, &json!({ "id": "t1", "assignees": [1] }))), "tasks.bad_params");
-        assert_eq!(id(complete(&h, &json!({ "id": "t1", "parent": ["x", "x"] }))), "tasks.bad_params");
-        assert!(complete(&h, &json!({ "id": "missing" })).is_err());
-    }
-}
+mod tests;
