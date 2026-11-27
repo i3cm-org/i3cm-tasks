@@ -1,4 +1,4 @@
-import { ns, requires, indexed, partOf, ordered, rightsRelevant, Ref, Text, DateTime, Enum, Recurrence, AnyObject } from "@i3cm/lib";
+import { ns, requires, indexed, partOf, ordered, Ref, Text, DateTime, Enum, Recurrence, AnyObject } from "@i3cm/lib";
 import { Carrier, Person } from "@i3cm/base";
 
 /**
@@ -28,7 +28,7 @@ export class Task {
   origin?: string;
   /** Rule for a series (RFC 5545); the generator creates the occurrences. */
   recurrence?: Recurrence;
-  @rightsRelevant assignees!: Ref<Carrier, "assignedTasks">[];
+  assignees!: Ref<Carrier, "assignedTasks">[];
   editor?: Ref<Person, "taskEdits">;
   @partOf @ordered parent?: Ref<Task, "subtasks">;
   series?: Ref<Task, "occurrences">;

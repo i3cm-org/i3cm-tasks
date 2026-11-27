@@ -8,11 +8,17 @@ export const profiles: ProfileDef[] = [
     { sign: "+", art: ["read"], types: ["tasks:Task", "tasks:Deadline"], room: "root" } ] },
   { name: "worker", includes: ["tasks:reader"], rights: [
     { sign: "+", art: ["write", "create", "delete"], types: ["tasks:Task", "tasks:Deadline"], room: "root" },
-    { sign: "+", art: ["place", "remove"], types: ["tasks:Task", "tasks:Deadline"], room: "root" } ] },
+    { sign: "+", art: ["place", "remove"], types: ["tasks:Task", "tasks:Deadline"], room: "root" },
+    /** Assigning (assignees, escalateTo) changes who may access a task. */
+    { sign: "+", art: ["grant"], types: ["tasks:Task", "tasks:Deadline"], room: "root" } ] },
   { name: "assignee", rights: [
     { sign: "+", art: ["read", "write"], types: ["tasks:Task", "tasks:Deadline"], room: "root", when: "assignees = %me" } ] },
-  /** Only for the module's account: what the worker may, and reading carriers to link them. */
+  /** Escalation targets see the tasks that would be escalated to them. */
+  { name: "escalation", rights: [
+    { sign: "+", art: ["read"], types: ["tasks:Task", "tasks:Deadline"], room: "root", when: "escalateTo = %me" } ] },
+  /** Only for the module's account: what the worker may, assigning, and reading carriers to link them. */
   { name: "system", includes: ["tasks:worker"], rights: [
+    { sign: "+", art: ["grant"], types: ["tasks:Task", "tasks:Deadline"], room: "root" },
     { sign: "+", art: ["read"], types: ["base:Carrier"], room: "root" } ] },
 ];
 /** The module's own account: writes next occurrences of series and escalates. */

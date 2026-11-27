@@ -205,18 +205,30 @@ fn series_reads_references_and_writes_the_occurrence_as_carrier() {
 #[test]
 fn parameter_replaces_one_end() {
     let k = monthly();
-    complete(&k.caller(), &json!({ "id": "t1", "assignees": ["p2"], "series": "tpl" })).unwrap();
+    complete(&k.caller(), &json!({ "id": "t1", "concerns": [], "series": "tpl" })).unwrap();
     let refs = &k.obj("new-1")["references"];
-    assert_eq!(refs["assignees"], json!(["p2"]));
+    assert_eq!(refs["assignees"], json!(["p1"]));
     assert_eq!(refs["series"], json!(["tpl"]));
-    assert_eq!(refs["concerns"], json!(["g1"]));
+    assert!(refs.get("concerns").is_none());
+}
+
+#[test]
+fn rights_relevant_ends_cannot_be_given() {
+    let k = monthly();
+    for end in ["assignees", "escalateTo"] {
+        let r = complete(&k.caller(), &json!({ "id": "t1", end: ["p2"] }));
+        let e: Value = serde_json::from_str(&r.unwrap_err()).unwrap();
+        assert_eq!(e["error_id"], "tasks.bad_params");
+        assert_eq!(e["params"]["param"], end);
+    }
+    assert_eq!(k.writes(), 0);
 }
 
 #[test]
 fn unreadable_reference_is_rejected_before_any_write() {
     let mut k = monthly();
     k.hidden.insert("secret".into());
-    let r = complete(&k.caller(), &json!({ "id": "t1", "assignees": ["p1", "secret"] }));
+    let r = complete(&k.caller(), &json!({ "id": "t1", "concerns": ["g1", "secret"] }));
     let e: Value = serde_json::from_str(&r.unwrap_err()).unwrap();
     assert_eq!(e["error_id"], "tasks.unreadable_ref");
     assert_eq!(e["params"]["id"], "secret");
@@ -295,7 +307,7 @@ fn bad_parameters() {
     let c = k.caller();
     assert_eq!(err_id(complete(&c, &json!({}))), "tasks.bad_params");
     assert_eq!(err_id(complete(&c, &json!({ "id": "x" }))), "tasks.not_a_task");
-    assert_eq!(err_id(complete(&c, &json!({ "id": "t1", "assignees": [1] }))), "tasks.bad_params");
+    assert_eq!(err_id(complete(&c, &json!({ "id": "t1", "concerns": [1] }))), "tasks.bad_params");
     assert_eq!(err_id(complete(&c, &json!({ "id": "t1", "parent": ["x", "x"] }))), "tasks.bad_params");
     assert!(complete(&c, &json!({ "id": "missing" })).is_err());
 }

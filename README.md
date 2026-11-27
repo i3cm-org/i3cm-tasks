@@ -21,6 +21,17 @@ its code (`ops/`, a WebAssembly component).
 - `ops/` — module code: `logic/` (plain Rust, tested on the host) and `component/`
   (the component for the kernel's WIT world `i3cm:module`, `ops/wit/module.wit`)
 
+## Profiles
+
+- `tasks:reader` reads tasks and deadlines.
+- `tasks:worker` also writes, creates, places and deletes them, and assigns them (`grant`).
+- `tasks:assignee` reads and writes the tasks the account is assigned to (`assignees`).
+- `tasks:escalation` reads the tasks the account is an escalation target of (`escalateTo`).
+- `tasks:system` is only for the module's own account.
+
+`assignees` and `escalateTo` are rights-relevant: linking or unlinking them needs `grant` on the
+task. An assignee therefore cannot assign others or themselves to further tasks.
+
 ## Operations
 
 ### Completing a task
@@ -32,11 +43,13 @@ There are two ways to complete a task:
 - setting `status` to `done` in any other way (form, view, `PATCH`).
 
 ```json
-{ "id": "<task>", "assignees": ["<carrier>"], "concerns": ["<object>"], "parent": "<task>", "series": "<template task>", "escalateTo": ["<carrier>"] }
+{ "id": "<task>", "concerns": ["<object>"], "parent": "<task>", "series": "<template task>" }
 ```
 
 `complete` needs only `id`. The other parameters replace the reference end of the same name.
-Without them, the task's own references are used.
+Without them, the task's own references are used. `assignees` and `escalateTo` decide who may
+access a task, so they are always taken over from the task; passing them fails with
+`tasks.bad_params`.
 
 When a task is completed:
 
@@ -58,8 +71,8 @@ Rights:
   readable by the caller (`tasks.unreadable_ref`);
 - the occurrence is written by the module's account `tasks:system`, so assignees can complete
   series tasks without the right to create tasks;
-- that account has the profile `tasks:system`: the rights of `tasks:worker` plus reading
-  carriers;
+- that account has the profile `tasks:system`: the rights of `tasks:worker`, `grant` on tasks
+  and deadlines, and reading carriers;
 - related objects (`concerns`) that this account cannot read are not carried over. They are
   listed in the result as `skippedConcerns`.
 

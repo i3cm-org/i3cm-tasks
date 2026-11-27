@@ -25,6 +25,10 @@ const CARRIED: [(&str, &str); 4] = [
     ("escalateTo", "tasks:Task.escalateTo"),
 ];
 
+/// Ends that decide who may access a task (a profile's rights path runs over them). Giving them
+/// is granting access, so `complete` takes them over from the task and never from parameters.
+const RIGHTS_RELEVANT: [&str; 2] = ["assignees", "escalateTo"];
+
 /// Most tasks one run of `escalate` handles; the rest follows in the next run.
 pub const ESCALATE_BUDGET: usize = 200;
 
@@ -108,8 +112,11 @@ fn refs_get<'a>(refs: &'a Refs, end: &str) -> &'a [String] {
 }
 
 /// The task's own references, read in the caller's identity; a parameter replaces an end and
-/// each of its IDs must be readable by the caller.
+/// each of its IDs must be readable by the caller. Rights-relevant ends cannot be given.
 fn read_refs(host: &dyn Host, view: &Value, id: &str, params: &Value) -> Result<Refs, String> {
+    if let Some(end) = RIGHTS_RELEVANT.iter().find(|e| !params[**e].is_null()) {
+        return Err(error("tasks.bad_params", "this end decides who may access the task and is taken over from the task", json!({ "param": end })));
+    }
     let mut refs = Refs::new();
     for end in CARRIED.iter().map(|(e, _)| *e).chain(["series"]) {
         let ids = match param_ids(params, end)? {
@@ -197,7 +204,7 @@ fn merge(mut a: Value, b: Value) -> Value {
     a
 }
 
-/// `complete {id, assignees?, concerns?, parent?, series?, escalateTo?}`: marks the task done,
+/// `complete {id, concerns?, parent?, series?}`: marks the task done,
 /// sets `doneAt` and, for a task of a series, creates the next occurrence. The references come
 /// from the task; a parameter replaces one end.
 pub fn complete(host: &dyn Host, params: &Value) -> Result<Value, String> {
