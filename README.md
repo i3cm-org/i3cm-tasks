@@ -29,6 +29,9 @@ its code (`ops/`, a WebAssembly component).
 - `tasks:escalation` reads the tasks the account is an escalation target of (`escalateTo`).
 - `tasks:system` is only for the module's own account.
 
+Assigning reads the carrier at the other end, so workers also need `base:reader` (or another
+profile with read on `base:Carrier`).
+
 `assignees` and `escalateTo` are rights-relevant: linking or unlinking them needs `grant` on the
 task. An assignee therefore cannot assign others or themselves to further tasks.
 
