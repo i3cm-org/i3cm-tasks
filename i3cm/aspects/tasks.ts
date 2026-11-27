@@ -23,30 +23,33 @@ export const due = aspect("due", {
   nodes: { "tasks:Task": taskNode },
 });
 
+/** Upcoming: open tasks due within the next seven days. */
+export const upcoming = aspect("upcoming", {
+  entry: { type: "tasks:Task", groupBy: ["due.toString().substring(0, 10)"], where: "due >= now() and due <= today() + 7 days and status != 'done'" },
+  nodes: { "tasks:Task": taskNode },
+});
+
 /** Overdue: open tasks whose due date has passed. */
 export const overdue = aspect("overdue", {
   entry: { type: "tasks:Task", groupBy: ["due.toString().substring(0, 10)"], where: "due < now() and status != 'done'" },
   nodes: { "tasks:Task": taskNode },
 });
 
-/**
- * Deadline book: weighted deadlines, by direction (against us / for us). For now the view shows
- * only the deadline's own fields; grouping by the task's due month and hiding done tasks needs
- * the host's names (`due`, `status`, `subject`) in paths of a facet type.
- */
+const deadlineNode = {
+  attributes: { subject: "subject", due: "due", direction: "direction", reminderAt: "reminderAt",
+    status: "status", basis: "basis" },
+};
+
+/** Deadline book: open weighted deadlines, by month of the task's due date. */
 export const deadlines = aspect("deadlines", {
-  entry: { type: "tasks:Deadline", groupBy: ["direction"] },
-  nodes: { "tasks:Deadline": {
-      attributes: { direction: "direction", reminderAt: "reminderAt", basis: "basis" },
-    } },
+  entry: { type: "tasks:Deadline", groupBy: ["due.toString().substring(0, 7)"], where: "status != 'done'" },
+  nodes: { "tasks:Deadline": deadlineNode },
 });
 
-/** Upcoming deadline reminders: weighted deadlines whose advance reminder date has come. */
+/** Deadline reminders: open weighted deadlines whose advance reminder date has come. */
 export const deadlineReminders = aspect("deadlineReminders", {
-  entry: { type: "tasks:Deadline", groupBy: ["reminderAt.toString().substring(0, 10)"], where: "reminderAt <= now()" },
-  nodes: { "tasks:Deadline": {
-      attributes: { direction: "direction", reminderAt: "reminderAt", basis: "basis" },
-    } },
+  entry: { type: "tasks:Deadline", groupBy: ["reminderAt.toString().substring(0, 10)"], where: "reminderAt <= now() and status != 'done'" },
+  nodes: { "tasks:Deadline": deadlineNode },
 });
 
 /** Resubmissions: open tasks put aside until a date, by that day. */
