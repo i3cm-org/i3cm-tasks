@@ -57,7 +57,11 @@ Rights:
 - references are read with the caller's rights, and each ID passed as a parameter must be
   readable by the caller (`tasks.unreadable_ref`);
 - the occurrence is written by the module's account `tasks:system`, so assignees can complete
-  series tasks without the right to create tasks.
+  series tasks without the right to create tasks;
+- that account has the profile `tasks:system`: the rights of `tasks:worker` plus reading
+  carriers;
+- related objects (`concerns`) that this account cannot read are not carried over. They are
+  listed in the result as `skippedConcerns`.
 
 Supported rules:
 

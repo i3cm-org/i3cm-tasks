@@ -3,7 +3,8 @@
 //!
 //! Reads that decide what is linked run in the caller's identity, so nobody can link what they
 //! cannot read. The next occurrence of a series is written by the module's carrier `tasks:system`,
-//! so that an assignee who may change but not create tasks can still complete a series task.
+//! so that an assignee who may change but not create tasks can still complete a series task. The
+//! carrier reads tasks and carriers; related objects it cannot read are not carried over.
 
 pub mod rrule;
 
@@ -170,11 +171,23 @@ fn generate(host: &dyn Host, view: &Value, task: &Map<String, Value>, series: &S
     let created = system.order(&json!([{ "op": "create", "ref": "next", "types": types }]))?;
     let next = created["next"].as_str().ok_or_else(|| error("tasks.internal", "the kernel returned no ID for the new occurrence", json!({})))?.to_string();
     let mut links = vec![json!({ "op": "link", "reference": "tasks:Task.series", "from": next, "to": series.template })];
+    let mut skipped = vec![];
     for (end, reference) in CARRIED {
-        links.extend(refs_get(refs, end).iter().map(|t| json!({ "op": "link", "reference": reference, "from": next, "to": t })));
+        for t in refs_get(refs, end) {
+            // related objects may be of any type; the carrier links only those it can read
+            if end == "concerns" && system.get(t).is_err() {
+                skipped.push(t.clone());
+                continue;
+            }
+            links.push(json!({ "op": "link", "reference": reference, "from": next, "to": t }));
+        }
     }
     system.order(&Value::Array(links))?;
-    Ok(json!({ "next": next, "due": stamp(next_due) }))
+    let mut out = json!({ "next": next, "due": stamp(next_due) });
+    if !skipped.is_empty() {
+        out["skippedConcerns"] = json!(skipped);
+    }
+    Ok(out)
 }
 
 fn merge(mut a: Value, b: Value) -> Value {

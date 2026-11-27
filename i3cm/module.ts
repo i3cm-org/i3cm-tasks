@@ -11,9 +11,12 @@ export const profiles: ProfileDef[] = [
     { sign: "+", art: ["place", "remove"], types: ["tasks:Task", "tasks:Deadline"], room: "root" } ] },
   { name: "assignee", rights: [
     { sign: "+", art: ["read", "write"], types: ["tasks:Task", "tasks:Deadline"], room: "root", when: "assignees = %me" } ] },
+  /** Only for the module's account: what the worker may, and reading carriers to link them. */
+  { name: "system", includes: ["tasks:worker"], rights: [
+    { sign: "+", art: ["read"], types: ["base:Carrier"], room: "root" } ] },
 ];
 /** The module's own account: writes next occurrences of series and escalates. */
-export const carriers: CarrierDef[] = [ { name: "system", profiles: ["worker"] } ];
+export const carriers: CarrierDef[] = [ { name: "system", profiles: ["system"] } ];
 /**
  * Code in ops/. `complete` marks a task done, sets doneAt and creates the next occurrence of a
  * series; `onDone` does the same when a task is set to done in any other way; `escalate` marks

@@ -10,6 +10,8 @@ struct Kernel {
     objects: RefCell<BTreeMap<String, Value>>,
     /// Objects nobody in the test may read.
     hidden: HashSet<String>,
+    /// Objects the carrier may not read (related objects of other modules).
+    hidden_for_system: HashSet<String>,
     /// (identity, ops) of every order.
     log: RefCell<Vec<(&'static str, Value)>>,
     created: RefCell<u32>,
@@ -71,7 +73,7 @@ impl Kernel {
 
 impl Host for As<'_> {
     fn get(&self, id: &str) -> Result<Value, String> {
-        if self.k.hidden.contains(id) {
+        if self.k.hidden.contains(id) || (self.who == "system" && self.k.hidden_for_system.contains(id)) {
             return Err(r#"{"error_id":"object.not_found"}"#.into());
         }
         self.k.objects.borrow().get(id).cloned().ok_or_else(|| r#"{"error_id":"object.not_found"}"#.into())
@@ -228,6 +230,9 @@ fn truncated_end_is_read_completely() {
     let many: Vec<String> = (0..150).map(|i| format!("c{i:03}")).collect();
     {
         let mut objs = k.objects.borrow_mut();
+        for c in &many {
+            objs.insert(c.clone(), other(c));
+        }
         let t = objs.get_mut("t1").unwrap();
         t["references"]["concerns"] = json!(many[..100]);
         t["allReferences"] = json!({ "concerns": many });
@@ -392,4 +397,16 @@ fn escalation_pages_and_stops_at_the_budget() {
     assert_eq!(escalate(&system).unwrap()["escalated"].as_array().unwrap().len(), ESCALATE_BUDGET);
     assert_eq!(escalate(&system).unwrap()["escalated"].as_array().unwrap().len(), 50);
     assert_eq!(escalate(&system).unwrap()["escalated"].as_array().unwrap().len(), 0);
+}
+
+#[test]
+fn related_objects_the_carrier_cannot_read_are_skipped() {
+    let mut k = monthly();
+    k.objects.borrow_mut().insert("doc".into(), other("doc"));
+    k.objects.borrow_mut().get_mut("t1").unwrap()["references"]["concerns"] = json!(["g1", "doc"]);
+    k.hidden_for_system.insert("doc".into());
+    let r = complete(&k.caller(), &json!({ "id": "t1" })).unwrap();
+    assert_eq!(r["skippedConcerns"], json!(["doc"]));
+    assert_eq!(k.obj("new-1")["references"]["concerns"], json!(["g1"]));
+    assert_eq!(k.obj("new-1")["references"]["assignees"], json!(["p1"]));
 }
