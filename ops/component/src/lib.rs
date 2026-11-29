@@ -49,8 +49,12 @@ impl Host for Kernel<'_> {
     }
 
     /// A right under a condition, or an error, counts as no: the series generator follows.
-    fn may_create(&self, room: &str, t: &str) -> bool {
-        self.conn().may(room, &format!("create@{t}")).unwrap_or(false)
+    fn may_create(&self, target: &str, t: &str) -> bool {
+        self.conn().may(target, &format!("create@{t}")).unwrap_or(false)
+    }
+
+    fn me(&self) -> String {
+        self.conn().me()
     }
 
     fn now(&self) -> DateTime<Utc> {
@@ -71,6 +75,7 @@ impl Guest for Tasks {
             "adoptSeries" => tasks_logic::adopt_series(&host, &params),
             "onSeriesStart" => tasks_logic::on_series_start(&host, &params),
             "onSeriesEnd" => tasks_logic::on_series_end(&host, &params),
+            "checkRule" => tasks_logic::check_rule(&host, &params),
             other => Err(tasks_logic::error_with("tasks.unknown_operation", 404, "no such operation", "See the operations in the module's README.", json!({ "op": other }))),
         };
         out.map(|v| v.to_string())

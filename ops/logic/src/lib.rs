@@ -49,9 +49,12 @@ pub trait Host {
     fn generator(&self, request: &Value) -> Result<Value, String>;
     /// May the identity do `art` on the object now?
     fn may(&self, id: &str, art: &str) -> Result<bool, String>;
-    /// May the identity create an object of type `t` in the room `room` now? `false` when the
+    /// May the identity create an object of type `t` now: in the room `target`, or, for an
+    /// object `target` the type cannot be attached to, in that object's room? `false` when the
     /// kernel cannot tell, or when the right depends on a condition.
-    fn may_create(&self, room: &str, t: &str) -> bool;
+    fn may_create(&self, target: &str, t: &str) -> bool;
+    /// The account the handle acts as.
+    fn me(&self) -> String;
     fn now(&self) -> DateTime<Utc>;
 }
 
@@ -134,16 +137,21 @@ pub fn generator_name(template: &str) -> String {
     format!("series:{template}")
 }
 
-/// The ID of the series generator of a template, found by its name.
-fn find_generator(host: &dyn Host, template: &str) -> Result<Option<String>, String> {
+/// The series generator of a template, found by its name: its ID and the account it runs as.
+fn find_generator(host: &dyn Host, template: &str) -> Result<Option<(String, String)>, String> {
     let name = generator_name(template);
     let list = host.generator(&json!({ "action": "list" }))?;
-    Ok(list.as_array().into_iter().flatten().find(|g| g["name"] == name.as_str()).and_then(|g| g["id"].as_str()).map(String::from))
+    Ok(list
+        .as_array()
+        .into_iter()
+        .flatten()
+        .find(|g| g["name"] == name.as_str())
+        .and_then(|g| Some((g["id"].as_str()?.to_string(), g["identity"].as_str().unwrap_or_default().to_string()))))
 }
 
 fn remove_generator(host: &dyn Host, template: &str) -> Result<bool, String> {
     match find_generator(host, template)? {
-        Some(id) => {
+        Some((id, _)) => {
             host.generator(&json!({ "action": "remove", "id": id }))?;
             Ok(true)
         }
@@ -202,6 +210,9 @@ fn create_next(host: &dyn Host, s: &Series) -> Result<Value, String> {
     let mut expect = Map::new();
     expect.insert(s.template.clone(), s.tview["_version"].clone());
     expect.insert(s.current.clone(), s.cview["_version"].clone());
+    // At the end of a series only the current occurrence is written, so from the second
+    // occurrence on the template's version is not checked there; a rule changed meanwhile is read
+    // again by the next run of a new generator once someone sets it.
     let ended = |ops: Vec<Value>| -> Result<Value, String> {
         host.order(&json!({ "ops": ops, "expectVersions": expect.clone() }))?;
         remove_generator(host, &s.template)?;
@@ -220,14 +231,9 @@ fn create_next(host: &dyn Host, s: &Series) -> Result<Value, String> {
         create["room"] = json!(room);
     }
     let mut ops = vec![create, json!({ "op": "link", "reference": "tasks:Task.series", "from": "next", "to": s.template })];
-    let mut skipped = Map::new();
+    // the kernel shows the identity only what it may read, so that is what is carried over
     for (end, reference) in CARRIED {
         for t in end_of(host, &s.cview, &s.current, end)? {
-            // the identity links only what it can read; the rest is reported, not lost silently
-            if host.get(&t).is_err() {
-                skipped.entry(end).or_insert(json!([])).as_array_mut().unwrap().push(json!(t));
-                continue;
-            }
             ops.push(json!({ "op": "link", "reference": reference, "from": "next", "to": t }));
         }
     }
@@ -238,30 +244,49 @@ fn create_next(host: &dyn Host, s: &Series) -> Result<Value, String> {
     ops.push(mark);
     let created = host.order(&json!({ "ops": ops, "expectVersions": expect }))?;
     let next = created["next"].as_str().ok_or_else(|| error_with("tasks.internal", 500, "the kernel returned no ID for the new occurrence", "Report this to the operator.", json!({})))?;
-    let mut out = json!({ "next": next, "due": stamp(next_due) });
-    if !skipped.is_empty() {
-        out["skipped"] = Value::Object(skipped);
-    }
-    Ok(out)
+    Ok(json!({ "next": next, "due": stamp(next_due) }))
 }
 
-/// After a task was marked done: the next occurrence at once if the identity may create it, else
-/// left to the series generator (`pending`), or `seriesNeedsAdoption` if the series has none.
+/// May the identity create the next occurrence of the series (with its deadline facet)?
+fn may_create_next(host: &dyn Host, s: &Series) -> bool {
+    // a deadline facet is already attached to the current occurrence, so ask its room
+    let deadline_ok = part(&s.cview, DEADLINE).is_none() || s.cview["room"].as_str().is_some_and(|room| host.may_create(room, DEADLINE));
+    host.may_create(&s.current, TASK) && deadline_ok
+}
+
+/// After a task was marked done: a series without generator asks to be adopted. The owner of the
+/// generator gets the next occurrence at once if they may create it, since they see what the
+/// generator would see; for everyone else the generator follows (`pending`).
 fn after_done(host: &dyn Host, view: &Value, id: &str) -> Result<Value, String> {
     let Some(template) = template_of(view, id) else { return Ok(json!({ "next": null })) };
     let Some(s) = load_series(host, &template)? else { return Ok(json!({ "next": null })) };
+    let Some((_, owner)) = find_generator(host, &template)? else {
+        return Ok(json!({ "next": null, "seriesNeedsAdoption": true, "series": template }));
+    };
     if s.current != id || !needs_next(&s.cview) {
         return Ok(json!({ "next": null }));
     }
-    let room = s.cview["room"].as_str().unwrap_or(id);
-    let facet_ok = part(&s.cview, DEADLINE).is_none() || host.may_create(room, DEADLINE);
-    if host.may_create(room, TASK) && facet_ok {
+    if host.me() == owner && may_create_next(host, &s) {
         return create_next(host, &s);
     }
-    if find_generator(host, &template)?.is_some() {
-        Ok(json!({ "next": null, "pending": true }))
-    } else {
-        Ok(json!({ "next": null, "seriesNeedsAdoption": true, "series": template }))
+    Ok(json!({ "next": null, "pending": true }))
+}
+
+fn needs_create(template: &str) -> String {
+    error_with("tasks.series_needs_create", 422, "running a series needs the right to create tasks", "Let someone who may create tasks here set the rule or adopt the series.", json!({ "series": template }))
+}
+
+/// Commit hook `checkRule` (create and update of a task): a rule that is set must be one this
+/// module can run, also when it is changed on a running series. Refuses the whole order otherwise.
+pub fn check_rule(host: &dyn Host, params: &Value) -> Result<Value, String> {
+    let Some(id) = params["id"].as_str() else { return Ok(json!({ "ok": true })) };
+    let view = host.get(id)?;
+    match part(&view, TASK).and_then(|t| t.get("recurrence")).and_then(Value::as_str) {
+        Some(rule) => {
+            Rule::parse(rule.trim()).map_err(rule_error)?;
+            Ok(json!({ "ok": true }))
+        }
+        None => Ok(json!({ "ok": true })),
     }
 }
 
@@ -330,6 +355,9 @@ pub fn on_series_start(host: &dyn Host, params: &Value) -> Result<Value, String>
     if find_generator(host, id)?.is_some() {
         return Ok(json!({ "changed": false }));
     }
+    if !host.may_create(id, TASK) {
+        return Err(needs_create(id));
+    }
     let generator = create_generator(host, id)?;
     Ok(json!({ "changed": true, "series": id, "generator": generator }))
 }
@@ -374,6 +402,9 @@ pub fn adopt_series(host: &dyn Host, params: &Value) -> Result<Value, String> {
     if !host.may(id, "write")? {
         return Err(error_with("tasks.adopt_needs_write", 404, "adopting a series needs write on its template", "Ask someone who may change the template to adopt the series.", json!({ "id": id })));
     }
+    if !host.may_create(id, TASK) {
+        return Err(needs_create(id));
+    }
     let mut current = first_end(&view, "current");
     if current.is_none() {
         current = latest_occurrence(host, id)?;
@@ -383,7 +414,15 @@ pub fn adopt_series(host: &dyn Host, params: &Value) -> Result<Value, String> {
     }
     let replaced = remove_generator(host, id)?;
     let generator = create_generator(host, id)?;
-    Ok(json!({ "series": id, "generator": generator, "replaced": replaced, "current": current.unwrap_or_else(|| id.to_string()) }))
+    let mut out = json!({ "series": id, "generator": generator, "replaced": replaced, "current": current.unwrap_or_else(|| id.to_string()) });
+    // an occurrence already done while the series had no owner goes on at once
+    if let Some(s) = load_series(host, id)?
+        && needs_next(&s.cview)
+        && may_create_next(host, &s)
+    {
+        out = merge(out, create_next(host, &s)?);
+    }
+    Ok(out)
 }
 
 /// The occurrence with the latest `due` (a series kept no `current` before): one pass over them.
@@ -392,7 +431,7 @@ fn latest_occurrence(host: &dyn Host, template: &str) -> Result<Option<String>, 
     for o in all_ends(host, template, "occurrences")? {
         let Ok(v) = host.get(&o) else { continue };
         let due = part(&v, TASK).and_then(|t| time(t.get("due")));
-        if best.as_ref().is_none_or(|(d, _)| due > *d) {
+        if best.as_ref().is_none_or(|(d, _)| due >= *d) {
             best = Some((due, o));
         }
     }

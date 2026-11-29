@@ -29,7 +29,7 @@ export const filters: Record<string, FilterDef> = {
  * set to done in any other way. A template entering `@seriesRoot` gets a generator in the identity
  * of whoever set the rule (`onSeriesStart`), which runs `advance` hourly: it creates the next
  * occurrence once the current one is done. Leaving `@seriesRoot` removes it (`onSeriesEnd`).
- * `adoptSeries` lets someone take over a series. `escalate` marks overdue tasks and deadlines
+ * `adoptSeries` lets someone take over a series. `checkRule` refuses a rule the module cannot run. `escalate` marks overdue tasks and deadlines
  * whose reminder date has come and adds `escalateTo` to the assignees.
  */
 export const operations: OperationDef[] = [
@@ -39,10 +39,13 @@ export const operations: OperationDef[] = [
   { name: "adoptSeries" },
   { name: "onSeriesStart" },
   { name: "onSeriesEnd" },
+  { name: "checkRule" },
   { name: "escalate" },
 ];
 export const hooks: HookDef[] = [
   { type: "tasks:Task", on: "update", phase: "after", op: "onDone" },
+  { type: "tasks:Task", on: "create", phase: "commit", op: "checkRule" },
+  { type: "tasks:Task", on: "update", phase: "commit", op: "checkRule" },
   { filter: "@seriesRoot", on: "enter", op: "onSeriesStart" },
   { filter: "@seriesRoot", on: "leave", op: "onSeriesEnd" },
 ];

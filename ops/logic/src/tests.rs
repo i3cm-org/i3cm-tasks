@@ -109,7 +109,16 @@ impl Host for As<'_> {
         if self.k.hidden.get(self.who).is_some_and(|h| h.contains(id)) {
             return Err(not_found());
         }
-        self.k.objects.borrow().get(id).cloned().ok_or_else(not_found)
+        let mut o = self.k.objects.borrow().get(id).cloned().ok_or_else(not_found)?;
+        // like the kernel: references to objects the identity cannot read are not shown
+        if let (Some(h), Some(refs)) = (self.k.hidden.get(self.who), o["references"].as_object_mut()) {
+            for list in refs.values_mut() {
+                if let Some(a) = list.as_array_mut() {
+                    a.retain(|x| !x.as_str().is_some_and(|x| h.contains(x)));
+                }
+            }
+        }
+        Ok(o)
     }
 
     /// Stands in for the kernel's `where`: open, not escalated, marked `eligible` (the time
@@ -217,7 +226,7 @@ impl Host for As<'_> {
     fn generator(&self, request: &Value) -> Result<Value, String> {
         let mut gens = self.k.generators.borrow_mut();
         match request["action"].as_str().unwrap() {
-            "list" => Ok(gens.iter().map(|g| json!({ "id": g.0, "name": g.1 })).collect()),
+            "list" => Ok(gens.iter().map(|g| json!({ "id": g.0, "name": g.1, "identity": g.2 })).collect()),
             "create" => {
                 if self.k.drones.contains(self.who) {
                     return Err(r#"{"error_id":"generator.drone"}"#.into());
@@ -245,10 +254,18 @@ impl Host for As<'_> {
         Ok(self.get(id).is_ok() && !self.k.no_write.contains(self.who))
     }
 
-    fn may_create(&self, room: &str, t: &str) -> bool {
-        assert_eq!(room, "r1");
-        assert!(t == TASK || t == DEADLINE);
+    /// Tasks are asked for at a task, deadlines at its room (the facet is attached to the task).
+    fn may_create(&self, target: &str, t: &str) -> bool {
+        if t == DEADLINE {
+            assert_eq!(target, "r1");
+        } else {
+            assert!(self.k.objects.borrow().contains_key(target), "create@{t} asked at {target}");
+        }
         self.k.creators.contains(self.who) && !(t == DEADLINE && self.k.no_deadline.contains(self.who))
+    }
+
+    fn me(&self) -> String {
+        self.who.to_string()
     }
 
     fn now(&self) -> DateTime<Utc> {
@@ -360,6 +377,7 @@ fn an_unsupported_rule_is_refused_when_set() {
 fn a_drone_cannot_start_a_series() {
     let mut k = monthly();
     k.drones = ["drone"].into();
+    k.creators.insert("drone");
     let e = err(on_series_start(&k.who("drone"), &json!({ "id": "t1" })));
     assert_eq!(e["error_id"], "tasks.series_needs_person");
     assert!(e["hint"].as_str().unwrap().contains("adoptSeries"));
@@ -410,9 +428,9 @@ fn an_assignee_completes_and_the_generator_follows() {
 }
 
 #[test]
-fn whoever_may_create_gets_the_next_occurrence_at_once() {
+fn the_owner_gets_the_next_occurrence_at_once() {
     let k = started();
-    let r = complete(&k.who("worker"), &json!({ "id": "t1" })).unwrap();
+    let r = complete(&k.who("owner"), &json!({ "id": "t1" })).unwrap();
     assert_eq!(r["next"], "new-1");
     assert_eq!(advance(&k.who("owner"), &json!({ "series": "t1" })).unwrap()["changed"], false);
     assert_eq!(k.occurrences("t1"), vec!["new-1"]);
@@ -421,28 +439,28 @@ fn whoever_may_create_gets_the_next_occurrence_at_once() {
 #[test]
 fn without_create_on_deadlines_the_generator_follows() {
     let mut k = started();
-    k.no_deadline = ["worker"].into();
-    assert_eq!(complete(&k.who("worker"), &json!({ "id": "t1" })).unwrap()["pending"], true);
+    k.no_deadline = ["owner"].into();
+    assert_eq!(complete(&k.who("owner"), &json!({ "id": "t1" })).unwrap()["pending"], true);
     assert!(k.occurrences("t1").is_empty());
 }
 
 #[test]
 fn setting_status_done_goes_the_same_way() {
     let k = started();
-    k.who("worker").order(&json!([{ "op": "update", "id": "t1", "types": { TASK: { "status": "done" } } }])).unwrap();
-    let r = on_done(&k.who("worker"), &json!({ "id": "t1" })).unwrap();
+    k.who("owner").order(&json!([{ "op": "update", "id": "t1", "types": { TASK: { "status": "done" } } }])).unwrap();
+    let r = on_done(&k.who("owner"), &json!({ "id": "t1" })).unwrap();
     assert_eq!(r["next"], "new-1");
     // the hook's own update and a later complete change nothing more
-    assert_eq!(on_done(&k.who("worker"), &json!({ "id": "t1" })).unwrap()["changed"], false);
-    assert_eq!(complete(&k.who("worker"), &json!({ "id": "t1" })).unwrap()["changed"], false);
+    assert_eq!(on_done(&k.who("owner"), &json!({ "id": "t1" })).unwrap()["changed"], false);
+    assert_eq!(complete(&k.who("owner"), &json!({ "id": "t1" })).unwrap()["changed"], false);
     assert_eq!(k.occurrences("t1").len(), 1);
 }
 
 #[test]
 fn current_moves_from_occurrence_to_occurrence() {
     let k = started();
-    complete(&k.who("worker"), &json!({ "id": "t1" })).unwrap();
-    let r = complete(&k.who("worker"), &json!({ "id": "new-1" })).unwrap();
+    complete(&k.who("owner"), &json!({ "id": "t1" })).unwrap();
+    let r = complete(&k.who("owner"), &json!({ "id": "new-1" })).unwrap();
     assert_eq!(r["next"], "new-2");
     assert_eq!(r["due"], "2027-01-04T09:00:00Z");
     assert_eq!(k.refs("t1", "current"), json!(["new-2"]));
@@ -453,10 +471,10 @@ fn current_moves_from_occurrence_to_occurrence() {
 #[test]
 fn an_old_occurrence_completed_again_starts_nothing() {
     let k = started();
-    complete(&k.who("worker"), &json!({ "id": "t1" })).unwrap();
+    complete(&k.who("owner"), &json!({ "id": "t1" })).unwrap();
     // reopened and done again: it is no longer the current one
-    k.who("worker").order(&json!([{ "op": "update", "id": "t1", "types": { TASK: { "status": "open", "doneAt": null } } }])).unwrap();
-    assert_eq!(complete(&k.who("worker"), &json!({ "id": "t1" })).unwrap()["next"], Value::Null);
+    k.who("owner").order(&json!([{ "op": "update", "id": "t1", "types": { TASK: { "status": "open", "doneAt": null } } }])).unwrap();
+    assert_eq!(complete(&k.who("owner"), &json!({ "id": "t1" })).unwrap()["next"], Value::Null);
     assert_eq!(k.occurrences("t1").len(), 1);
 }
 
@@ -473,12 +491,22 @@ fn a_changed_template_aborts_the_whole_order() {
 }
 
 #[test]
-fn what_the_owner_cannot_read_is_skipped_and_reported() {
+fn another_worker_leaves_it_to_the_owner_who_sees_more() {
+    let mut k = started();
+    // the worker cannot see the related object of another module; the owner can
+    k.hidden.insert("worker", ["g1".to_string()].into());
+    let r = complete(&k.who("worker"), &json!({ "id": "t1" })).unwrap();
+    assert_eq!(r["pending"], true);
+    advance(&k.who("owner"), &json!({ "series": "t1" })).unwrap();
+    assert_eq!(k.refs("new-1", "concerns"), json!(["g1"]));
+}
+
+#[test]
+fn what_the_owner_cannot_see_is_not_carried_over() {
     let mut k = started();
     k.hidden.insert("owner", ["g1".to_string(), "boss".to_string()].into());
     complete(&k.who("caller"), &json!({ "id": "t1" })).unwrap();
-    let r = advance(&k.who("owner"), &json!({ "series": "t1" })).unwrap();
-    assert_eq!(r["skipped"], json!({ "concerns": ["g1"], "escalateTo": ["boss"] }));
+    advance(&k.who("owner"), &json!({ "series": "t1" })).unwrap();
     assert_eq!(k.obj("new-1")["references"], json!({ "series": ["t1"], "assignees": ["p1"], "parent": ["proj"] }));
 }
 
@@ -491,7 +519,7 @@ fn truncated_ends_are_read_completely() {
         t["referencesTruncated"] = json!(["assignees"]);
         t["allReferences"] = json!({ "assignees": ["p1", "p2"] });
     }
-    complete(&k.who("worker"), &json!({ "id": "t1" })).unwrap();
+    complete(&k.who("owner"), &json!({ "id": "t1" })).unwrap();
     assert_eq!(k.refs("new-1", "assignees"), json!(["p1", "p2"]));
 }
 
@@ -536,8 +564,35 @@ fn advance_without_a_template_ends_the_generator() {
 #[test]
 fn a_series_without_generator_asks_to_be_adopted() {
     let k = monthly();
-    let r = complete(&k.who("caller"), &json!({ "id": "t1" })).unwrap();
+    let r = complete(&k.who("worker"), &json!({ "id": "t1" })).unwrap();
     assert_eq!(r, json!({ "id": "t1", "changed": true, "next": null, "seriesNeedsAdoption": true, "series": "t1" }));
+    assert!(k.occurrences("t1").is_empty());
+}
+
+/// A series from before generators: occurrences with `series` and a copied rule, no `current`.
+fn older_series() -> Kernel {
+    let k = monthly();
+    for (id, due, status) in [("o1", "2026-12-07T09:00:00Z", "done"), ("o2", "2027-01-04T09:00:00Z", "open")] {
+        let mut o = task_view(id, json!({ "status": status, "due": due, "doneAt": if status == "done" { json!("2026-12-07T10:00:00Z") } else { Value::Null }, "recurrence": "FREQ=MONTHLY;BYDAY=1MO" }));
+        o["references"] = json!({ "series": ["t1"], "assignees": ["p1"] });
+        k.objects.borrow_mut().insert(id.into(), o);
+    }
+    k
+}
+
+#[test]
+fn an_older_series_asks_to_be_adopted_from_any_occurrence() {
+    let k = older_series();
+    for who in ["caller", "worker"] {
+        k.who("worker").order(&json!([{ "op": "update", "id": "o2", "types": { TASK: { "status": "open", "doneAt": null } } }])).unwrap();
+        let r = complete(&k.who(who), &json!({ "id": "o2" })).unwrap();
+        assert_eq!(r["seriesNeedsAdoption"], true, "{who}");
+        assert_eq!(r["series"], "t1");
+    }
+    assert!(k.objects.borrow().keys().all(|id| !id.starts_with("new-")));
+    // its occurrences still carry the copied rule, but none of them starts a series
+    assert_eq!(on_series_start(&k.who("worker"), &json!({ "id": "o1" })).unwrap(), json!({ "changed": false }));
+    assert!(k.generators.borrow().is_empty());
 }
 
 // ---------- adopting ----------
@@ -547,25 +602,57 @@ fn adopting_replaces_the_generator() {
     let k = started();
     let r = adopt_series(&k.who("worker"), &json!({ "id": "t1" })).unwrap();
     assert_eq!(r, json!({ "series": "t1", "generator": "g0", "replaced": true, "current": "t1" }));
+    // the new owner now gets the next occurrence at once
+    assert_eq!(complete(&k.who("worker"), &json!({ "id": "t1" })).unwrap()["next"], "new-1");
     assert_eq!(k.generators_of("t1"), vec![("g0".to_string(), "worker")]);
 }
 
 #[test]
 fn adopting_an_older_series_finds_its_latest_occurrence() {
-    let mut k = monthly();
-    for (id, due, status) in [("o1", "2026-12-07T09:00:00Z", "done"), ("o2", "2027-01-04T09:00:00Z", "open")] {
-        let mut o = task_view(id, json!({ "status": status, "due": due, "recurrence": "FREQ=MONTHLY;BYDAY=1MO" }));
-        o["references"] = json!({ "series": ["t1"] });
-        k.objects.borrow_mut().insert(id.into(), o);
-    }
-    k.creators.insert("caller");
+    let k = older_series();
     let r = adopt_series(&k.who("worker"), &json!({ "id": "t1" })).unwrap();
     assert_eq!(r["current"], "o2");
     assert_eq!(k.refs("t1", "current"), json!(["o2"]));
-    // the old occurrence still carrying a rule is no template
-    assert_eq!(on_series_start(&k.who("worker"), &json!({ "id": "o1" })).unwrap(), json!({ "changed": false }));
-    let r = complete(&k.who("caller"), &json!({ "id": "o2" })).unwrap();
+    // the new owner completes: next at once; an assignee would get pending
+    let r = complete(&k.who("worker"), &json!({ "id": "o2" })).unwrap();
     assert_eq!(r["due"], "2027-02-01T09:00:00Z");
+    assert_eq!(k.refs("t1", "current"), json!([r["next"]]));
+}
+
+#[test]
+fn adopting_catches_up_a_done_occurrence() {
+    let k = older_series();
+    k.who("worker").order(&json!([{ "op": "update", "id": "o2", "types": { TASK: { "status": "done" } } }])).unwrap();
+    let r = adopt_series(&k.who("worker"), &json!({ "id": "t1" })).unwrap();
+    assert_eq!(r["next"], "new-1");
+    assert_eq!(r["due"], "2027-02-01T09:00:00Z");
+}
+
+#[test]
+fn starting_or_adopting_needs_the_right_to_create() {
+    let k = monthly();
+    let e = err(on_series_start(&k.who("caller"), &json!({ "id": "t1" })));
+    assert_eq!(e["error_id"], "tasks.series_needs_create");
+    assert_eq!(e["status"], 422);
+    on_series_start(&k.who("owner"), &json!({ "id": "t1" })).unwrap();
+    // an assignee may write the template but not take the series over
+    assert_eq!(err_id(adopt_series(&k.who("caller"), &json!({ "id": "t1" }))), "tasks.series_needs_create");
+    assert_eq!(k.generators_of("t1"), vec![("g0".to_string(), "owner")]);
+}
+
+#[test]
+fn a_rule_is_checked_whenever_it_is_written() {
+    let k = Kernel::with(vec![
+        task_view("a", json!({ "status": "open", "recurrence": "FREQ=WEEKLY" })),
+        task_view("b", json!({ "status": "open", "recurrence": "   " })),
+        task_view("c", json!({ "status": "open", "recurrence": "FREQ=SECONDLY" })),
+        task_view("d", json!({ "status": "open" })),
+    ]);
+    let c = k.who("caller");
+    assert!(check_rule(&c, &json!({ "id": "a" })).is_ok());
+    assert_eq!(err_id(check_rule(&c, &json!({ "id": "b" }))), "tasks.unsupported_rrule");
+    assert_eq!(err_id(check_rule(&c, &json!({ "id": "c" }))), "tasks.unsupported_rrule");
+    assert!(check_rule(&c, &json!({ "id": "d" })).is_ok());
 }
 
 #[test]

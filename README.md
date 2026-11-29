@@ -54,19 +54,22 @@ A series is a task with a rule in `recurrence`: its template. The occurrences po
 template; occurrences carry none.
 
 - **Starting:** setting `recurrence` on a task gives the series a generator of the module, named
-  `series:<template>`, in the identity of whoever set the rule (the owner of the series). A rule
-  this module cannot handle is refused at once (`tasks.unsupported_rrule`).
+  `series:<template>`, in the identity of whoever set the rule (the owner of the series), who must
+  be allowed to create tasks there (`tasks.series_needs_create`). Every rule written is checked at
+  the end of the order; one this module cannot run (or a blank one) refuses the order
+  (`tasks.unsupported_rrule`).
 - **The next occurrence** is created once the current one is done:
-  - at once, when the person completing it may create tasks (and deadlines, for a task with a
-    deadline) in its room without a condition;
-  - otherwise by the generator, which looks every hour, with the owner's rights. `complete` then
-    answers `"pending": true`.
+  - at once, when the owner completes it and may create tasks (and, for a task with a deadline,
+    deadlines in its room, which needs read on the room, e.g. `base:reader`) without a condition;
+  - otherwise by the generator, which looks every hour, with the owner's rights, so that it
+    carries over what the owner sees. `complete` then answers `"pending": true`.
 - **Ending:** emptying `recurrence` or deleting the template removes the generator. `UNTIL` and
   `COUNT` end the series too.
 - **Adopting:** `POST /v1/modules/tasks/ops/adoptSeries` with `{ "id": "<template>" }` replaces
-  the generator by one in the caller's identity; it needs write on the template. A series without
-  a generator (one started before generators existed) answers `"seriesNeedsAdoption": true` on
-  completion and goes on once someone adopts it.
+  the generator by one in the caller's identity; it needs write on the template and the right to
+  create tasks. An occurrence already done is followed up at once. A series without a generator
+  (one started before generators existed) answers `"seriesNeedsAdoption": true` on completion of
+  any of its tasks and goes on once someone adopts it.
 
 The next occurrence:
 
@@ -77,7 +80,7 @@ The next occurrence:
 - carries a `tasks:Deadline` facet over with `direction`, `effect` and `basis`;
 - is created in the room of the completed task;
 - is linked to the same assignees, related objects, parent and escalation targets, as far as its
-  creator can read them; the others are listed in the result as `skipped`;
+  creator can see them;
 - is created exactly once: the completed task gets `advancedAt`, and the order fails with
   `version.changed` if the template or the task changed meanwhile (the next run tries again).
 
