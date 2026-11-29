@@ -10,7 +10,8 @@ import { Carrier, Person } from "@i3cm/base";
  * (resubmission), `followUpAt` is when to follow up on a task that waits for someone else,
  * `plannedAt` is an appointment for doing it. "Overdue" is not a status; it is derived from
  * `due` and the current time. Completing a task (the operation `complete` or setting `status` to
- * `done`) sets `doneAt`; the next occurrence of a series follows (see `recurrence`).
+ * `done` on an existing task) sets `doneAt`; the next occurrence of a series follows (see
+ * `recurrence`). A task created as `done` gets no `doneAt`.
  */
 @ns("tasks")
 export class Task {
@@ -21,6 +22,7 @@ export class Task {
   @indexed deferredTo?: DateTime;
   @indexed followUpAt?: DateTime;
   @indexed plannedAt?: DateTime;
+  /** Set when the task is completed, cleared when it is set back from `done`. */
   doneAt?: DateTime;
   /** Whom or what the task waits for while its status is `waiting`. */
   waitingFor?: string;
@@ -28,16 +30,18 @@ export class Task {
   origin?: string;
   /**
    * Rule for a series (RFC 5545), only on its template: the task the occurrences point to with
-   * `series`. The next occurrence is created once the current one is done.
+   * `series`. The next occurrence is created once the current one is done. Only the rules the
+   * module can run are accepted (see the README).
    */
   recurrence?: Recurrence;
   assignees!: Ref<Carrier, "assignedTasks">[];
   editor?: Ref<Person, "taskEdits">;
   @partOf @ordered parent?: Ref<Task, "subtasks">;
+  /** On an occurrence: the template of its series. */
   series?: Ref<Task, "occurrences">;
   /** On a template: its latest occurrence (empty while the template is the only one). */
   current?: Ref<Task, "currentOf">;
-  /** When the next occurrence was created after this one. */
+  /** When the next occurrence was created after this one, or the series ended with it. */
   @indexed advancedAt?: DateTime;
   concerns!: Ref<AnyObject, "relatedTasks">[];
   /** When the task was escalated; empty means not escalated. Emptying it arms the escalation again. */

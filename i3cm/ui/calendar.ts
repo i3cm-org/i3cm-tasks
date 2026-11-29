@@ -10,7 +10,8 @@ export function objectAddress(id: string): string {
  * `<tasks-calendar>`: the dates of tasks and deadlines as a month or week calendar. Due dates
  * (deadlines marked by direction), advance reminders of deadlines, appointments, resubmissions
  * and follow-ups; tasks that are done only on request. The data is read through the frame's
- * `api`, so the calendar shows what the caller may read and nothing else.
+ * `api`, so the calendar shows what the caller may read and nothing else. The attribute
+ * `view="week"` starts with the week; the month is the default.
  */
 export class CalendarElement extends I3cmElement {
   view: View = "month";

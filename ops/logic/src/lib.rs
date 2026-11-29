@@ -6,7 +6,9 @@
 //! Every series has one generator of the module, named `series:<template>`, that runs `advance`
 //! hourly in the identity of whoever started or adopted the series. `advance` creates the next
 //! occurrence once the current one is done, with that person's rights. Completing a task creates it
-//! at once when the person completing it may create tasks; otherwise the generator follows.
+//! at once when the person completing it owns the generator, may create tasks without a condition
+//! and the task carries no deadline; otherwise the generator follows. A series without a generator
+//! waits until someone adopts it (`adopt_series`).
 
 pub mod rrule;
 
@@ -159,7 +161,8 @@ fn remove_generator(host: &dyn Host, template: &str) -> Result<bool, String> {
     }
 }
 
-/// Creates the series generator in the handle's identity.
+/// Creates the series generator in the handle's identity. A drone account cannot own one
+/// (`tasks.series_needs_person`).
 fn create_generator(host: &dyn Host, template: &str) -> Result<String, String> {
     let request = json!({ "action": "create", "rrule": GENERATOR_RULE, "name": generator_name(template),
         "target": { "op": "tasks:advance", "params": { "series": template } } });
@@ -170,7 +173,7 @@ fn create_generator(host: &dyn Host, template: &str) -> Result<String, String> {
             e
         }
     })?;
-    out["id"].as_str().map(String::from).ok_or_else(|| error_with("tasks.internal", 500, "the kernel returned no generator ID", "Report this to the operator.", json!({})))
+    out["id"].as_str().map(String::from).ok_or_else(|| error_with("tasks.internal", 400, "the kernel returned no generator ID", "Report this to the operator.", json!({})))
 }
 
 /// The view of the template and of its current occurrence (the template itself while it has none).
@@ -202,7 +205,8 @@ fn needs_next(view: &Value) -> bool {
 
 /// Creates the next occurrence after the current one, in the handle's identity, in one order that
 /// also moves `current` and marks the current one `advancedAt`. Fails with `version.changed` if
-/// the template or the current occurrence changed since they were read.
+/// the template or the current occurrence changed since they were read. When the rule is used up
+/// (`COUNT`, `UNTIL`) only the mark is written and the generator removed (`seriesEnded`).
 fn create_next(host: &dyn Host, s: &Series) -> Result<Value, String> {
     let now = host.now();
     let task = task_of(&s.cview, &s.current)?;
@@ -243,7 +247,7 @@ fn create_next(host: &dyn Host, s: &Series) -> Result<Value, String> {
     ops.push(json!({ "op": "link", "reference": "tasks:Task.current", "from": s.template, "to": "next" }));
     ops.push(mark);
     let created = host.order(&json!({ "ops": ops, "expectVersions": expect }))?;
-    let next = created["next"].as_str().ok_or_else(|| error_with("tasks.internal", 500, "the kernel returned no ID for the new occurrence", "Report this to the operator.", json!({})))?;
+    let next = created["next"].as_str().ok_or_else(|| error_with("tasks.internal", 400, "the kernel returned no ID for the new occurrence", "Report this to the operator.", json!({})))?;
     Ok(json!({ "next": next, "due": stamp(next_due) }))
 }
 
@@ -299,7 +303,9 @@ fn merge(mut a: Value, b: Value) -> Value {
 }
 
 /// `complete {id}`: marks the task done and sets `doneAt`; for the current occurrence of a series
-/// see `after_done`. The references of the next occurrence come from the task.
+/// see `after_done`. The references of the next occurrence come from the task. Answers
+/// `{id, changed}` and, when it changed the task, what `after_done` answers (`next`, with `due`,
+/// `pending`, `seriesEnded` or `seriesNeedsAdoption` and `series`).
 pub fn complete(host: &dyn Host, params: &Value) -> Result<Value, String> {
     let id = params["id"].as_str().ok_or_else(|| error("tasks.bad_params", "parameter id (the task) is required", "Call complete with {\"id\": \"<task>\"}.", json!({})))?;
     if let Some(key) = params.as_object().into_iter().flat_map(|m| m.keys()).find(|k| *k != "id") {
@@ -347,7 +353,8 @@ pub fn on_done(host: &dyn Host, params: &Value) -> Result<Value, String> {
 }
 
 /// Filter hook `onSeriesStart` (a task entered `@seriesRoot`): a template gets its generator in the
-/// identity of the order. Occurrences (with `series`) are no templates and are left alone.
+/// identity of the order, which needs the right to create tasks there
+/// (`tasks.series_needs_create`). Occurrences (with `series`) are no templates and are left alone.
 pub fn on_series_start(host: &dyn Host, params: &Value) -> Result<Value, String> {
     let Some(id) = params["id"].as_str() else { return Ok(json!({ "changed": false })) };
     let view = host.get(id)?;
@@ -386,8 +393,11 @@ pub fn advance(host: &dyn Host, params: &Value) -> Result<Value, String> {
 }
 
 /// `adoptSeries {id}`: the caller takes over the series of the template `id`. Its generator is
-/// replaced by one in the caller's identity. A series from before `current` existed gets it set
-/// to its latest occurrence.
+/// replaced by one in the caller's identity, who needs write on the template and the right to
+/// create tasks. A series from before `current` existed gets it set to its latest occurrence. An
+/// occurrence already done gets its successor at once, unless it carries a deadline (then the
+/// generator follows). Answers `{series, generator, replaced, current}` and, with a successor,
+/// what `create_next` answers.
 pub fn adopt_series(host: &dyn Host, params: &Value) -> Result<Value, String> {
     let id = params["id"].as_str().ok_or_else(|| error("tasks.bad_params", "parameter id (the template) is required", "Call adoptSeries with {\"id\": \"<template task>\"}.", json!({})))?;
     let view = host.get(id)?;
@@ -469,9 +479,10 @@ fn escalation_candidates(host: &dyn Host) -> Result<Vec<String>, String> {
     Ok(out)
 }
 
-/// Schedule `escalate` (hourly, as the module's account `tasks:system`): marks due tasks with `escalatedAt` and adds the
-/// targets of `escalateTo` to `assignees`. Each task is escalated once; emptying `escalatedAt` arms
-/// it again.
+/// Schedule `escalate` (hourly, as the module's account `tasks:system`): marks the tasks found by
+/// `ESCALATE_DEADLINES` and `ESCALATE_TASKS` with `escalatedAt` and adds the targets of `escalateTo`
+/// to `assignees`. Each task is escalated once; emptying `escalatedAt` arms it again. Answers
+/// `{escalated: [id, …]}`.
 pub fn escalate(host: &dyn Host) -> Result<Value, String> {
     let now = stamp(host.now());
     let mut done = vec![];
@@ -494,8 +505,10 @@ pub fn escalate(host: &dyn Host) -> Result<Value, String> {
     Ok(json!({ "escalated": done }))
 }
 
-/// The type parts of the next occurrence: copied fields (not the rule, which stays on the template), the new `due`, date fields shifted by the
-/// same distance, and the deadline facet if the completed task carried one.
+/// The type parts of the next occurrence: `subject` and `description` (not the rule, which stays on
+/// the template), status `open`, the new `due`, `plannedAt`, `deferredTo` and a deadline's
+/// `reminderAt` shifted by the same distance (dropped when the completed task had no `due`), and
+/// the deadline facet if the completed task carried one.
 pub fn next_occurrence(task: &Map<String, Value>, deadline: Option<&Map<String, Value>>, due: Option<DateTime<Utc>>, next_due: DateTime<Utc>) -> Value {
     let shift: Option<Duration> = due.map(|d| next_due - d);
     let mut t = Map::new();

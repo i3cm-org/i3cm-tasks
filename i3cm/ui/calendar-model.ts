@@ -26,7 +26,8 @@ export interface Entry {
   direction: string | null;
 }
 
-/** The dates the calendar reads: one list request per type and attribute (all indexed). */
+/** The dates the calendar reads: per type and attribute (all indexed) one list request, continued
+ *  page by page. Due dates and deadlines come from the same source. */
 export const SOURCES: { type: string; attr: string; kind: Kind }[] = [
   { type: "tasks:Task", attr: "due", kind: "due" },
   { type: "tasks:Deadline", attr: "reminderAt", kind: "reminder" },
@@ -91,9 +92,9 @@ interface ObjectView { id: string; parts?: Part[] }
 const attrs = (o: ObjectView | undefined, type: string) => o?.parts?.find((p) => p.type === type)?.attributes ?? {};
 const str = (v: unknown) => (typeof v === "string" ? v : null);
 
-/** All entries between `from` and `to` (exclusive) that the caller may read. Tasks that are done
- *  are left out unless `done` is set, as in the views. `truncated` says that a source had more
- *  rows than the calendar reads. */
+/** All entries between `from` and `to` (exclusive) that the caller may read, sorted by date, then
+ *  kind, then title. Tasks that are done are left out unless `done` is set, as in the views.
+ *  `truncated` says that a source had more rows than the calendar reads (`PAGE` × `MAX_PAGES`). */
 export async function load(api: Fetch, from: Date, to: Date, done = false): Promise<{ entries: Entry[]; truncated: boolean }> {
   const last = stamp(new Date(to.getTime() - 1000));
   let truncated = false;

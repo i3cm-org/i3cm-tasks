@@ -1,5 +1,5 @@
 // Tests of the calendar's data (no browser):
-//   TZ=Europe/Berlin node --experimental-strip-types --test test/ui/
+//   TZ=Europe/Berlin node --experimental-strip-types --test test/ui/*.test.mjs
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { BATCH, MAX_PAGES, PAGE, SOURCES, byDay, dayKey, load, range, shift, stamp } from "../../i3cm/ui/calendar-model.ts";

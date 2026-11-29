@@ -26,11 +26,13 @@ export const filters: Record<string, FilterDef> = {
 };
 /**
  * Code in ops/. `complete` marks a task done and sets doneAt; `onDone` does the same when a task is
- * set to done in any other way. A template entering `@seriesRoot` gets a generator in the identity
- * of whoever set the rule (`onSeriesStart`), which runs `advance` hourly: it creates the next
- * occurrence once the current one is done. Leaving `@seriesRoot` removes it (`onSeriesEnd`).
- * `adoptSeries` lets someone take over a series. `checkRule` refuses a rule the module cannot run. `escalate` marks overdue tasks and deadlines
- * whose reminder date has come and adds `escalateTo` to the assignees.
+ * set to done in any other way, and clears doneAt when a done task is set back. A template entering
+ * `@seriesRoot` gets a generator in the identity of whoever set the rule (`onSeriesStart`), which
+ * runs `advance` hourly: it creates the next occurrence once the current one is done (the owner of
+ * the generator gets it at once on completing, unless the task carries a deadline). Leaving
+ * `@seriesRoot` removes the generator (`onSeriesEnd`). `adoptSeries` lets someone take over a
+ * series. `checkRule` refuses a rule the module cannot run. `escalate` marks overdue tasks and
+ * deadlines against us whose reminder date has come and adds `escalateTo` to the assignees.
  */
 export const operations: OperationDef[] = [
   { name: "complete" },
@@ -42,6 +44,7 @@ export const operations: OperationDef[] = [
   { name: "checkRule" },
   { name: "escalate" },
 ];
+/** `checkRule` runs once at the end of every order that creates or updates a task. */
 export const hooks: HookDef[] = [
   { type: "tasks:Task", on: "update", phase: "after", op: "onDone" },
   { type: "tasks:Task", on: "create", phase: "commit", op: "checkRule" },
@@ -49,4 +52,5 @@ export const hooks: HookDef[] = [
   { filter: "@seriesRoot", on: "enter", op: "onSeriesStart" },
   { filter: "@seriesRoot", on: "leave", op: "onSeriesEnd" },
 ];
+/** Runs as the module's account (`carriers`). */
 export const schedules: ScheduleDef[] = [ { op: "escalate", rrule: "FREQ=HOURLY" } ];
