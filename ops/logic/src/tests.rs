@@ -14,6 +14,8 @@ struct Kernel {
     creators: HashSet<&'static str>,
     /// Identities without write on templates.
     no_write: HashSet<&'static str>,
+    /// Identities that may create tasks but not deadlines.
+    no_deadline: HashSet<&'static str>,
     /// Drone identities, which own no generators.
     drones: HashSet<&'static str>,
     /// (id, name, identity, params) of the module's generators.
@@ -243,8 +245,10 @@ impl Host for As<'_> {
         Ok(self.get(id).is_ok() && !self.k.no_write.contains(self.who))
     }
 
-    fn may_create(&self, _room: Option<&str>) -> bool {
-        self.k.creators.contains(self.who)
+    fn may_create(&self, room: &str, t: &str) -> bool {
+        assert_eq!(room, "r1");
+        assert!(t == TASK || t == DEADLINE);
+        self.k.creators.contains(self.who) && !(t == DEADLINE && self.k.no_deadline.contains(self.who))
     }
 
     fn now(&self) -> DateTime<Utc> {
@@ -412,6 +416,14 @@ fn whoever_may_create_gets_the_next_occurrence_at_once() {
     assert_eq!(r["next"], "new-1");
     assert_eq!(advance(&k.who("owner"), &json!({ "series": "t1" })).unwrap()["changed"], false);
     assert_eq!(k.occurrences("t1"), vec!["new-1"]);
+}
+
+#[test]
+fn without_create_on_deadlines_the_generator_follows() {
+    let mut k = started();
+    k.no_deadline = ["worker"].into();
+    assert_eq!(complete(&k.who("worker"), &json!({ "id": "t1" })).unwrap()["pending"], true);
+    assert!(k.occurrences("t1").is_empty());
 }
 
 #[test]

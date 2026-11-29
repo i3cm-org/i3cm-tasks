@@ -57,7 +57,8 @@ template; occurrences carry none.
   `series:<template>`, in the identity of whoever set the rule (the owner of the series). A rule
   this module cannot handle is refused at once (`tasks.unsupported_rrule`).
 - **The next occurrence** is created once the current one is done:
-  - at once, when the person completing it may create tasks;
+  - at once, when the person completing it may create tasks (and deadlines, for a task with a
+    deadline) in its room without a condition;
   - otherwise by the generator, which looks every hour, with the owner's rights. `complete` then
     answers `"pending": true`.
 - **Ending:** emptying `recurrence` or deleting the template removes the generator. `UNTIL` and

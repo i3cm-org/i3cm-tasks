@@ -48,9 +48,9 @@ impl Host for Kernel<'_> {
         self.conn().may(id, art)
     }
 
-    /// The kernel cannot answer this yet; the series generator then creates the next occurrence.
-    fn may_create(&self, _room: Option<&str>) -> bool {
-        false
+    /// A right under a condition, or an error, counts as no: the series generator follows.
+    fn may_create(&self, room: &str, t: &str) -> bool {
+        self.conn().may(room, &format!("create@{t}")).unwrap_or(false)
     }
 
     fn now(&self) -> DateTime<Utc> {

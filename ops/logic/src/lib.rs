@@ -49,8 +49,9 @@ pub trait Host {
     fn generator(&self, request: &Value) -> Result<Value, String>;
     /// May the identity do `art` on the object now?
     fn may(&self, id: &str, art: &str) -> Result<bool, String>;
-    /// May the identity create tasks in the room now? `false` when the kernel cannot tell.
-    fn may_create(&self, room: Option<&str>) -> bool;
+    /// May the identity create an object of type `t` in the room `room` now? `false` when the
+    /// kernel cannot tell, or when the right depends on a condition.
+    fn may_create(&self, room: &str, t: &str) -> bool;
     fn now(&self) -> DateTime<Utc>;
 }
 
@@ -252,7 +253,9 @@ fn after_done(host: &dyn Host, view: &Value, id: &str) -> Result<Value, String> 
     if s.current != id || !needs_next(&s.cview) {
         return Ok(json!({ "next": null }));
     }
-    if host.may_create(s.cview["room"].as_str()) {
+    let room = s.cview["room"].as_str().unwrap_or(id);
+    let facet_ok = part(&s.cview, DEADLINE).is_none() || host.may_create(room, DEADLINE);
+    if host.may_create(room, TASK) && facet_ok {
         return create_next(host, &s);
     }
     if find_generator(host, &template)?.is_some() {
