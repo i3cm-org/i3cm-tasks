@@ -17,7 +17,9 @@ its code (`ops/`, a WebAssembly component).
 - `i3cm/types/` — types
 - `i3cm/aspects/` — aspects
 - `i3cm/i18n/{de,en}.ftl` — texts
-- `i3cm/ui/<namespace>.html` — UI templates
+- `i3cm/ui/tasks.html` — UI templates and the calendar page
+- `i3cm/ui/*.ts` — browser code: the calendar component `<tasks-calendar>`
+- `test/ui/` — tests of the browser code (Node's test runner, no browser)
 - `ops/` — module code: `logic/` (plain Rust, tested on the host) and `component/`
   (the component for the kernel's WIT world `i3cm:module`, `ops/wit/module.wit`)
 
@@ -32,6 +34,22 @@ its code (`ops/`, a WebAssembly component).
 
 Assigning reads the carrier at the other end, so workers also need `base:reader` (or another
 profile with read on `base:Carrier`).
+
+## Calendar
+
+The page "Calendar" (button in the header of the UI) shows the dates of tasks as a month or a week,
+Monday to Sunday, in the browser's time zone:
+
+- due dates; a due date of a task with a deadline facet is a deadline, marked by its direction
+  (against us, for us);
+- advance reminders of deadlines (`reminderAt`);
+- appointments (`plannedAt`), resubmissions (`deferredTo`) and follow-ups (`followUpAt`).
+
+Each kind can be hidden; tasks that are done are hidden unless "Show done tasks" is ticked. An entry
+opens its task. The calendar reads through the public API with the caller's token (one list request
+per kind and range, `GET /v1/types/{type}/objects?attr=…&from=…&to=…`, then the tasks in batches),
+so it shows what the caller may read, like the views. It reads at most 5,000 dates per kind and
+range and says so when there are more.
 
 ## Operations
 
@@ -122,6 +140,14 @@ From a checkout of the i3cm base (`i3cm-org/i3cm-base`):
 
 ```sh
 node tools/typecat/typecat.mjs check types --module /path/to/i3cm-tasks
+```
+
+Browser code (`I3CM_FRAME_UI` points to the frame's `ui/` directory of the base; without it the
+component tests are skipped):
+
+```sh
+I3CM_FRAME_UI=$KERNEL/ui TZ=Europe/Berlin \
+  node --experimental-strip-types --import ./test/ui/frame-hook.mjs --test test/ui/*.test.mjs
 ```
 
 Code and package:
