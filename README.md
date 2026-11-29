@@ -59,8 +59,8 @@ template; occurrences carry none.
   the end of the order; one this module cannot run (or a blank one) refuses the order
   (`tasks.unsupported_rrule`).
 - **The next occurrence** is created once the current one is done:
-  - at once, when the owner completes it and may create tasks (and, for a task with a deadline,
-    deadlines in its room, which needs read on the room, e.g. `base:reader`) without a condition;
+  - at once, when the owner completes it, may create tasks without a condition and the task has
+    no deadline (whether a new task may carry a deadline cannot be asked before it exists);
   - otherwise by the generator, which looks every hour, with the owner's rights, so that it
     carries over what the owner sees. `complete` then answers `"pending": true`.
 - **Ending:** emptying `recurrence` or deleting the template removes the generator. `UNTIL` and

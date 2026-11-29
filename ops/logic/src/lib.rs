@@ -247,11 +247,12 @@ fn create_next(host: &dyn Host, s: &Series) -> Result<Value, String> {
     Ok(json!({ "next": next, "due": stamp(next_due) }))
 }
 
-/// May the identity create the next occurrence of the series (with its deadline facet)?
+/// May the identity create the next occurrence of the series at once? A deadline facet is created
+/// together with the task, and the kernel has no question for that (a type with a host is only
+/// asked for at an existing host), so an occurrence with a deadline is left to the generator: a
+/// failed order would abort completing the task as well.
 fn may_create_next(host: &dyn Host, s: &Series) -> bool {
-    // a deadline facet is already attached to the current occurrence, so ask its room
-    let deadline_ok = part(&s.cview, DEADLINE).is_none() || s.cview["room"].as_str().is_some_and(|room| host.may_create(room, DEADLINE));
-    host.may_create(&s.current, TASK) && deadline_ok
+    part(&s.cview, DEADLINE).is_none() && host.may_create(&s.current, TASK)
 }
 
 /// After a task was marked done: a series without generator asks to be adopted. The owner of the

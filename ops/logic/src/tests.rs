@@ -14,8 +14,6 @@ struct Kernel {
     creators: HashSet<&'static str>,
     /// Identities without write on templates.
     no_write: HashSet<&'static str>,
-    /// Identities that may create tasks but not deadlines.
-    no_deadline: HashSet<&'static str>,
     /// Drone identities, which own no generators.
     drones: HashSet<&'static str>,
     /// (id, name, identity, params) of the module's generators.
@@ -254,14 +252,15 @@ impl Host for As<'_> {
         Ok(self.get(id).is_ok() && !self.k.no_write.contains(self.who))
     }
 
-    /// Tasks are asked for at a task, deadlines at its room (the facet is attached to the task).
+    /// As the kernel answers: a task of its own beside an object, a deadline only at a task that
+    /// has none yet.
     fn may_create(&self, target: &str, t: &str) -> bool {
-        if t == DEADLINE {
-            assert_eq!(target, "r1");
-        } else {
-            assert!(self.k.objects.borrow().contains_key(target), "create@{t} asked at {target}");
+        let objects = self.k.objects.borrow();
+        let o = objects.get(target).unwrap_or_else(|| panic!("create@{t} asked at {target}"));
+        if t == DEADLINE && (part(o, TASK).is_none() || part(o, DEADLINE).is_some()) {
+            return false;
         }
-        self.k.creators.contains(self.who) && !(t == DEADLINE && self.k.no_deadline.contains(self.who))
+        self.k.creators.contains(self.who)
     }
 
     fn me(&self) -> String {
@@ -281,24 +280,35 @@ fn err_id(r: Result<Value, String>) -> Value {
     err(r)["error_id"].clone()
 }
 
-/// A monthly series template with a deadline and all four carried references. `owner` and
-/// `worker` may create tasks, `caller` (an assignee) may not.
+/// A monthly series template with all four carried references. `owner` and `worker` may create
+/// tasks, `caller` (an assignee) may not.
 fn monthly() -> Kernel {
     let mut t = json!({ "id": "t1", "room": "r1", "_version": 1, "parts": [
         { "type": TASK, "attributes": { "subject": "Monthly report", "status": "in_progress", "recurrence": "FREQ=MONTHLY;BYDAY=1MO",
-            "due": "2026-11-02T09:00:00Z", "plannedAt": "2026-10-30T09:00:00Z", "followUpAt": "2026-11-01T09:00:00Z" } },
-        { "type": DEADLINE, "attributes": { "direction": "against_us", "reminderAt": "2026-10-26T09:00:00Z", "effect": "Penalty", "basis": null } } ] });
+            "due": "2026-11-02T09:00:00Z", "plannedAt": "2026-10-30T09:00:00Z", "followUpAt": "2026-11-01T09:00:00Z" } } ] });
     t["references"] = json!({ "assignees": ["p1"], "concerns": ["g1"], "parent": ["proj"], "escalateTo": ["boss"] });
     let mut k = Kernel::with(vec![t, other("p1"), other("g1"), other("proj"), other("boss"), other("p2")]);
     k.creators = ["owner", "worker"].into();
     k
 }
 
-/// `monthly` with its generator, started by `owner`.
-fn started() -> Kernel {
+/// `monthly` whose template carries a deadline facet.
+fn monthly_deadline() -> Kernel {
     let k = monthly();
+    k.objects.borrow_mut().get_mut("t1").unwrap()["parts"].as_array_mut().unwrap().push(
+        json!({ "type": DEADLINE, "attributes": { "direction": "against_us", "reminderAt": "2026-10-26T09:00:00Z", "effect": "Penalty", "basis": null } }));
+    k
+}
+
+/// `k` with its generator, started by `owner`.
+fn start(k: Kernel) -> Kernel {
     on_series_start(&k.who("owner"), &json!({ "id": "t1" })).unwrap();
     k
+}
+
+/// `monthly` with its generator, started by `owner`.
+fn started() -> Kernel {
+    start(monthly())
 }
 
 // ---------- completing ----------
@@ -403,7 +413,7 @@ fn the_generator_of_another_series_is_never_touched() {
 
 #[test]
 fn an_assignee_completes_and_the_generator_follows() {
-    let k = started();
+    let k = start(monthly_deadline());
     let r = complete(&k.who("caller"), &json!({ "id": "t1" })).unwrap();
     assert_eq!(r, json!({ "id": "t1", "changed": true, "next": null, "pending": true }));
     assert!(k.occurrences("t1").is_empty());
@@ -437,9 +447,8 @@ fn the_owner_gets_the_next_occurrence_at_once() {
 }
 
 #[test]
-fn without_create_on_deadlines_the_generator_follows() {
-    let mut k = started();
-    k.no_deadline = ["owner"].into();
+fn with_a_deadline_the_generator_follows() {
+    let k = start(monthly_deadline());
     assert_eq!(complete(&k.who("owner"), &json!({ "id": "t1" })).unwrap()["pending"], true);
     assert!(k.occurrences("t1").is_empty());
 }
