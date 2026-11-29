@@ -24,16 +24,14 @@ its code (`ops/`, a WebAssembly component).
 ## Profiles
 
 - `tasks:reader` reads tasks and deadlines.
-- `tasks:worker` also writes, creates, places and deletes them, and assigns them (`grant`).
-- `tasks:assignee` reads and writes the tasks the account is assigned to (`assignees`).
+- `tasks:worker` also writes, creates, places and deletes them, and so assigns them.
+- `tasks:assignee` reads and writes the tasks the account is assigned to (`assignees`), and may
+  hand them on to others.
 - `tasks:escalation` reads the tasks the account is an escalation target of (`escalateTo`).
-- `tasks:system` is only for the module's own account.
+- `tasks:system` is only for the module's own account, which escalates.
 
 Assigning reads the carrier at the other end, so workers also need `base:reader` (or another
 profile with read on `base:Carrier`).
-
-`assignees` and `escalateTo` are rights-relevant: linking or unlinking them needs `grant` on the
-task. An assignee therefore cannot assign others or themselves to further tasks.
 
 ## Operations
 
@@ -41,43 +39,46 @@ task. An assignee therefore cannot assign others or themselves to further tasks.
 
 There are two ways to complete a task:
 
-- the operation `complete`: `POST /v1/modules/tasks/ops/complete`, or the "Done" button in
-  every task snippet;
+- the operation `complete`: `POST /v1/modules/tasks/ops/complete` with `{ "id": "<task>" }`, or
+  the "Done" button in every task snippet;
 - setting `status` to `done` in any other way (form, view, `PATCH`).
 
-```json
-{ "id": "<task>", "concerns": ["<object>"], "parent": "<task>", "series": "<template task>" }
-```
+`complete` takes only `id`; other parameters fail with `tasks.bad_params`. A completed task gets
+`doneAt`. A task that is already done stays unchanged. Setting a done task back to another status
+clears `doneAt`.
 
-`complete` needs only `id`. The other parameters replace the reference end of the same name.
-Without them, the task's own references are used. `assignees` and `escalateTo` decide who may
-access a task, so they are always taken over from the task; passing them fails with
-`tasks.bad_params`.
+### Series
 
-When a task is completed:
+A series is a task with a rule in `recurrence`: its template. The occurrences point to it with
+`series`, and the template points to the latest one with `current`. The rule stays on the
+template; occurrences carry none.
 
-- it gets `doneAt`. A task that is already done stays unchanged. Setting a done task back to
-  another status clears `doneAt`.
-- if it belongs to a series, the next occurrence is created exactly once:
-  - the rule comes from the task's `recurrence`, or else from its template (`series`);
-  - the occurrence gets the first date of the rule after the completed task's `due`, or after now
-    if there is no `due`;
-  - it keeps `subject`, `description` and `recurrence`;
-  - `plannedAt`, `deferredTo` and a deadline's `reminderAt` move by the same distance;
-  - a `tasks:Deadline` facet is carried over with `direction`, `effect` and `basis`;
-  - it is linked to the same assignees, related objects, parent and escalation targets;
-  - `series` points to the template.
+- **Starting:** setting `recurrence` on a task gives the series a generator of the module, named
+  `series:<template>`, in the identity of whoever set the rule (the owner of the series). A rule
+  this module cannot handle is refused at once (`tasks.unsupported_rrule`).
+- **The next occurrence** is created once the current one is done:
+  - at once, when the person completing it may create tasks;
+  - otherwise by the generator, which looks every hour, with the owner's rights. `complete` then
+    answers `"pending": true`.
+- **Ending:** emptying `recurrence` or deleting the template removes the generator. `UNTIL` and
+  `COUNT` end the series too.
+- **Adopting:** `POST /v1/modules/tasks/ops/adoptSeries` with `{ "id": "<template>" }` replaces
+  the generator by one in the caller's identity; it needs write on the template. A series without
+  a generator (one started before generators existed) answers `"seriesNeedsAdoption": true` on
+  completion and goes on once someone adopts it.
 
-Rights:
+The next occurrence:
 
-- references are read with the caller's rights, and each ID passed as a parameter must be
-  readable by the caller (`tasks.unreadable_ref`);
-- the occurrence is written by the module's account `tasks:system`, so assignees can complete
-  series tasks without the right to create tasks;
-- that account has the profile `tasks:system`: the rights of `tasks:worker`, `grant` on tasks
-  and deadlines, and reading carriers;
-- related objects (`concerns`) that this account cannot read are not carried over. They are
-  listed in the result as `skippedConcerns`.
+- gets the first date of the rule after the completed task's `due`, or after now if there is no
+  `due`;
+- keeps `subject` and `description`; `plannedAt`, `deferredTo` and a deadline's `reminderAt` move
+  by the same distance;
+- carries a `tasks:Deadline` facet over with `direction`, `effect` and `basis`;
+- is created in the room of the completed task;
+- is linked to the same assignees, related objects, parent and escalation targets, as far as its
+  creator can read them; the others are listed in the result as `skipped`;
+- is created exactly once: the completed task gets `advancedAt`, and the order fails with
+  `version.changed` if the template or the task changed meanwhile (the next run tries again).
 
 Supported rules:
 
@@ -85,13 +86,15 @@ Supported rules:
   for `MONTHLY`), `BYMONTHDAY` (negative values count from the end of the month), `UNTIL` and
   `COUNT`;
 - `COUNT` counts the template and its occurrences;
-- other parts fail with `tasks.unsupported_rrule` in `complete`; setting `status` completes the
-  task without creating an occurrence;
 - dates that do not exist are skipped, as in RFC 5545, and times are UTC.
+
+### Errors
+
+Errors of the module carry `error_id`, `description`, `hint`, `params` and an HTTP `status`.
 
 ### Escalation
 
-Every hour, `escalate` runs as `tasks:system` and escalates open tasks with an empty
+Every hour, `escalate` runs as the module's account `tasks:system` and escalates open tasks with an empty
 `escalatedAt`:
 
 - tasks with a deadline against us whose `reminderAt` has come (without a reminder date: whose
@@ -121,7 +124,10 @@ Code and package:
 
 ```sh
 cd ops && cargo test -p tasks-logic
-cargo build --release --target wasm32-wasip2 -p tasks-ops
+RUSTFLAGS="--remap-path-prefix=$HOME=/build --remap-path-prefix=$PWD=/src" \
+  cargo build --release --target wasm32-wasip2 -p tasks-ops
+strings target/wasm32-wasip2/release/tasks_ops.wasm | grep -c /home   # expect 0
+cd ..
 node $KERNEL/tools/typecat/pack.mjs $KERNEL/types . \
      --wasm ops/target/wasm32-wasip2/release/tasks_ops.wasm --version <version> --out dist
 ```

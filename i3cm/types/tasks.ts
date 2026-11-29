@@ -10,7 +10,7 @@ import { Carrier, Person } from "@i3cm/base";
  * (resubmission), `followUpAt` is when to follow up on a task that waits for someone else,
  * `plannedAt` is an appointment for doing it. "Overdue" is not a status; it is derived from
  * `due` and the current time. Completing a task (the operation `complete` or setting `status` to
- * `done`) sets `doneAt` and creates the next occurrence of a series.
+ * `done`) sets `doneAt`; the next occurrence of a series follows (see `recurrence`).
  */
 @ns("tasks")
 export class Task {
@@ -26,12 +26,19 @@ export class Task {
   waitingFor?: string;
   /** Where the task came from, e.g. a mail, a meeting or a module. */
   origin?: string;
-  /** Rule for a series (RFC 5545); the generator creates the occurrences. */
+  /**
+   * Rule for a series (RFC 5545), only on its template: the task the occurrences point to with
+   * `series`. The next occurrence is created once the current one is done.
+   */
   recurrence?: Recurrence;
   assignees!: Ref<Carrier, "assignedTasks">[];
   editor?: Ref<Person, "taskEdits">;
   @partOf @ordered parent?: Ref<Task, "subtasks">;
   series?: Ref<Task, "occurrences">;
+  /** On a template: its latest occurrence (empty while the template is the only one). */
+  current?: Ref<Task, "currentOf">;
+  /** When the next occurrence was created after this one. */
+  @indexed advancedAt?: DateTime;
   concerns!: Ref<AnyObject, "relatedTasks">[];
   /** When the task was escalated; empty means not escalated. Emptying it arms the escalation again. */
   @indexed escalatedAt?: DateTime;

@@ -9,18 +9,12 @@ use tasks_logic::Host;
 
 struct Tasks;
 
-/// The kernel's connection, borrowed from the call or owned after `impersonate`.
-enum Kernel<'a> {
-    Call(&'a Connection),
-    Carrier(Connection),
-}
+/// The kernel's connection of the call.
+struct Kernel<'a>(&'a Connection);
 
 impl Kernel<'_> {
     fn conn(&self) -> &Connection {
-        match self {
-            Kernel::Call(c) => c,
-            Kernel::Carrier(c) => c,
-        }
+        self.0
     }
 }
 
@@ -46,8 +40,17 @@ impl Host for Kernel<'_> {
         parse(self.conn().order(&ops.to_string()))
     }
 
-    fn system(&self) -> Result<Box<dyn Host + '_>, String> {
-        Ok(Box::new(Kernel::Carrier(self.conn().impersonate(tasks_logic::CARRIER)?)))
+    fn generator(&self, request: &Value) -> Result<Value, String> {
+        parse(self.conn().generator(&request.to_string()))
+    }
+
+    fn may(&self, id: &str, art: &str) -> Result<bool, String> {
+        self.conn().may(id, art)
+    }
+
+    /// The kernel cannot answer this yet; the series generator then creates the next occurrence.
+    fn may_create(&self, _room: Option<&str>) -> bool {
+        false
     }
 
     fn now(&self) -> DateTime<Utc> {
@@ -59,12 +62,16 @@ impl Host for Kernel<'_> {
 impl Guest for Tasks {
     fn run(conn: &Connection, op: String, params: String) -> Result<String, String> {
         let params: Value = serde_json::from_str(&params).unwrap_or(Value::Null);
-        let host = Kernel::Call(conn);
+        let host = Kernel(conn);
         let out = match op.as_str() {
             "complete" => tasks_logic::complete(&host, &params),
             "onDone" => tasks_logic::on_done(&host, &params),
             "escalate" => tasks_logic::escalate(&host),
-            other => Err(tasks_logic::error("tasks.unknown_operation", "no such operation", json!({ "op": other }))),
+            "advance" => tasks_logic::advance(&host, &params),
+            "adoptSeries" => tasks_logic::adopt_series(&host, &params),
+            "onSeriesStart" => tasks_logic::on_series_start(&host, &params),
+            "onSeriesEnd" => tasks_logic::on_series_end(&host, &params),
+            other => Err(tasks_logic::error_with("tasks.unknown_operation", 404, "no such operation", "See the operations in the module's README.", json!({ "op": other }))),
         };
         out.map(|v| v.to_string())
     }

@@ -1,10 +1,12 @@
 //! Operations of the tasks module, written against a small `Host` trait so that they can be tested
 //! without the kernel. The component (`tasks-ops`) implements `Host` on the kernel's connection.
 //!
-//! Reads that decide what is linked run in the caller's identity, so nobody can link what they
-//! cannot read. The next occurrence of a series is written by the module's carrier `tasks:system`,
-//! so that an assignee who may change but not create tasks can still complete a series task. The
-//! carrier reads tasks and carriers; related objects it cannot read are not carried over.
+//! A series is a task with a recurrence rule, its template; its occurrences point to it with
+//! `series`, and the template points to the latest one with `current` (itself while it has none).
+//! Every series has one generator of the module, named `series:<template>`, that runs `advance`
+//! hourly in the identity of whoever started or adopted the series. `advance` creates the next
+//! occurrence once the current one is done, with that person's rights. Completing a task creates it
+//! at once when the person completing it may create tasks; otherwise the generator follows.
 
 pub mod rrule;
 
@@ -15,9 +17,8 @@ pub use rrule::{Rule, RuleError};
 
 pub const TASK: &str = "tasks:Task";
 pub const DEADLINE: &str = "tasks:Deadline";
-pub const CARRIER: &str = "tasks:system";
 
-/// Reference ends carried over to the next occurrence (besides `series`), with their reference.
+/// Reference ends carried over to the next occurrence, with their reference.
 const CARRIED: [(&str, &str); 4] = [
     ("assignees", "tasks:Task.assignees"),
     ("concerns", "tasks:Task.concerns"),
@@ -25,9 +26,8 @@ const CARRIED: [(&str, &str); 4] = [
     ("escalateTo", "tasks:Task.escalateTo"),
 ];
 
-/// Ends that decide who may access a task (a profile's rights path runs over them). Giving them
-/// is granting access, so `complete` takes them over from the task and never from parameters.
-const RIGHTS_RELEVANT: [&str; 2] = ["assignees", "escalateTo"];
+/// Rule of the generator behind every series: it only looks whether the current occurrence is done.
+pub const GENERATOR_RULE: &str = "FREQ=HOURLY";
 
 /// Most tasks one run of `escalate` handles; the rest follows in the next run.
 pub const ESCALATE_BUDGET: usize = 200;
@@ -35,23 +35,33 @@ pub const ESCALATE_BUDGET: usize = 200;
 /// What the operations need from the kernel. Every call is checked against the rights of the
 /// handle's identity.
 pub trait Host {
-    /// One object as the kernel's object view: `parts` with attributes per type, `references`
-    /// (`{end: [id, …]}`, at most 100 per end) and `referencesTruncated` (ends with more).
+    /// One object as the kernel's object view: `room`, `parts` with attributes per type,
+    /// `references` (`{end: [id, …]}`, at most 100 per end), `referencesTruncated` and `_version`.
     fn get(&self, id: &str) -> Result<Value, String>;
     /// `{"where", "after"?, "limit"?}` on a type; answers `{"items": [...], "next": id | null}`.
     fn query(&self, t: &str, filter: &Value) -> Result<Value, String>;
     /// IDs at a reference end, from `offset`, at most `limit`.
     fn ends(&self, id: &str, end: &str, offset: u32, limit: u32) -> Result<Vec<String>, String>;
-    /// Apply operations in the open order; returns `{local name or index: id}`.
+    /// Apply operations in the open order (`[ops]` or `{"ops", "expectVersions"}`); returns
+    /// `{local name: id}`.
     fn order(&self, ops: &Value) -> Result<Value, String>;
-    /// A handle acting as the module's carrier `tasks:system`.
-    fn system(&self) -> Result<Box<dyn Host + '_>, String>;
+    /// The module's generators: `create`, `update`, `remove`, `list`.
+    fn generator(&self, request: &Value) -> Result<Value, String>;
+    /// May the identity do `art` on the object now?
+    fn may(&self, id: &str, art: &str) -> Result<bool, String>;
+    /// May the identity create tasks in the room now? `false` when the kernel cannot tell.
+    fn may_create(&self, room: Option<&str>) -> bool;
     fn now(&self) -> DateTime<Utc>;
 }
 
-/// A module error as the kernel expects it: JSON with `error_id`, `description`, `params`.
-pub fn error(id: &str, description: &str, params: Value) -> String {
-    json!({ "error_id": id, "description": description, "params": params }).to_string()
+/// A module error as the kernel expects it: `error_id`, `description`, `hint`, `params` and an
+/// HTTP `status` (400 unless given).
+pub fn error(id: &str, description: &str, hint: &str, params: Value) -> String {
+    error_with(id, 400, description, hint, params)
+}
+
+pub fn error_with(id: &str, status: u16, description: &str, hint: &str, params: Value) -> String {
+    json!({ "error_id": id, "status": status, "description": description, "hint": hint, "params": params }).to_string()
 }
 
 fn stamp(t: DateTime<Utc>) -> String {
@@ -93,108 +103,163 @@ fn end_of(host: &dyn Host, view: &Value, id: &str, end: &str) -> Result<Vec<Stri
     Ok(view["references"][end].as_array().map(|a| a.iter().filter_map(|x| x.as_str().map(String::from)).collect()).unwrap_or_default())
 }
 
-/// IDs given for one reference in the parameters: `None` when absent, else a string or an array.
-fn param_ids(params: &Value, key: &str) -> Result<Option<Vec<String>>, String> {
-    let bad = || error("tasks.bad_params", "references are given as IDs", json!({ "param": key }));
-    match &params[key] {
-        Value::Null => Ok(None),
-        Value::String(s) => Ok(Some(vec![s.clone()])),
-        Value::Array(a) => a.iter().map(|x| x.as_str().map(String::from).ok_or_else(bad)).collect::<Result<_, _>>().map(Some),
-        _ => Err(bad()),
-    }
+fn first_end(view: &Value, end: &str) -> Option<String> {
+    view["references"][end].as_array()?.first()?.as_str().map(String::from)
 }
 
-/// The references of a task that the next occurrence takes over, keyed by end (`series` too).
-type Refs = Vec<(String, Vec<String>)>;
-
-fn refs_get<'a>(refs: &'a Refs, end: &str) -> &'a [String] {
-    refs.iter().find(|(e, _)| e == end).map(|(_, v)| v.as_slice()).unwrap_or(&[])
-}
-
-/// The task's own references, read in the caller's identity; a parameter replaces an end and
-/// each of its IDs must be readable by the caller. Rights-relevant ends cannot be given.
-fn read_refs(host: &dyn Host, view: &Value, id: &str, params: &Value) -> Result<Refs, String> {
-    if let Some(end) = RIGHTS_RELEVANT.iter().find(|e| !params[**e].is_null()) {
-        return Err(error("tasks.bad_params", "this end decides who may access the task and is taken over from the task", json!({ "param": end })));
-    }
-    let mut refs = Refs::new();
-    for end in CARRIED.iter().map(|(e, _)| *e).chain(["series"]) {
-        let ids = match param_ids(params, end)? {
-            Some(given) => {
-                for r in &given {
-                    host.get(r).map_err(|e| error("tasks.unreadable_ref", "a given reference is not readable for the caller", json!({ "id": r, "detail": e })))?;
-                }
-                given
-            }
-            None => end_of(host, view, id, end)?,
-        };
-        if (end == "parent" || end == "series") && ids.len() > 1 {
-            return Err(error("tasks.bad_params", "parent and series take one ID", json!({ "param": end })));
-        }
-        refs.push((end.to_string(), ids));
-    }
-    Ok(refs)
-}
-
-/// What the series generator needs: the rule (from the task or its template) and the template.
-struct Series {
-    rule: Rule,
-    template: String,
+fn task_of<'a>(view: &'a Value, id: &str) -> Result<&'a Map<String, Value>, String> {
+    part(view, TASK).ok_or_else(|| error_with("tasks.not_a_task", 404, "the object is not a task", "Pass the ID of a tasks:Task.", json!({ "id": id })))
 }
 
 fn rule_error(e: RuleError) -> String {
-    error("tasks.unsupported_rrule", "the recurrence rule uses parts this module does not support", json!({ "part": e.part, "reason": e.reason }))
+    error_with(
+        "tasks.unsupported_rrule",
+        422,
+        "the recurrence rule uses parts this module does not support",
+        "Use FREQ=DAILY, WEEKLY, MONTHLY or YEARLY with INTERVAL, BYDAY, BYMONTHDAY, UNTIL or COUNT.",
+        json!({ "part": e.part, "reason": e.reason }),
+    )
 }
 
-/// The series a task belongs to, or `None` when neither the task nor its template has a rule.
-fn series_of(host: &dyn Host, id: &str, task: &Map<String, Value>, refs: &Refs) -> Result<Option<Series>, String> {
-    let template = refs_get(refs, "series").first().cloned().unwrap_or_else(|| id.to_string());
-    let rule_text = match text(task, "recurrence") {
-        Some(t) => Some(t.to_string()),
-        None if template != id => part(&host.get(&template)?, TASK).and_then(|t| text(t, "recurrence")).map(String::from),
-        None => None,
-    };
-    match rule_text {
-        Some(t) => Ok(Some(Series { rule: Rule::parse(&t).map_err(rule_error)?, template })),
-        None => Ok(None),
+/// The template's rule, if it is a template: a task with a rule and no `series` of its own.
+fn template_rule(view: &Value) -> Option<&str> {
+    if first_end(view, "series").is_some() {
+        return None;
+    }
+    part(view, TASK).and_then(|t| text(t, "recurrence"))
+}
+
+pub fn generator_name(template: &str) -> String {
+    format!("series:{template}")
+}
+
+/// The ID of the series generator of a template, found by its name.
+fn find_generator(host: &dyn Host, template: &str) -> Result<Option<String>, String> {
+    let name = generator_name(template);
+    let list = host.generator(&json!({ "action": "list" }))?;
+    Ok(list.as_array().into_iter().flatten().find(|g| g["name"] == name.as_str()).and_then(|g| g["id"].as_str()).map(String::from))
+}
+
+fn remove_generator(host: &dyn Host, template: &str) -> Result<bool, String> {
+    match find_generator(host, template)? {
+        Some(id) => {
+            host.generator(&json!({ "action": "remove", "id": id }))?;
+            Ok(true)
+        }
+        None => Ok(false),
     }
 }
 
-/// Creates the next occurrence of a series after the completed task, as the module's carrier.
-/// Returns the result fields `next`, `due` or `seriesEnded`.
-fn generate(host: &dyn Host, view: &Value, task: &Map<String, Value>, series: &Series, refs: &Refs, now: DateTime<Utc>) -> Result<Value, String> {
-    if let Some(count) = series.rule.count {
-        let existing = 1 + all_ends(host, &series.template, "occurrences")?.len();
+/// Creates the series generator in the handle's identity.
+fn create_generator(host: &dyn Host, template: &str) -> Result<String, String> {
+    let request = json!({ "action": "create", "rrule": GENERATOR_RULE, "name": generator_name(template),
+        "target": { "op": "tasks:advance", "params": { "series": template } } });
+    let out = host.generator(&request).map_err(|e| {
+        if e.contains("generator.drone") {
+            error_with("tasks.series_needs_person", 422, "a drone account cannot run a series", "Let a person set the recurrence rule, or adopt the series with tasks:adoptSeries.", json!({ "series": template }))
+        } else {
+            e
+        }
+    })?;
+    out["id"].as_str().map(String::from).ok_or_else(|| error_with("tasks.internal", 500, "the kernel returned no generator ID", "Report this to the operator.", json!({})))
+}
+
+/// The view of the template and of its current occurrence (the template itself while it has none).
+struct Series {
+    template: String,
+    tview: Value,
+    rule: Rule,
+    current: String,
+    cview: Value,
+}
+
+fn load_series(host: &dyn Host, template: &str) -> Result<Option<Series>, String> {
+    let tview = host.get(template)?;
+    let Some(rule) = template_rule(&tview) else { return Ok(None) };
+    let rule = Rule::parse(rule).map_err(rule_error)?;
+    let current = first_end(&tview, "current").unwrap_or_else(|| template.to_string());
+    let cview = if current == template { tview.clone() } else { host.get(&current)? };
+    Ok(Some(Series { template: template.to_string(), tview, rule, current, cview }))
+}
+
+/// The template of the series a task belongs to: its `series`, or itself if it is a template.
+fn template_of(view: &Value, id: &str) -> Option<String> {
+    first_end(view, "series").or_else(|| template_rule(view).map(|_| id.to_string()))
+}
+
+fn needs_next(view: &Value) -> bool {
+    part(view, TASK).is_some_and(|t| text(t, "status") == Some("done") && text(t, "advancedAt").is_none())
+}
+
+/// Creates the next occurrence after the current one, in the handle's identity, in one order that
+/// also moves `current` and marks the current one `advancedAt`. Fails with `version.changed` if
+/// the template or the current occurrence changed since they were read.
+fn create_next(host: &dyn Host, s: &Series) -> Result<Value, String> {
+    let now = host.now();
+    let task = task_of(&s.cview, &s.current)?;
+    let mark = json!({ "op": "update", "id": s.current, "types": { TASK: { "advancedAt": stamp(now) } } });
+    let mut expect = Map::new();
+    expect.insert(s.template.clone(), s.tview["_version"].clone());
+    expect.insert(s.current.clone(), s.cview["_version"].clone());
+    let ended = |ops: Vec<Value>| -> Result<Value, String> {
+        host.order(&json!({ "ops": ops, "expectVersions": expect.clone() }))?;
+        remove_generator(host, &s.template)?;
+        Ok(json!({ "next": null, "seriesEnded": true }))
+    };
+    if let Some(count) = s.rule.count {
+        let existing = 1 + all_ends(host, &s.template, "occurrences")?.len();
         if existing >= count as usize {
-            return Ok(json!({ "next": null, "seriesEnded": true }));
+            return ended(vec![mark]);
         }
     }
     let due = time(task.get("due"));
-    let Some(next_due) = series.rule.next_after(due.unwrap_or(now)) else {
-        return Ok(json!({ "next": null, "seriesEnded": true }));
-    };
-    let system = host.system()?;
-    let types = next_occurrence(task, part(view, DEADLINE), due, next_due);
-    let created = system.order(&json!([{ "op": "create", "ref": "next", "types": types }]))?;
-    let next = created["next"].as_str().ok_or_else(|| error("tasks.internal", "the kernel returned no ID for the new occurrence", json!({})))?.to_string();
-    let mut links = vec![json!({ "op": "link", "reference": "tasks:Task.series", "from": next, "to": series.template })];
-    let mut skipped = vec![];
+    let Some(next_due) = s.rule.next_after(due.unwrap_or(now)) else { return ended(vec![mark]) };
+    let mut create = json!({ "op": "create", "ref": "next", "types": next_occurrence(task, part(&s.cview, DEADLINE), due, next_due) });
+    if let Some(room) = s.cview["room"].as_str() {
+        create["room"] = json!(room);
+    }
+    let mut ops = vec![create, json!({ "op": "link", "reference": "tasks:Task.series", "from": "next", "to": s.template })];
+    let mut skipped = Map::new();
     for (end, reference) in CARRIED {
-        for t in refs_get(refs, end) {
-            // related objects may be of any type; the carrier links only those it can read
-            if end == "concerns" && system.get(t).is_err() {
-                skipped.push(t.clone());
+        for t in end_of(host, &s.cview, &s.current, end)? {
+            // the identity links only what it can read; the rest is reported, not lost silently
+            if host.get(&t).is_err() {
+                skipped.entry(end).or_insert(json!([])).as_array_mut().unwrap().push(json!(t));
                 continue;
             }
-            links.push(json!({ "op": "link", "reference": reference, "from": next, "to": t }));
+            ops.push(json!({ "op": "link", "reference": reference, "from": "next", "to": t }));
         }
     }
-    system.order(&Value::Array(links))?;
+    if s.current != s.template {
+        ops.push(json!({ "op": "unlink", "id": s.current, "end": "currentOf" }));
+    }
+    ops.push(json!({ "op": "link", "reference": "tasks:Task.current", "from": s.template, "to": "next" }));
+    ops.push(mark);
+    let created = host.order(&json!({ "ops": ops, "expectVersions": expect }))?;
+    let next = created["next"].as_str().ok_or_else(|| error_with("tasks.internal", 500, "the kernel returned no ID for the new occurrence", "Report this to the operator.", json!({})))?;
     let mut out = json!({ "next": next, "due": stamp(next_due) });
     if !skipped.is_empty() {
-        out["skippedConcerns"] = json!(skipped);
+        out["skipped"] = Value::Object(skipped);
     }
     Ok(out)
+}
+
+/// After a task was marked done: the next occurrence at once if the identity may create it, else
+/// left to the series generator (`pending`), or `seriesNeedsAdoption` if the series has none.
+fn after_done(host: &dyn Host, view: &Value, id: &str) -> Result<Value, String> {
+    let Some(template) = template_of(view, id) else { return Ok(json!({ "next": null })) };
+    let Some(s) = load_series(host, &template)? else { return Ok(json!({ "next": null })) };
+    if s.current != id || !needs_next(&s.cview) {
+        return Ok(json!({ "next": null }));
+    }
+    if host.may_create(s.cview["room"].as_str()) {
+        return create_next(host, &s);
+    }
+    if find_generator(host, &template)?.is_some() {
+        Ok(json!({ "next": null, "pending": true }))
+    } else {
+        Ok(json!({ "next": null, "seriesNeedsAdoption": true, "series": template }))
+    }
 }
 
 fn merge(mut a: Value, b: Value) -> Value {
@@ -204,31 +269,31 @@ fn merge(mut a: Value, b: Value) -> Value {
     a
 }
 
-/// `complete {id, concerns?, parent?, series?}`: marks the task done,
-/// sets `doneAt` and, for a task of a series, creates the next occurrence. The references come
-/// from the task; a parameter replaces one end.
+/// `complete {id}`: marks the task done and sets `doneAt`; for the current occurrence of a series
+/// see `after_done`. The references of the next occurrence come from the task.
 pub fn complete(host: &dyn Host, params: &Value) -> Result<Value, String> {
-    let id = params["id"].as_str().ok_or_else(|| error("tasks.bad_params", "parameter id (the task) is required", json!({})))?;
+    let id = params["id"].as_str().ok_or_else(|| error("tasks.bad_params", "parameter id (the task) is required", "Call complete with {\"id\": \"<task>\"}.", json!({})))?;
+    if let Some(key) = params.as_object().into_iter().flat_map(|m| m.keys()).find(|k| *k != "id") {
+        return Err(error("tasks.bad_params", "complete takes only id", "The next occurrence takes its references from the task; change them on the task.", json!({ "param": key })));
+    }
     let view = host.get(id)?;
-    let task = part(&view, TASK).ok_or_else(|| error("tasks.not_a_task", "the object is not a task", json!({ "id": id })))?;
+    let task = task_of(&view, id)?;
     if text(task, "status") == Some("done") {
         return Ok(json!({ "id": id, "changed": false }));
     }
-    let refs = read_refs(host, &view, id, params)?;
-    let series = series_of(host, id, task, &refs)?;
-    let now = host.now();
-    // status and doneAt together: the hook onDone then finds doneAt set and leaves the rest to us
-    host.order(&json!([{ "op": "update", "id": id, "types": { TASK: { "status": "done", "doneAt": stamp(now) } } }]))?;
-    let out = json!({ "id": id, "changed": true, "next": null });
-    match series {
-        Some(s) => Ok(merge(out, generate(host, &view, task, &s, &refs, now)?)),
-        None => Ok(out),
+    if let Some(template) = template_of(&view, id) {
+        // a broken rule is reported before anything is written
+        load_series(host, &template)?;
     }
+    // status and doneAt together: the hook onDone then finds doneAt set and leaves the rest to us
+    host.order(&json!([{ "op": "update", "id": id, "types": { TASK: { "status": "done", "doneAt": stamp(host.now()) } } }]))?;
+    let view = host.get(id)?;
+    Ok(merge(json!({ "id": id, "changed": true }), after_done(host, &view, id)?))
 }
 
-/// Hook `onDone` (after update of a task): a done task without `doneAt` gets it and, in a series,
-/// its next occurrence; a task set back from done loses `doneAt`. Its own updates find nothing
-/// left to do, which ends the chain of hooks.
+/// Hook `onDone` (after update of a task): a done task without `doneAt` gets it, and the series
+/// goes on as after `complete`; a task set back from done loses `doneAt`. Its own updates find
+/// nothing left to do, which ends the chain of hooks.
 pub fn on_done(host: &dyn Host, params: &Value) -> Result<Value, String> {
     let Some(id) = params["id"].as_str() else { return Ok(json!({ "changed": false })) };
     let view = host.get(id)?;
@@ -242,17 +307,93 @@ pub fn on_done(host: &dyn Host, params: &Value) -> Result<Value, String> {
     if !done || has_done_at {
         return Ok(json!({ "id": id, "changed": false }));
     }
-    let now = host.now();
-    host.order(&json!([{ "op": "update", "id": id, "types": { TASK: { "doneAt": stamp(now) } } }]))?;
-    let out = json!({ "id": id, "changed": true, "next": null });
-    let refs = read_refs(host, &view, id, &Value::Null)?;
+    host.order(&json!([{ "op": "update", "id": id, "types": { TASK: { "doneAt": stamp(host.now()) } } }]))?;
+    let view = host.get(id)?;
     // an unusable rule must not block completing the task; complete reports it instead
-    match series_of(host, id, task, &refs) {
-        Ok(Some(s)) => Ok(merge(out, generate(host, &view, task, &s, &refs, now)?)),
-        Ok(None) => Ok(out),
-        Err(e) if e.contains("\"tasks.unsupported_rrule\"") => Ok(merge(out, json!({ "skipped": "tasks.unsupported_rrule" }))),
+    match after_done(host, &view, id) {
+        Ok(more) => Ok(merge(json!({ "id": id, "changed": true }), more)),
+        Err(e) if e.contains("\"tasks.unsupported_rrule\"") => Ok(json!({ "id": id, "changed": true, "skipped": "tasks.unsupported_rrule" })),
         Err(e) => Err(e),
     }
+}
+
+/// Filter hook `onSeriesStart` (a task entered `@seriesRoot`): a template gets its generator in the
+/// identity of the order. Occurrences (with `series`) are no templates and are left alone.
+pub fn on_series_start(host: &dyn Host, params: &Value) -> Result<Value, String> {
+    let Some(id) = params["id"].as_str() else { return Ok(json!({ "changed": false })) };
+    let view = host.get(id)?;
+    let Some(rule) = template_rule(&view) else { return Ok(json!({ "changed": false })) };
+    Rule::parse(rule).map_err(rule_error)?;
+    if find_generator(host, id)?.is_some() {
+        return Ok(json!({ "changed": false }));
+    }
+    let generator = create_generator(host, id)?;
+    Ok(json!({ "changed": true, "series": id, "generator": generator }))
+}
+
+/// Filter hook `onSeriesEnd` (a task left `@seriesRoot`: rule emptied or task deleted): its
+/// generator, if it has one, is removed. Found by name, so it works without reading the task.
+pub fn on_series_end(host: &dyn Host, params: &Value) -> Result<Value, String> {
+    let Some(id) = params["id"].as_str() else { return Ok(json!({ "changed": false })) };
+    Ok(json!({ "changed": remove_generator(host, id)? }))
+}
+
+/// `advance {series}`, run hourly by the series generator in its owner's identity: creates the next
+/// occurrence once the current one is done. Running it again changes nothing.
+pub fn advance(host: &dyn Host, params: &Value) -> Result<Value, String> {
+    let template = params["series"].as_str().ok_or_else(|| error("tasks.bad_params", "parameter series (the template) is required", "Call advance with {\"series\": \"<template task>\"}.", json!({})))?;
+    let Some(s) = load_series(host, template)? else {
+        // no template any more: the series is over
+        remove_generator(host, template)?;
+        return Ok(json!({ "series": template, "changed": false, "seriesEnded": true }));
+    };
+    if !needs_next(&s.cview) {
+        return Ok(json!({ "series": template, "changed": false }));
+    }
+    Ok(merge(json!({ "series": template, "changed": true }), create_next(host, &s)?))
+}
+
+/// `adoptSeries {id}`: the caller takes over the series of the template `id`. Its generator is
+/// replaced by one in the caller's identity. A series from before `current` existed gets it set
+/// to its latest occurrence.
+pub fn adopt_series(host: &dyn Host, params: &Value) -> Result<Value, String> {
+    let id = params["id"].as_str().ok_or_else(|| error("tasks.bad_params", "parameter id (the template) is required", "Call adoptSeries with {\"id\": \"<template task>\"}.", json!({})))?;
+    let view = host.get(id)?;
+    task_of(&view, id)?;
+    let Some(rule) = template_rule(&view) else {
+        let hint = match first_end(&view, "series") {
+            Some(_) => "This task is an occurrence; adopt the task its series points to.",
+            None => "Set a recurrence rule on the task first.",
+        };
+        return Err(error_with("tasks.not_a_template", 422, "the task is not the template of a series", hint, json!({ "id": id, "series": first_end(&view, "series") })));
+    };
+    Rule::parse(rule).map_err(rule_error)?;
+    if !host.may(id, "write")? {
+        return Err(error_with("tasks.adopt_needs_write", 404, "adopting a series needs write on its template", "Ask someone who may change the template to adopt the series.", json!({ "id": id })));
+    }
+    let mut current = first_end(&view, "current");
+    if current.is_none() {
+        current = latest_occurrence(host, id)?;
+        if let Some(c) = &current {
+            host.order(&json!({ "ops": [{ "op": "link", "reference": "tasks:Task.current", "from": id, "to": c }], "expectVersions": { id: view["_version"] } }))?;
+        }
+    }
+    let replaced = remove_generator(host, id)?;
+    let generator = create_generator(host, id)?;
+    Ok(json!({ "series": id, "generator": generator, "replaced": replaced, "current": current.unwrap_or_else(|| id.to_string()) }))
+}
+
+/// The occurrence with the latest `due` (a series kept no `current` before): one pass over them.
+fn latest_occurrence(host: &dyn Host, template: &str) -> Result<Option<String>, String> {
+    let mut best: Option<(Option<DateTime<Utc>>, String)> = None;
+    for o in all_ends(host, template, "occurrences")? {
+        let Ok(v) = host.get(&o) else { continue };
+        let due = part(&v, TASK).and_then(|t| time(t.get("due")));
+        if best.as_ref().is_none_or(|(d, _)| due > *d) {
+            best = Some((due, o));
+        }
+    }
+    Ok(best.map(|(_, o)| o))
 }
 
 /// Deadlines against us whose reminder date has come (or, without one, whose due date passed).
@@ -285,7 +426,7 @@ fn escalation_candidates(host: &dyn Host) -> Result<Vec<String>, String> {
     Ok(out)
 }
 
-/// Schedule `escalate` (hourly, as `tasks:system`): marks due tasks with `escalatedAt` and adds the
+/// Schedule `escalate` (hourly, as the module's account `tasks:system`): marks due tasks with `escalatedAt` and adds the
 /// targets of `escalateTo` to `assignees`. Each task is escalated once; emptying `escalatedAt` arms
 /// it again.
 pub fn escalate(host: &dyn Host) -> Result<Value, String> {
@@ -310,12 +451,12 @@ pub fn escalate(host: &dyn Host) -> Result<Value, String> {
     Ok(json!({ "escalated": done }))
 }
 
-/// The type parts of the next occurrence: copied fields, the new `due`, date fields shifted by the
+/// The type parts of the next occurrence: copied fields (not the rule, which stays on the template), the new `due`, date fields shifted by the
 /// same distance, and the deadline facet if the completed task carried one.
 pub fn next_occurrence(task: &Map<String, Value>, deadline: Option<&Map<String, Value>>, due: Option<DateTime<Utc>>, next_due: DateTime<Utc>) -> Value {
     let shift: Option<Duration> = due.map(|d| next_due - d);
     let mut t = Map::new();
-    for k in ["subject", "description", "recurrence"] {
+    for k in ["subject", "description"] {
         if let Some(v) = task.get(k).filter(|v| !v.is_null()) {
             t.insert(k.into(), v.clone());
         }
