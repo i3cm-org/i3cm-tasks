@@ -479,30 +479,81 @@ fn escalation_candidates(host: &dyn Host) -> Result<Vec<String>, String> {
     Ok(out)
 }
 
+/// Why a task cannot be escalated now, as far as can be told before writing: frozen or locked by
+/// someone else (as far as the view shows it), or not writable for the handle's identity.
+fn escalation_blocker(host: &dyn Host, view: &Value, id: &str) -> Result<Option<&'static str>, String> {
+    if view["frozen"] == json!(true) || view["_frozen"] == json!(true) {
+        return Ok(Some("frozen"));
+    }
+    let foreign_lock = view["locks"].as_array().into_iter().flatten().any(|l| l["mine"] != json!(true) && l["mode"] != "delete");
+    if foreign_lock {
+        return Ok(Some("locked"));
+    }
+    if !host.may(id, "write")? {
+        return Ok(Some("not_writable"));
+    }
+    Ok(None)
+}
+
+/// A kernel error with `params.<key>` added; text that is no error object is left as it is.
+fn with_param(e: String, key: &str, value: &str) -> String {
+    match serde_json::from_str::<Value>(&e) {
+        Ok(Value::Object(mut m)) => {
+            let params = m.entry("params").or_insert_with(|| json!({}));
+            if !params.is_object() {
+                *params = json!({});
+            }
+            params[key] = json!(value);
+            Value::Object(m).to_string()
+        }
+        _ => e,
+    }
+}
+
+/// One task of `escalate`: `Ok(None)` when escalated or nothing to do, `Ok(Some(reason))` when
+/// skipped.
+fn escalate_one(host: &dyn Host, id: &str, now: &str, done: &mut Vec<String>) -> Result<Option<&'static str>, String> {
+    let view = host.get(id)?;
+    let Some(task) = part(&view, TASK) else { return Ok(None) };
+    if text(task, "escalatedAt").is_some() {
+        return Ok(None);
+    }
+    if let Some(reason) = escalation_blocker(host, &view, id)? {
+        return Ok(Some(reason));
+    }
+    let assignees = end_of(host, &view, id, "assignees")?;
+    let mut ops = vec![json!({ "op": "update", "id": id, "types": { TASK: { "escalatedAt": now } } })];
+    for target in end_of(host, &view, id, "escalateTo")? {
+        if !assignees.contains(&target) {
+            ops.push(json!({ "op": "link", "reference": "tasks:Task.assignees", "from": id, "to": target }));
+        }
+    }
+    host.order(&Value::Array(ops))?;
+    done.push(id.to_string());
+    Ok(None)
+}
+
 /// Schedule `escalate` (hourly, as the module's account `tasks:system`): marks the tasks found by
 /// `ESCALATE_DEADLINES` and `ESCALATE_TASKS` with `escalatedAt` and adds the targets of `escalateTo`
-/// to `assignees`. Each task is escalated once; emptying `escalatedAt` arms it again. Answers
-/// `{escalated: [id, …]}`.
+/// to `assignees`. Each task is escalated once; emptying `escalatedAt` arms it again.
+///
+/// The run is one order, so a single refusal undoes all of it. What can be told beforehand is
+/// skipped instead: a frozen task, one locked by someone else (when the view shows locks) and one
+/// the identity may not write. Any other error ends the run with `params.task` added; nothing is
+/// escalated then and the next run tries again. Answers `{escalated: [id, …], skipped: [{id,
+/// reason}, …]}` with `reason` one of `frozen`, `locked`, `not_writable`.
 pub fn escalate(host: &dyn Host) -> Result<Value, String> {
     let now = stamp(host.now());
     let mut done = vec![];
+    let mut skipped = vec![];
     for id in escalation_candidates(host)? {
-        let view = host.get(&id)?;
-        let Some(task) = part(&view, TASK) else { continue };
-        if text(task, "escalatedAt").is_some() {
-            continue;
+        match escalate_one(host, &id, &now, &mut done) {
+            Ok(Some(reason)) => skipped.push(json!({ "id": id, "reason": reason })),
+            Ok(None) => {}
+            Err(e) => return Err(with_param(e, "task", &id)),
         }
-        let assignees = end_of(host, &view, &id, "assignees")?;
-        let mut ops = vec![json!({ "op": "update", "id": id, "types": { TASK: { "escalatedAt": now } } })];
-        for target in end_of(host, &view, &id, "escalateTo")? {
-            if !assignees.contains(&target) {
-                ops.push(json!({ "op": "link", "reference": "tasks:Task.assignees", "from": id, "to": target }));
-            }
-        }
-        host.order(&Value::Array(ops))?;
-        done.push(id);
     }
-    Ok(json!({ "escalated": done }))
+    Ok(json!({ "escalated": done, "skipped": skipped }))
 }
 
 /// The type parts of the next occurrence: `subject` and `description` (not the rule, which stays on

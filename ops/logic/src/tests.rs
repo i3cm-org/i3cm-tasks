@@ -16,6 +16,10 @@ struct Kernel {
     no_write: HashSet<&'static str>,
     /// Drone identities, which own no generators.
     drones: HashSet<&'static str>,
+    /// Objects no identity may write.
+    unwritable: HashSet<String>,
+    /// Objects whose writing the kernel refuses with the given error, unforeseeably for the module.
+    refuse: HashMap<String, &'static str>,
     /// (id, name, identity, params) of the module's generators.
     generators: RefCell<Vec<(String, String, &'static str, Value)>>,
     /// (identity, ops) of every order.
@@ -93,6 +97,20 @@ impl Kernel {
         }
     }
 
+    /// Runs an operation as the kernel runs it: in one order, which an error undoes completely.
+    fn atomic(&self, f: impl FnOnce() -> Result<Value, String>) -> Result<Value, String> {
+        let objects = self.objects.borrow().clone();
+        let generators = self.generators.borrow().clone();
+        let created = *self.created.borrow();
+        let out = f();
+        if out.is_err() {
+            *self.objects.borrow_mut() = objects;
+            *self.generators.borrow_mut() = generators;
+            *self.created.borrow_mut() = created;
+        }
+        out
+    }
+
     fn bump(o: &mut Value) {
         o["_version"] = json!(o["_version"].as_u64().unwrap_or(0) + 1);
     }
@@ -166,6 +184,13 @@ impl Host for As<'_> {
             }
         }
         self.k.log.borrow_mut().push((self.who, ops.clone()));
+        for op in ops.as_array().unwrap() {
+            for key in ["id", "from"] {
+                if let Some(e) = op[key].as_str().and_then(|id| self.k.refuse.get(id)) {
+                    return Err(json!({ "error_id": e, "params": { "id": op[key] } }).to_string());
+                }
+            }
+        }
         let mut created = Map::new();
         let resolve = |created: &Map<String, Value>, v: &Value| -> String {
             let s = v.as_str().unwrap();
@@ -249,7 +274,7 @@ impl Host for As<'_> {
 
     fn may(&self, id: &str, art: &str) -> Result<bool, String> {
         assert_eq!(art, "write");
-        Ok(self.get(id).is_ok() && !self.k.no_write.contains(self.who))
+        Ok(self.get(id).is_ok() && !self.k.no_write.contains(self.who) && !self.k.unwritable.contains(id))
     }
 
     /// As the kernel answers: a task of its own beside an object, a deadline only at a task that
@@ -727,7 +752,7 @@ fn escalation_marks_and_assigns_once() {
     ]);
     let system = k.who("system");
     let r = escalate(&system).unwrap();
-    assert_eq!(r, json!({ "escalated": ["b-deadline", "a-task"] }));
+    assert_eq!(r, json!({ "escalated": ["b-deadline", "a-task"], "skipped": [] }));
     assert_eq!(k.attr("a-task", "escalatedAt"), "2026-11-27T15:00:00Z");
     assert_eq!(k.refs("a-task", "assignees"), json!(["p1", "boss"]));
     assert_eq!(k.refs("b-deadline", "assignees"), json!(["boss"]));
@@ -735,7 +760,7 @@ fn escalation_marks_and_assigns_once() {
     assert_eq!(k.attr("d-not-yet", "escalatedAt"), Value::Null);
     // a second run escalates nothing again
     let writes = k.writes();
-    assert_eq!(escalate(&system).unwrap(), json!({ "escalated": [] }));
+    assert_eq!(escalate(&system).unwrap(), json!({ "escalated": [], "skipped": [] }));
     assert_eq!(k.writes(), writes);
 }
 
@@ -747,4 +772,86 @@ fn escalation_pages_and_stops_at_the_budget() {
     assert_eq!(escalate(&system).unwrap()["escalated"].as_array().unwrap().len(), ESCALATE_BUDGET);
     assert_eq!(escalate(&system).unwrap()["escalated"].as_array().unwrap().len(), 50);
     assert_eq!(escalate(&system).unwrap()["escalated"].as_array().unwrap().len(), 0);
+}
+
+/// Three overdue tasks `a`, `b`, `c`, each escalating to `boss`.
+fn three_overdue() -> Kernel {
+    let mut objects: Vec<Value> = ["a", "b", "c"]
+        .iter()
+        .map(|id| {
+            let mut t = task_view(id, json!({ "status": "open", "eligible": true }));
+            t["references"] = json!({ "escalateTo": ["boss"] });
+            t
+        })
+        .collect();
+    objects.push(other("boss"));
+    Kernel::with(objects)
+}
+
+#[test]
+fn escalation_skips_a_frozen_or_unwritable_task() {
+    // A18: the middle one frozen
+    let k = three_overdue();
+    k.objects.borrow_mut().get_mut("b").unwrap()["frozen"] = json!(true);
+    let r = k.atomic(|| escalate(&k.who("system"))).unwrap();
+    assert_eq!(r, json!({ "escalated": ["a", "c"], "skipped": [{ "id": "b", "reason": "frozen" }] }));
+    assert_eq!(k.attr("b", "escalatedAt"), Value::Null);
+    assert_eq!(k.refs("b", "assignees"), json!([]));
+    assert_eq!(k.attr("c", "escalatedAt"), "2026-11-27T15:00:00Z");
+
+    // A18: the middle one not writable for the carrier
+    let mut k = three_overdue();
+    k.unwritable = ["b".to_string()].into();
+    let r = k.atomic(|| escalate(&k.who("system"))).unwrap();
+    assert_eq!(r, json!({ "escalated": ["a", "c"], "skipped": [{ "id": "b", "reason": "not_writable" }] }));
+    assert_eq!(k.attr("b", "escalatedAt"), Value::Null);
+}
+
+#[test]
+fn escalation_skips_a_task_the_view_shows_locked_by_someone_else() {
+    let k = three_overdue();
+    k.objects.borrow_mut().get_mut("b").unwrap()["locks"] = json!([{ "mode": "write", "mine": false }]);
+    // a lock of the identity's own, or one in mode delete, does not hinder writing
+    k.objects.borrow_mut().get_mut("c").unwrap()["locks"] = json!([{ "mode": "write", "mine": true }, { "mode": "delete", "mine": false }]);
+    let r = k.atomic(|| escalate(&k.who("system"))).unwrap();
+    assert_eq!(r, json!({ "escalated": ["a", "c"], "skipped": [{ "id": "b", "reason": "locked" }] }));
+}
+
+#[test]
+fn a_frozen_overdue_deadline_is_skipped() {
+    // A33: found through ESCALATE_DEADLINES
+    let k = Kernel::with(vec![deadline_task("d1", "against_us", true, json!({ "escalateTo": ["boss"] })), other("boss")]);
+    k.objects.borrow_mut().get_mut("d1").unwrap()["frozen"] = json!(true);
+    let r = k.atomic(|| escalate(&k.who("system"))).unwrap();
+    assert_eq!(r, json!({ "escalated": [], "skipped": [{ "id": "d1", "reason": "frozen" }] }));
+    assert_eq!(k.writes(), 0);
+}
+
+#[test]
+fn an_unforeseen_refusal_ends_the_run_with_the_task() {
+    // A19: the kernel refuses the middle one; the run is one order, so nothing stays escalated
+    for refusal in ["lock.held", "placement.denied"] {
+        let mut k = three_overdue();
+        k.refuse = [("b".to_string(), refusal)].into();
+        for _ in 0..2 {
+            let e = err(k.atomic(|| escalate(&k.who("system"))));
+            assert_eq!(e["error_id"], refusal);
+            assert_eq!(e["params"]["task"], "b");
+            assert_eq!(e["params"]["id"], "b");
+            for id in ["a", "b", "c"] {
+                assert_eq!(k.attr(id, "escalatedAt"), Value::Null, "{refusal} {id}");
+                assert_eq!(k.refs(id, "assignees"), json!([]));
+            }
+        }
+        // once the cause is gone, the next run escalates all three
+        k.refuse.clear();
+        assert_eq!(k.atomic(|| escalate(&k.who("system"))).unwrap()["escalated"], json!(["a", "b", "c"]));
+    }
+}
+
+#[test]
+fn an_error_without_params_gets_them() {
+    let e: Value = serde_json::from_str(&with_param(r#"{"error_id":"x"}"#.into(), "task", "t1")).unwrap();
+    assert_eq!(e["params"], json!({ "task": "t1" }));
+    assert_eq!(with_param("plain".into(), "task", "t1"), "plain");
 }
