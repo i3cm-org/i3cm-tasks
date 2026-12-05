@@ -68,6 +68,7 @@ profile with read on `base:Carrier`).
 - `followUps` — waiting tasks with a follow-up date (`followUpAt`), by that day
 - `projects` — top-level tasks with subtasks, by status
 - `escalated` — open tasks that were escalated, by day of escalation
+- `escalatedToMe` — open tasks that name me or one of my groups as escalation target, by due day
 
 "Open" means any status but `done`.
 

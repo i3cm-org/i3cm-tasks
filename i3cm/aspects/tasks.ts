@@ -78,3 +78,10 @@ export const escalated = aspect("escalated", {
   entry: { type: "tasks:Task", groupBy: ["escalatedAt.toString().substring(0, 10)"], where: "escalatedAt.exists() and status != 'done'" },
   nodes: { "tasks:Task": taskNode },
 });
+
+/** Escalated to me: open tasks that name me or one of my groups as escalation target, by due day.
+ *  Escalation targets see such tasks before and after the escalation. */
+export const escalatedToMe = aspect("escalatedToMe", {
+  entry: { type: "tasks:Task", groupBy: ["due.toString().substring(0, 10)"], where: "escalateTo = %me and status != 'done'" },
+  nodes: { "tasks:Task": taskNode },
+});
