@@ -115,6 +115,10 @@ struct Kernel {
     reads: RefCell<Vec<(&'static str, String)>>,
     /// (type, where, after) of every query.
     query_log: RefCell<Vec<(String, String, Value)>>,
+    /// (id, end) of every `ends` call.
+    ends_log: RefCell<Vec<(String, String)>>,
+    /// Queries leave out references even when asked for them.
+    drop_references: bool,
     /// The kernel does not take named filters in a query.
     no_named_filters: bool,
     /// The day the handles see, if not the fixed default.
@@ -481,6 +485,14 @@ impl Kernel {
         }
     }
 
+    /// Whether a room holds nothing but assignments (which end with it) and no child room.
+    fn room_is_empty(&self, room: &str) -> bool {
+        let objects = self.objects.borrow();
+        let placed = self.placements.borrow().iter().any(|(o, pl)| pl.iter().any(|(r, _)| r == room) && objects.get(o).is_some_and(|o| part(o, ASSIGNMENT).is_none()));
+        let child = objects.values().any(|c| part(c, ROOM).is_some() && first(c, "parent").as_deref() == Some(room));
+        !placed && !child
+    }
+
     /// The task room and the watch room of a holder's tray.
     fn trays_of(&self, holder: &str) -> (String, String) {
         let o = self.obj(holder);
@@ -526,7 +538,7 @@ fn world() -> Kernel {
                 (vec!["read", "write", "create", "delete"], vec![TRAY]),
             ],
         ),
-        ("trays", vec![(vec!["place"], vec!["*"]), (vec!["read", "write", "create", "remove", "delete"], vec![ROOM]), (vec!["read", "grant"], vec![ASSIGNMENT])]),
+        ("trays", vec![(vec!["place"], vec!["*"]), (vec!["read", "write", "create", "remove", "delete"], vec![ROOM]), (vec!["grant"], vec![ASSIGNMENT])]),
     ]
     .into();
     k.required = [(TRAY, vec![TRAY_SINCE])].into();
@@ -663,7 +675,9 @@ impl<'a> As<'a> {
     /// ends of an assignment need `grant`.
     fn check_write_type(&self, id: &str, t: Option<&str>) -> Result<(), String> {
         let k = self.k;
-        if !k.objects.borrow().contains_key(id) || !k.can(self.who, "read", id, None) {
+        // whoever may grant an assignment reaches it without reading it
+        let reaches = k.can(self.who, "read", id, None) || (t == Some(ASSIGNMENT) && k.can(self.who, "grant", id, t));
+        if !k.objects.borrow().contains_key(id) || !reaches {
             return Err(not_found());
         }
         if k.objects.borrow()[id]["frozen"] == json!(true) {
@@ -836,10 +850,14 @@ impl<'a> As<'a> {
                         if !k.granted(self.who, "delete", ROOM, std::slice::from_ref(&id)) {
                             return Err(kernel_error("rights.denied"));
                         }
-                        let placed = k.placements.borrow().values().any(|pl| pl.iter().any(|(r, _)| *r == id));
-                        let child = k.objects.borrow().values().any(|c| part(c, ROOM).is_some() && first(c, "parent").as_deref() == Some(id.as_str()));
-                        if placed || child {
+                        if !k.room_is_empty(&id) {
                             return Err(json!({ "error_id": "room.not_empty", "status": 409, "params": { "id": id } }).to_string());
+                        }
+                        // the assignments that lie in the room end with it
+                        let inside: Vec<String> = k.placements.borrow().iter().filter(|(_, pl)| pl.iter().any(|(r, _)| *r == id)).map(|(o, _)| o.clone()).collect();
+                        for o in inside {
+                            k.objects.borrow_mut().remove(&o);
+                            k.placements.borrow_mut().remove(&o);
                         }
                         k.assignments.borrow_mut().retain(|a| a.2 != id);
                     } else if part(&o, ASSIGNMENT).is_some() {
@@ -922,7 +940,12 @@ impl Host for As<'_> {
             return Err(json!({ "error_id": "query.path_not_allowed", "params": { "where": wh } }).to_string());
         }
         if wh == HELD_FILTER && self.k.no_named_filters {
-            return Err(json!({ "error_id": "query.filter_unknown", "params": { "where": wh } }).to_string());
+            // laid out with spaces, as a kernel may answer
+            return Err(serde_json::to_string_pretty(&json!({ "error_id": "query.filter_unknown", "params": { "where": wh } })).unwrap());
+        }
+        let known = ["", HELD_FILTER, ESCALATE_DEADLINES, ESCALATE_TASKS].contains(&wh.as_str()) || wh == format!("{TRAY_SINCE}.exists()");
+        if !known {
+            return Err(json!({ "error_id": "query.bad_filter", "params": { "where": wh } }).to_string());
         }
         let has = |o: &Value, end: &str| o["references"][end].as_array().is_some_and(|a| !a.is_empty());
         let matches = |o: &Value| -> bool {
@@ -930,8 +953,8 @@ impl Host for As<'_> {
                 return false;
             }
             match wh.as_str() {
+                "" => true,
                 HELD_FILTER => has(o, "assignees") || has(o, "escalateTo"),
-                HELD_FALLBACK => part(o, TASK).is_some_and(|p| p.contains_key("status")),
                 w if w == format!("{TRAY_SINCE}.exists()") => part(o, TRAY).is_some_and(|p| p.contains_key(TRAY_SINCE)),
                 _ => {
                     let task = part(o, TASK).cloned().unwrap_or_default();
@@ -959,11 +982,22 @@ impl Host for As<'_> {
                 }
             }
         }
+        // references only when asked for, as the kernel gives them
+        if filter["references"] != json!(true) || self.k.drop_references {
+            for h in hits.iter_mut() {
+                if let Some(o) = h.as_object_mut() {
+                    for key in ["references", "referencesTruncated", "allReferences"] {
+                        o.remove(key);
+                    }
+                }
+            }
+        }
         let next = if hits.len() > limit { json!(hits[limit - 1]["id"]) } else { Value::Null };
         Ok(json!({ "items": hits.into_iter().take(limit).collect::<Vec<_>>(), "next": next }))
     }
 
     fn ends(&self, id: &str, end: &str, offset: u32, limit: u32) -> Result<Vec<String>, String> {
+        self.k.ends_log.borrow_mut().push((id.to_string(), end.to_string()));
         let all: Vec<String> = if end == "occurrences" {
             self.k.occurrences(id)
         } else if let Some(forward) = match end {
@@ -1035,6 +1069,10 @@ impl Host for As<'_> {
         };
         if a == "create" {
             return Ok(self.may_create(id, t.unwrap()));
+        }
+        if self.k.world && a == "delete" && self.k.is_room(id) {
+            // assumed: the kernel's answer for a room also sees content the identity cannot read
+            return Ok(self.k.granted(self.who, "delete", ROOM, &[id.to_string()]) && self.k.room_is_empty(id));
         }
         if !self.k.world {
             assert_eq!(art, "write");
@@ -2486,8 +2524,16 @@ fn without_a_room_the_hook_on_done_completes_and_leaves_the_successor_pending() 
 
 /// A task `id` escalating to `boss` (without a tray) with `n` subtasks.
 fn with_subtasks(k: &Kernel, id: &str, n: usize) {
+    with_subtasks_to(k, id, n, "boss");
+}
+
+/// A task `id` escalating to `target` (without a tray) with `n` subtasks.
+fn with_subtasks_to(k: &Kernel, id: &str, n: usize, target: &str) {
+    if !k.objects.borrow().contains_key(target) {
+        k.objects.borrow_mut().insert(target.into(), other(target));
+    }
     let mut t = task_view(id, json!({ "status": "open", "eligible": true }));
-    t["references"] = json!({ "escalateTo": ["boss"] });
+    t["references"] = json!({ "escalateTo": [target] });
     k.objects.borrow_mut().insert(id.into(), t);
     for i in 0..n {
         let mut sub = task_view(&format!("{id}-sub{i:04}"), json!({ "status": "open" }));
@@ -2498,18 +2544,20 @@ fn with_subtasks(k: &Kernel, id: &str, n: usize) {
 
 #[test]
 fn a_big_task_is_escalated_alone() {
-    // cost of `big`: 1 + (1 + 500 subtasks) + 20 for a target without a tray
+    // cost of `big`: 1 + (1 + 200 subtasks) + 20 + 201 for a target without a tray, whose tray would
+    // place the task and its subtasks: 423, over the budget, under OVERSIZED; each task escalates
+    // to a target of its own
     let k = Kernel::with(vec![other("boss")]);
-    with_subtasks(&k, "a-big", 500);
-    with_subtasks(&k, "b-small", 0);
+    with_subtasks_to(&k, "a-big", 200, "boss-a");
+    with_subtasks_to(&k, "b-small", 0, "boss-b");
     let run = || k.atomic(|| escalate(&k.who("system"))).unwrap()["escalated"].clone();
     assert_eq!(run(), json!(["a-big"]));
     assert_eq!(run(), json!(["b-small"]));
 
     // behind a small one it waits for the next run, where it comes first
     let k = Kernel::with(vec![other("boss")]);
-    with_subtasks(&k, "a-small", 0);
-    with_subtasks(&k, "b-big", 500);
+    with_subtasks_to(&k, "a-small", 0, "boss-a");
+    with_subtasks_to(&k, "b-big", 200, "boss-b");
     let run = || k.atomic(|| escalate(&k.who("system"))).unwrap()["escalated"].clone();
     assert_eq!(run(), json!(["a-small"]));
     assert_eq!(run(), json!(["b-big"]));
@@ -2518,8 +2566,8 @@ fn a_big_task_is_escalated_alone() {
 #[test]
 fn an_oversized_task_is_skipped() {
     let k = Kernel::with(vec![other("boss")]);
-    with_subtasks(&k, "a-huge", OVERSIZED);
-    with_subtasks(&k, "b-small", 0);
+    with_subtasks_to(&k, "a-huge", OVERSIZED, "boss-a");
+    with_subtasks_to(&k, "b-small", 0, "boss-b");
     let r = k.atomic(|| escalate(&k.who("system"))).unwrap();
     assert_eq!(r, json!({ "escalated": ["b-small"], "skipped": [{ "id": "a-huge", "reason": "oversized" }], "truncated": false }));
     assert_eq!(k.attr("a-huge", "escalatedAt"), Value::Null);
@@ -2541,13 +2589,14 @@ fn a_doubt_about_rooms_leaves_the_successor_pending() {
 
 #[test]
 fn each_new_target_counts_its_link_and_placement() {
-    // 1 + (1 + 0) + 20 = 22 per task: 18 tasks fit the budget of 400, the 19th waits
+    // 1 + (1 + 0) + 20 + 19 + i per task: the tray boss lacks would place the 19 tasks that
+    // escalate to it and the i already assigned to it in this run; 8 tasks fit the budget of 400
     let k = Kernel::with(vec![other("boss")]);
     for i in 0..19 {
         with_subtasks(&k, &format!("t{i:02}"), 0);
     }
     let r = k.atomic(|| escalate(&k.who("system"))).unwrap();
-    assert_eq!(r["escalated"].as_array().unwrap().len(), 18);
+    assert_eq!(r["escalated"].as_array().unwrap().len(), 8);
     // a target already assigned costs nothing more
     let k = Kernel::with(vec![other("boss")]);
     for i in 0..30 {
@@ -2739,6 +2788,7 @@ fn activate_guards_without_writing_what_does_not_fit() {
         assert_eq!(e["error_id"], "tasks.migrate_incomplete");
         assert_eq!(e["status"], 409);
         assert_eq!(e["params"]["holders"], 20);
+        assert_eq!((e["params"]["reason"].clone(), e["params"]["truncated"].clone(), e["params"]["scanned"].clone()), (json!("budget"), json!(false), json!(20)));
         assert!(carrier_orders(&k).is_empty());
     }
     // as an upgrade from no version it runs through in sections
@@ -2781,7 +2831,7 @@ fn an_oversized_holder_ends_the_migration_before_its_section_writes() {
     let k = world();
     put_task(&k, "a", "r1", json!({ "assignees": ["e"] }));
     put_task(&k, "z", "r1", json!({ "assignees": ["h"] }));
-    put_subtasks(&k, "z", 2000);
+    put_subtasks(&k, "z", OVERSIZED);
     k.apply_rules();
     // the first section gives e its tray and stops before h
     let r = upgrade(&k, Value::Null, json!({})).unwrap();
@@ -2790,7 +2840,7 @@ fn an_oversized_holder_ends_the_migration_before_its_section_writes() {
     let orders = carrier_orders(&k).len();
     let e = err(upgrade(&k, Value::Null, r["state"].clone()));
     assert_eq!(e["error_id"], "tasks.migrate_incomplete");
-    assert_eq!(e["params"], json!({ "holder": "h", "placements": 2001 }));
+    assert_eq!(e["params"], json!({ "holder": "h", "placements": OVERSIZED + 1, "reason": "oversized" }));
     assert_eq!(carrier_orders(&k).len(), orders);
     // the earlier section stays written
     assert!(part(&k.obj("e"), TRAY).is_some());
@@ -2801,9 +2851,9 @@ fn queries_follow_no_reference_and_fall_back_without_the_named_filter() {
     let mut k = holders_with_one_task(3);
     k.no_named_filters = true;
     assert_eq!(upgrade(&k, Value::Null, json!({})).unwrap(), json!({ "trays": 3, "tasks": 3 }));
-    assert!(k.query_log.borrow().iter().any(|(_, w, _)| w == HELD_FALLBACK));
-    // every query of the migration was a filter the kernel takes
-    assert!(k.query_log.borrow().iter().all(|(_, w, _)| w == HELD_FILTER || w == HELD_FALLBACK));
+    // the refusal came laid out with spaces; the scan went on over all tasks, without a filter
+    assert!(k.query_log.borrow().iter().any(|(_, w, _)| w.is_empty()));
+    assert!(k.query_log.borrow().iter().all(|(_, w, _)| w == HELD_FILTER || w.is_empty()));
     let c = k.handle(SYSTEM, declared("repairTrays"));
     assert_eq!(err_id(c.query(HOLDER, &json!({ "where": "assignedTasks.exists()" }))), "query.path_not_allowed");
     let with_tray: Vec<Value> = c.query(HOLDER, &json!({ "where": format!("{TRAY_SINCE}.exists()") })).unwrap()["items"].as_array().unwrap().iter().map(|i| i["id"].clone()).collect();
@@ -2894,13 +2944,18 @@ fn repair_takes_down_the_trays_of_holders_no_longer_eligible() {
     assert!(k.who("h").get("t").is_ok());
     let none = |_: &Value| false;
     let h = k.handle(SYSTEM, declared("repairTrays"));
-    let r = k.atomic(|| repair_trays_with(&h, &Repair { eligible: &none, teardown: true })).unwrap();
-    assert_eq!(r["removed"], 1);
+    let policy = Repair { eligible: &none, teardown: true };
+    // first run: the tray is detached and the rules take the placements back
+    let r = k.atomic(|| repair_trays_with(&h, &policy)).unwrap();
+    assert_eq!((r["removed"].clone(), r["rooms"].clone()), (json!(1), json!(0)));
     assert!(part(&k.obj("h"), TRAY).is_none());
-    assert!(!k.objects.borrow().contains_key(&task_room) && !k.objects.borrow().contains_key(&watch_room));
-    assert!(!k.assignments.borrow().iter().any(|a| a.0 == "h"));
     assert!(k.who("h").get("t").is_err() && k.who("h").get("t2").is_err());
     assert!(k.objects.borrow().contains_key("t") && k.objects.borrow().contains_key("t2"));
+    // a later run clears the rooms, and with them the assignments in them, without reading those
+    let r = k.atomic(|| repair_trays_with(&h, &policy)).unwrap();
+    assert_eq!((r["removed"].clone(), r["rooms"].clone()), (json!(0), json!(2)));
+    assert!(!k.objects.borrow().contains_key(&task_room) && !k.objects.borrow().contains_key(&watch_room));
+    assert!(!k.assignments.borrow().iter().any(|a| a.0 == "h"));
     // while eligible admits everyone, the schedule takes nothing down
     let k = world();
     k.give_tray("h");
@@ -2914,7 +2969,7 @@ fn repair_writes_one_big_holder_per_run_and_names_the_oversized() {
     k.add_holder("b1", false);
     k.add_holder("b2", false);
     put_task(&k, "a-o", "r1", json!({ "assignees": ["h"] }));
-    put_subtasks(&k, "a-o", 2001);
+    put_subtasks(&k, "a-o", OVERSIZED);
     put_task(&k, "b-1", "r1", json!({ "assignees": ["b1"] }));
     put_subtasks(&k, "b-1", 449);
     put_task(&k, "c-2", "r1", json!({ "assignees": ["b2"] }));
@@ -2966,5 +3021,75 @@ fn repair_keeps_rooms_with_content_and_sees_only_the_first_500() {
     assert_eq!(r["roomsMore"], true);
     assert_eq!(r["notEmpty"], json!(["o000"]));
     assert_eq!(r["rooms"], ORPHAN_ROOMS_MAX);
+    assert_eq!(r["truncated"], true);
     assert!(k.is_room("o000"));
+}
+
+#[test]
+fn queries_give_references_only_when_asked() {
+    let k = holders_with_one_task(1);
+    let c = k.handle(SYSTEM, declared("migrate"));
+    let plain = c.query(TASK, &json!({ "where": HELD_FILTER })).unwrap();
+    assert!(plain["items"][0].get("references").is_none());
+    let asked = c.query(TASK, &json!({ "where": HELD_FILTER, "references": true })).unwrap();
+    assert_eq!(asked["items"][0]["references"]["assignees"], json!(["p00"]));
+    // a kernel that leaves them out trips the guard instead of passing every holder over
+    let mut k = holders_with_one_task(1);
+    k.drop_references = true;
+    let e = err(upgrade(&k, Value::Null, json!({})));
+    assert_eq!(e["error_id"], "tasks.internal");
+    assert!(carrier_orders(&k).is_empty());
+}
+
+#[test]
+fn counting_placements_stops_reading_at_the_limit() {
+    let k = world();
+    for i in 0..5000 {
+        put_task(&k, &format!("t{i:04}"), "r1", json!({ "assignees": ["h"] }));
+    }
+    k.apply_rules();
+    k.ends_log.borrow_mut().clear();
+    let e = err(upgrade(&k, Value::Null, json!({})));
+    assert_eq!(e["error_id"], "tasks.migrate_incomplete");
+    let pages = k.ends_log.borrow().iter().filter(|(id, end)| id == "h" && end == END_ASSIGNED).count();
+    assert!(pages <= (OVERSIZED + 1).div_ceil(500), "{pages} pages");
+    assert_eq!(k.ends_log.borrow().iter().filter(|(id, end)| id == "h" && end == END_ESCALATIONS).count(), 0);
+}
+
+#[test]
+fn repair_goes_on_past_holders_it_cannot_serve() {
+    // (a holder the carrier cannot read does not even show in the references)
+    let k = world();
+    put_task(&k, "t-a", "r1", json!({}));
+    // a task named as assignee: no holder of rights
+    put_task(&k, "t-b", "r1", json!({ "assignees": ["t-a"] }));
+    put_task(&k, "t-c", "r1", json!({ "assignees": ["h"] }));
+    k.apply_rules();
+    let r = k.request(SYSTEM, "repairTrays", &json!({})).unwrap();
+    assert_eq!(r["created"], 1);
+    assert_eq!(r["failed"], json!([{ "holder": "t-a", "error": "refused" }]));
+    assert!(part(&k.obj("h"), TRAY).is_some());
+}
+
+#[test]
+fn a_tray_from_another_order_counts_as_there_outside_the_hook() {
+    let k = world();
+    *k.attach_meanwhile.borrow_mut() = Some("h".to_string());
+    let c = k.handle(SYSTEM, declared("repairTrays"));
+    assert_eq!(try_tray(&c, "h").ok(), Some(TrayOutcome::Exists));
+    // the failed order still aborts the open order, as the kernel does
+    assert!(k.poisoned.borrow().is_some());
+}
+
+#[test]
+fn repair_keeps_a_room_with_content_it_cannot_see() {
+    let k = world();
+    k.add_room("o-a", "tasks", Some(ROOM_TRAYS));
+    k.add_room("o-b", "tasks", Some(ROOM_TRAYS));
+    // something of another module the carrier cannot read lies in o-a
+    k.objects.borrow_mut().insert("x".into(), json!({ "id": "x", "parts": [{ "type": "other:Thing", "attributes": {} }], "references": {}, "_version": 1 }));
+    k.placements.borrow_mut().insert("x".into(), vec![("o-a".to_string(), String::new())]);
+    let r = k.request(SYSTEM, "repairTrays", &json!({})).unwrap();
+    assert_eq!((r["rooms"].clone(), r["notEmpty"].clone()), (json!(1), json!(["o-a"])));
+    assert!(k.is_room("o-a") && !k.is_room("o-b"));
 }
