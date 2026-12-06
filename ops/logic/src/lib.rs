@@ -34,6 +34,15 @@ pub const GENERATOR_RULE: &str = "FREQ=HOURLY";
 /// Most tasks one run of `escalate` handles; the rest follows in the next run.
 pub const ESCALATE_BUDGET: usize = 200;
 
+/// The module's room for tasks; the next occurrence of a series goes there when no other room fits.
+pub const TASKS_ROOM: &str = "tasks";
+/// The module's room the rooms of the trays lie in.
+pub const TRAYS_ROOM: &str = "tasks-trays";
+/// The data source that tells which rooms are tray rooms.
+pub const TRAY_ROOMS_OP: &str = "tasks:trayRooms";
+/// Most rooms one call of `trayRooms` takes.
+pub const TRAY_ROOMS_MAX: usize = 50;
+
 /// What the operations need from the kernel. Every call is checked against the rights of the
 /// handle's identity.
 pub trait Host {
@@ -58,6 +67,62 @@ pub trait Host {
     /// The account the handle acts as.
     fn me(&self) -> String;
     fn now(&self) -> DateTime<Utc>;
+    /// A handle acting as the module's carrier `name` (`impersonate`). The kernel allows it only in
+    /// operations that name the carrier.
+    fn as_carrier(&self, name: &str) -> Result<Box<dyn Host + '_>, String>;
+    /// Calls a data source `ns:op` of a module in the same order and identity, read only
+    /// (`call-data`).
+    fn call_data(&self, op: &str, params: &Value) -> Result<Value, String>;
+    /// The rooms of this module as `{name: id}`.
+    fn module_rooms(&self) -> Result<Value, String>;
+}
+
+/// A handle that only reads: writing through it (`order`, `generator`) and acting as another
+/// identity fail before they reach the kernel. Wraps the carrier in the data source `trayRooms`,
+/// besides the kernel, which keeps every data source read only anyway.
+struct ReadOnly<'a>(&'a dyn Host);
+
+fn read_only_error(what: &str) -> String {
+    error_with("tasks.read_only", 400, "this handle only reads", "Write through the handle of an operation that may write.", json!({ "call": what }))
+}
+
+impl Host for ReadOnly<'_> {
+    fn get(&self, id: &str) -> Result<Value, String> {
+        self.0.get(id)
+    }
+    fn query(&self, t: &str, filter: &Value) -> Result<Value, String> {
+        self.0.query(t, filter)
+    }
+    fn ends(&self, id: &str, end: &str, offset: u32, limit: u32) -> Result<Vec<String>, String> {
+        self.0.ends(id, end, offset, limit)
+    }
+    fn order(&self, _ops: &Value) -> Result<Value, String> {
+        Err(read_only_error("order"))
+    }
+    fn generator(&self, _request: &Value) -> Result<Value, String> {
+        Err(read_only_error("generator"))
+    }
+    fn may(&self, id: &str, art: &str) -> Result<bool, String> {
+        self.0.may(id, art)
+    }
+    fn may_create(&self, target: &str, t: &str) -> bool {
+        self.0.may_create(target, t)
+    }
+    fn me(&self) -> String {
+        self.0.me()
+    }
+    fn now(&self) -> DateTime<Utc> {
+        self.0.now()
+    }
+    fn as_carrier(&self, _name: &str) -> Result<Box<dyn Host + '_>, String> {
+        Err(read_only_error("impersonate"))
+    }
+    fn call_data(&self, op: &str, params: &Value) -> Result<Value, String> {
+        self.0.call_data(op, params)
+    }
+    fn module_rooms(&self) -> Result<Value, String> {
+        self.0.module_rooms()
+    }
 }
 
 /// A module error as the kernel expects it: `error_id`, `description`, `hint`, `params` and an
@@ -203,8 +268,9 @@ fn needs_next(view: &Value) -> bool {
     part(view, TASK).is_some_and(|t| text(t, "status") == Some("done") && text(t, "advancedAt").is_none())
 }
 
-/// Creates the next occurrence after the current one, in the handle's identity, in one order that
-/// also moves `current` and marks the current one `advancedAt`. Fails with `version.changed` if
+/// Creates the next occurrence after the current one, in the handle's identity and in the room
+/// `next_room` picks, in one order that also moves `current` and marks the current one
+/// `advancedAt`. Fails with `version.changed` if
 /// the template or the current occurrence changed since they were read. When the rule is used up
 /// (`COUNT`, `UNTIL`) only the mark is written and the generator removed (`seriesEnded`).
 fn create_next(host: &dyn Host, s: &Series) -> Result<Value, String> {
@@ -231,7 +297,7 @@ fn create_next(host: &dyn Host, s: &Series) -> Result<Value, String> {
     let due = time(task.get("due"));
     let Some(next_due) = s.rule.next_after(due.unwrap_or(now)) else { return ended(vec![mark]) };
     let mut create = json!({ "op": "create", "ref": "next", "types": next_occurrence(task, part(&s.cview, DEADLINE), due, next_due) });
-    if let Some(room) = s.cview["room"].as_str() {
+    if let Some(room) = next_room(host, &s.cview)? {
         create["room"] = json!(room);
     }
     let mut ops = vec![create, json!({ "op": "link", "reference": "tasks:Task.series", "from": "next", "to": s.template })];
@@ -249,6 +315,65 @@ fn create_next(host: &dyn Host, s: &Series) -> Result<Value, String> {
     let created = host.order(&json!({ "ops": ops, "expectVersions": expect }))?;
     let next = created["next"].as_str().ok_or_else(|| error_with("tasks.internal", 400, "the kernel returned no ID for the new occurrence", "Report this to the operator.", json!({})))?;
     Ok(json!({ "next": next, "due": stamp(next_due) }))
+}
+
+/// The room of the next occurrence. A view with `rooms` lists every room the completed occurrence
+/// lies in that the identity can read: of those where it may create a task, tray rooms are struck
+/// (a task created there would keep an ordinary placement after the assignment ends), and the first
+/// remaining one by ID is taken, else the module's room `tasks`. The identity cannot tell tray rooms
+/// itself, so the data source `trayRooms` is asked, and only when the view has `rooms`. A view with
+/// a single `room` (older kernels) keeps that room.
+fn next_room(host: &dyn Host, view: &Value) -> Result<Option<String>, String> {
+    let Some(rooms) = view["rooms"].as_array() else {
+        return Ok(view["room"].as_str().map(String::from));
+    };
+    let mut candidates: Vec<String> = rooms
+        .iter()
+        .filter_map(|r| r.as_str().or_else(|| r["id"].as_str()))
+        .filter(|r| host.may_create(r, TASK))
+        .map(String::from)
+        .collect();
+    candidates.sort();
+    candidates.dedup();
+    for chunk in candidates.chunks(TRAY_ROOMS_MAX) {
+        let out = host.call_data(TRAY_ROOMS_OP, &json!({ "rooms": chunk }))?;
+        let trays: Vec<&str> = out["trayRooms"].as_array().into_iter().flatten().filter_map(Value::as_str).collect();
+        if let Some(room) = chunk.iter().find(|r| !trays.contains(&r.as_str())) {
+            return Ok(Some(room.clone()));
+        }
+    }
+    Ok(Some(TASKS_ROOM.to_string()))
+}
+
+/// Data source `trayRooms {rooms}` (acting as the carrier, read only): which of the given rooms
+/// (at most `TRAY_ROOMS_MAX`) are tray rooms, that is lie directly in the module's room
+/// `tasks-trays`. Answers `{trayRooms: [id, …]}` with IDs from the input only; rooms the carrier
+/// cannot see are none. Reveals nothing else about the rooms.
+pub fn tray_rooms(host: &dyn Host, params: &Value) -> Result<Value, String> {
+    let bad = |reason: &str| error("tasks.bad_params", reason, "Call trayRooms with {\"rooms\": [\"<room>\", …]}, at most 50 IDs.", json!({ "max": TRAY_ROOMS_MAX }));
+    let rooms = params["rooms"].as_array().ok_or_else(|| bad("parameter rooms (a list of room IDs) is required"))?;
+    if rooms.len() > TRAY_ROOMS_MAX {
+        return Err(bad("too many rooms"));
+    }
+    let ids: Vec<&str> = rooms.iter().map(Value::as_str).collect::<Option<_>>().ok_or_else(|| bad("rooms must be IDs"))?;
+    let carrier = host.as_carrier("system")?;
+    let carrier = ReadOnly(&*carrier);
+    let mut out: Vec<&str> = vec![];
+    let Some(trays) = carrier.module_rooms()?[TRAYS_ROOM].as_str().map(String::from) else {
+        return Ok(json!({ "trayRooms": out }));
+    };
+    for id in ids {
+        if out.contains(&id) {
+            continue;
+        }
+        match carrier.get(id) {
+            Ok(view) if first_end(&view, "parent").as_deref() == Some(trays.as_str()) => out.push(id),
+            Ok(_) => {}
+            Err(e) if e.contains("\"object.not_found\"") => {}
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(json!({ "trayRooms": out }))
 }
 
 /// May the identity create the next occurrence of the series at once? A deadline facet is created

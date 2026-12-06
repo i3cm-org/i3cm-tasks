@@ -9,12 +9,18 @@ use tasks_logic::Host;
 
 struct Tasks;
 
-/// The kernel's connection of the call.
-struct Kernel<'a>(&'a Connection);
+/// The kernel's connection of the call, or one acting as the module's carrier.
+enum Kernel<'a> {
+    Call(&'a Connection),
+    Carrier(Connection),
+}
 
 impl Kernel<'_> {
     fn conn(&self) -> &Connection {
-        self.0
+        match self {
+            Kernel::Call(c) => c,
+            Kernel::Carrier(c) => c,
+        }
     }
 }
 
@@ -61,12 +67,31 @@ impl Host for Kernel<'_> {
         let since = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default();
         DateTime::from_timestamp(since.as_secs() as i64, 0).unwrap_or_default()
     }
+
+    fn as_carrier(&self, name: &str) -> Result<Box<dyn Host + '_>, String> {
+        Ok(Box::new(Kernel::Carrier(self.conn().impersonate(name)?)))
+    }
+
+    /// `call-data` comes with version 0.7 of the kernel's interface; this build is against 0.6.6.
+    fn call_data(&self, op: &str, _params: &Value) -> Result<Value, String> {
+        Err(tasks_logic::error_with(
+            "tasks.call_data_unsupported",
+            400,
+            "calling a data source is not supported by this kernel",
+            "Use a build of the module for a kernel that offers call-data.",
+            json!({ "op": op }),
+        ))
+    }
+
+    fn module_rooms(&self) -> Result<Value, String> {
+        parse(self.conn().rooms())
+    }
 }
 
 impl Guest for Tasks {
     fn run(conn: &Connection, op: String, params: String) -> Result<String, String> {
         let params: Value = serde_json::from_str(&params).unwrap_or(Value::Null);
-        let host = Kernel(conn);
+        let host = Kernel::Call(conn);
         let out = match op.as_str() {
             "complete" => tasks_logic::complete(&host, &params),
             "onDone" => tasks_logic::on_done(&host, &params),
@@ -76,6 +101,7 @@ impl Guest for Tasks {
             "onSeriesStart" => tasks_logic::on_series_start(&host, &params),
             "onSeriesEnd" => tasks_logic::on_series_end(&host, &params),
             "checkRule" => tasks_logic::check_rule(&host, &params),
+            "trayRooms" => tasks_logic::tray_rooms(&host, &params),
             other => Err(tasks_logic::error_with("tasks.unknown_operation", 404, "no such operation", "See the operations in the module's README.", json!({ "op": other }))),
         };
         out.map(|v| v.to_string())
