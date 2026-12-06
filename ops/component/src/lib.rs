@@ -95,6 +95,7 @@ impl Guest for Tasks {
             "onSeriesEnd" => tasks_logic::on_series_end(&host, &params),
             "checkRule" => tasks_logic::check_rule(&host, &params),
             "trayRooms" => tasks_logic::tray_rooms(&host, &params),
+            "ensureTray" => tasks_logic::ensure_tray_hook(&host, &params),
             other => Err(tasks_logic::error_with("tasks.unknown_operation", 404, "no such operation", "See the operations in the module's README.", json!({ "op": other }))),
         };
         out.map(|v| v.to_string())

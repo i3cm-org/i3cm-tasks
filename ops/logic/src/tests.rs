@@ -7,7 +7,8 @@
 //! rooms and valid below them, parts that lie (origin `whole`) in the rooms of their wholes up to
 //! four levels and so get their rights, trays attached to holders (also by an `attach` order), the
 //! module's two placement rules evaluated once at the end of each order with the fallback room,
-//! `place` only with read, frozen objects and locks. Operations
+//! `place` only with read, frozen objects and locks, assignments created as `base:Assignment` in an
+//! order, and (when switched on) the module's link hooks run after each link. Operations
 //! run as declared in the module: only those that name the carrier may impersonate it, a hook-only
 //! operation runs only as a hook, and a data source only reads.
 
@@ -18,10 +19,11 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 const ROOT: &str = "root";
 const ROOM_TASKS: &str = "room-tasks";
 const ROOM_TRAYS: &str = "room-trays";
-const CARRIER: &str = "tasks:system";
+const SYSTEM: &str = "tasks:system";
 const HOLDER: &str = "base:Carrier";
 const GROUP: &str = "base:Group";
-const TRAY: &str = "tasks:Tray";
+const ASSIGNMENT: &str = "base:Assignment";
+const PROFILE: &str = "base:Profile";
 /// Levels of wholes whose rights and rooms a part gets.
 const INHERIT_DEPTH: usize = 4;
 /// Holder every identity belongs to; it only reads accounts and groups.
@@ -36,7 +38,7 @@ struct Ctx {
     data_source: bool,
 }
 
-const OPS: [Ctx; 9] = [
+const OPS: [Ctx; 10] = [
     Ctx { op: "complete", hook_only: false, impersonates: false, data_source: false },
     Ctx { op: "advance", hook_only: false, impersonates: false, data_source: false },
     Ctx { op: "adoptSeries", hook_only: false, impersonates: false, data_source: false },
@@ -46,6 +48,7 @@ const OPS: [Ctx; 9] = [
     Ctx { op: "checkRule", hook_only: false, impersonates: false, data_source: false },
     Ctx { op: "escalate", hook_only: false, impersonates: false, data_source: false },
     Ctx { op: "trayRooms", hook_only: false, impersonates: true, data_source: true },
+    Ctx { op: "ensureTray", hook_only: true, impersonates: true, data_source: false },
 ];
 
 fn declared(op: &str) -> Ctx {
@@ -90,6 +93,12 @@ struct Kernel {
     placements: RefCell<BTreeMap<String, Vec<(String, String)>>>,
     /// (object, holder, mode)
     locks: RefCell<Vec<(String, &'static str, &'static str)>>,
+    /// The module's link hooks (`ensureTray` on `assignees` and `escalateTo`) run.
+    hooks: bool,
+    /// The placement rules are also evaluated before the link hooks of an order run.
+    rules_before_hooks: bool,
+    /// (identity, id) of every `get`.
+    reads: RefCell<Vec<(&'static str, String)>>,
     /// Views a query still returns for objects deleted since.
     ghosts: Vec<Value>,
 }
@@ -426,6 +435,31 @@ impl Kernel {
         self.apply_rules();
     }
 
+    /// Assignments as the kernel derives them from `base:Assignment` objects (holder, profile, room).
+    fn sync_assignments(&self) {
+        let objects = self.objects.borrow();
+        for (id, o) in objects.iter().filter(|(_, o)| part(o, ASSIGNMENT).is_some()) {
+            let (Some(holder), Some(profile)) = (first(o, "holder"), first(o, "profile")) else { continue };
+            let profile: &'static str = match profile.as_str() {
+                "tasks:assignee" => "assignee",
+                "tasks:escalation" => "escalation",
+                _ => continue,
+            };
+            for room in self.rooms_of(id) {
+                let a = (holder.clone(), profile, room);
+                if !self.assignments.borrow().contains(&a) {
+                    self.assignments.borrow_mut().push(a);
+                }
+            }
+        }
+    }
+
+    /// The task room and the watch room of a holder's tray.
+    fn trays_of(&self, holder: &str) -> (String, String) {
+        let o = self.obj(holder);
+        (first(&o, "taskRoom").unwrap(), first(&o, "watchRoom").unwrap())
+    }
+
     fn join(&self, account: &str, group: &str) {
         self.members.borrow_mut().entry(account.into()).or_default().insert(group.into());
     }
@@ -456,7 +490,7 @@ fn world() -> Kernel {
         ("worker", vec![(vec!["read", "write", "create", "delete"], task_types.clone())]),
         ("assignee", vec![(vec!["read", "write"], task_types.clone())]),
         ("escalation", vec![(vec!["read"], task_types.clone())]),
-        ("accounts", vec![(vec!["read"], vec![HOLDER, GROUP])]),
+        ("accounts", vec![(vec!["read"], vec![HOLDER, GROUP, PROFILE])]),
         (
             "system",
             vec![
@@ -465,7 +499,7 @@ fn world() -> Kernel {
                 (vec!["read", "write", "create", "delete"], vec![TRAY]),
             ],
         ),
-        ("trays", vec![(vec!["place"], vec!["*"]), (vec!["read", "write", "create", "remove", "delete"], vec![ROOM])]),
+        ("trays", vec![(vec!["place"], vec!["*"]), (vec!["read", "write", "create", "remove", "delete"], vec![ROOM]), (vec!["read", "grant"], vec![ASSIGNMENT])]),
     ]
     .into();
     k.add_room(ROOT, "root", None);
@@ -473,8 +507,8 @@ fn world() -> Kernel {
     k.add_room(ROOM_TRAYS, "tasks-trays", Some(ROOT));
     k.add_room("r1", "r1", Some(ROOT));
     k.add_room("r2", "r2", Some(ROOT));
-    k.assign(CARRIER, "system", ROOT);
-    k.assign(CARRIER, "trays", ROOM_TRAYS);
+    k.assign(SYSTEM, "system", ROOT);
+    k.assign(SYSTEM, "trays", ROOM_TRAYS);
     k.assign("worker", "worker", ROOT);
     k.assign("reader", "reader", ROOT);
     k.assign(EVERYONE, "accounts", ROOT);
@@ -482,6 +516,10 @@ fn world() -> Kernel {
         k.add_holder(h, false);
     }
     k.add_holder("g", true);
+    for p in ["tasks:assignee", "tasks:escalation"] {
+        k.objects.borrow_mut().insert(p.into(), json!({ "id": p, "parts": [{ "type": PROFILE, "attributes": {} }], "references": {}, "_version": 1 }));
+        k.placements.borrow_mut().insert(p.into(), vec![(ROOT.to_string(), String::new())]);
+    }
     k
 }
 
@@ -497,6 +535,7 @@ fn dispatch(h: &As, op: &str, params: &Value) -> Result<Value, String> {
         "onSeriesEnd" => on_series_end(h, params),
         "checkRule" => check_rule(h, params),
         "trayRooms" => tray_rooms(h, params),
+        "ensureTray" => ensure_tray_hook(h, params),
         other => panic!("no dispatch for {other}"),
     }
 }
@@ -508,7 +547,29 @@ impl<'a> As<'a> {
         if !self.ctx.impersonates || name != "system" {
             return Err(json!({ "error_id": "module.impersonate_denied", "params": { "op": self.ctx.op, "carrier": name } }).to_string());
         }
-        Ok(As { k: self.k, who: CARRIER, ctx: self.ctx })
+        Ok(As { k: self.k, who: SYSTEM, ctx: self.ctx })
+    }
+
+    /// Runs the hook `ensureTray` after every link of `assignees` or `escalateTo` in the identity of
+    /// the order, as the kernel does for hooks on `link`.
+    fn link_hooks(&self, ops: &Value, created: &Value) -> Result<(), String> {
+        if !self.k.hooks {
+            return Ok(());
+        }
+        if self.k.rules_before_hooks {
+            self.k.apply_rules();
+        }
+        let local = |v: &Value| -> String {
+            let s = v.as_str().unwrap();
+            created[s].as_str().unwrap_or(s).to_string()
+        };
+        for op in ops.as_array().unwrap().iter().filter(|op| op["op"] == "link") {
+            let reference = op["reference"].as_str().unwrap();
+            let Some(end) = reference.strip_prefix("tasks:Task.").filter(|e| ["assignees", "escalateTo"].contains(e)) else { continue };
+            let params = json!({ "phase": "after", "on": "link", "type": TASK, "id": local(&op["from"]), "end": end, "other": local(&op["to"]), "reference": reference, "op": "tasks:ensureTray" });
+            dispatch(&self.k.handle(self.who, declared("ensureTray")), "ensureTray", &params)?;
+        }
+        Ok(())
     }
 
     fn read_only(&self) -> String {
@@ -520,7 +581,8 @@ impl<'a> As<'a> {
         self.check_write_type(id, None)
     }
 
-    /// As `check_write`, with write needed only on type `t` when given (an end of that type).
+    /// As `check_write`, with write needed only on type `t` when given (an end of that type); the
+    /// ends of an assignment need `grant`.
     fn check_write_type(&self, id: &str, t: Option<&str>) -> Result<(), String> {
         let k = self.k;
         if !k.objects.borrow().contains_key(id) || !k.can(self.who, "read", id, None) {
@@ -529,7 +591,8 @@ impl<'a> As<'a> {
         if k.objects.borrow()[id]["frozen"] == json!(true) {
             return Err(json!({ "error_id": "object.frozen", "params": { "id": id } }).to_string());
         }
-        if k.world && !k.can(self.who, "write", id, t) {
+        let art = if t == Some(ASSIGNMENT) { "grant" } else { "write" };
+        if k.world && !k.can(self.who, art, id, t) {
             return Err(json!({ "error_id": "rights.denied", "params": { "id": id } }).to_string());
         }
         if k.locks.borrow().iter().any(|(o, holder, mode)| o == id && *holder != self.who && *mode != "delete") {
@@ -558,10 +621,12 @@ impl<'a> As<'a> {
                     Kernel::bump(o);
                 }
                 "create" => {
-                    let room = op["room"].as_str().map(|r| k.room_named(r));
+                    let room = op["room"].as_str().map(|r| created.get(r).and_then(Value::as_str).map(String::from).unwrap_or_else(|| k.room_named(r)));
                     let types: Vec<String> = op["types"].as_object().unwrap().keys().cloned().collect();
+                    // an assignment needs `grant` where it acts
+                    let art = |t: &String| if t == ASSIGNMENT { "grant" } else { "create" };
                     let allowed = if k.world {
-                        room.as_ref().is_some_and(|r| types.iter().all(|t| k.granted(self.who, "create", t, std::slice::from_ref(r))))
+                        room.as_ref().is_some_and(|r| types.iter().all(|t| k.granted(self.who, art(t), t, std::slice::from_ref(r))))
                     } else {
                         k.creators.contains(self.who)
                     };
@@ -572,7 +637,10 @@ impl<'a> As<'a> {
                     let id = format!("new-{}", k.created.borrow());
                     let parts: Vec<Value> = op["types"].as_object().unwrap().iter().map(|(t, a)| json!({ "type": t, "attributes": a })).collect();
                     let mut o = json!({ "id": id, "parts": parts, "references": {}, "_version": 1 });
-                    if k.world {
+                    if k.world && types.iter().any(|t| t == ROOM) {
+                        // a room lies in no room; it hangs below its parent
+                        o["references"]["parent"] = json!([room.clone().unwrap()]);
+                    } else if k.world {
                         k.placements.borrow_mut().insert(id.clone(), vec![(room.clone().unwrap(), String::new())]);
                     } else {
                         o["room"] = op["room"].clone();
@@ -664,6 +732,7 @@ impl<'a> As<'a> {
 impl Host for As<'_> {
     fn get(&self, id: &str) -> Result<Value, String> {
         let k = self.k;
+        k.reads.borrow_mut().push((self.who, id.to_string()));
         if !k.can(self.who, "read", id, None) {
             return Err(not_found());
         }
@@ -757,10 +826,16 @@ impl Host for As<'_> {
         // one call is applied completely or not at all
         let objects = self.k.objects.borrow().clone();
         let placements = self.k.placements.borrow().clone();
-        let out = self.apply(&ops);
+        let assignments = self.k.assignments.borrow().clone();
+        let out = self.apply(&ops).and_then(|created| {
+            self.k.sync_assignments();
+            self.link_hooks(&ops, &created)?;
+            Ok(created)
+        });
         if out.is_err() {
             *self.k.objects.borrow_mut() = objects;
             *self.k.placements.borrow_mut() = placements;
+            *self.k.assignments.borrow_mut() = assignments;
         }
         out
     }
@@ -821,6 +896,9 @@ impl Host for As<'_> {
         }
         let o = k.objects.borrow().get(target).cloned().unwrap_or_else(|| panic!("create@{t} asked at {target}"));
         if t == DEADLINE && (part(&o, TASK).is_none() || part(&o, DEADLINE).is_some()) {
+            return false;
+        }
+        if t == TRAY && (part(&o, HOLDER).is_none() || part(&o, TRAY).is_some()) {
             return false;
         }
         if k.world {
@@ -1495,7 +1573,7 @@ fn the_tray_is_seen_only_by_the_carrier() {
         assert!(part(&v, TRAY).is_none(), "{who}");
         assert!(v["references"].get("taskRoom").is_none() && v["references"].get("watchRoom").is_none(), "{who}");
     }
-    let v = k.who(CARRIER).get("h").unwrap();
+    let v = k.who(SYSTEM).get("h").unwrap();
     assert!(part(&v, TRAY).is_some());
     assert_eq!(v["references"]["taskRoom"], json!(["h-tasks"]));
 }
@@ -1523,7 +1601,7 @@ fn an_escalated_task_lies_in_both_rooms_of_the_target() {
     assert!(e.get("t").is_ok());
     assert!(!e.may("t", "write").unwrap());
     assert_eq!(err_id(k.order_as("e", &rename_op("t", "Not mine"))), "rights.denied");
-    let r = k.request(CARRIER, "escalate", &json!({})).unwrap();
+    let r = k.request(SYSTEM, "escalate", &json!({})).unwrap();
     assert_eq!(r, json!({ "escalated": ["t"], "skipped": [], "truncated": false }));
     assert_eq!(k.placements_of("t"), placed(&[("r1", ""), ("e-watch", "rule:tasks:watched"), ("e-tasks", "rule:tasks:assigned")]));
     assert!(e.may("t", "write").unwrap());
@@ -1563,12 +1641,12 @@ fn a_task_left_in_no_room_goes_to_the_fallback_room() {
 #[test]
 fn only_operations_that_name_the_carrier_may_impersonate_it() {
     let k = world();
-    let e = err(k.handle(CARRIER, declared("escalate")).carrier("system").map(|_| json!({})));
+    let e = err(k.handle(SYSTEM, declared("escalate")).carrier("system").map(|_| json!({})));
     assert_eq!(e["error_id"], "module.impersonate_denied");
     assert!(k.who("worker").carrier("system").is_err());
     let marked = Ctx { op: "marked", impersonates: true, ..Ctx::default() };
     let c = k.handle("worker", marked).carrier("system").unwrap();
-    assert_eq!(c.me(), CARRIER);
+    assert_eq!(c.me(), SYSTEM);
     assert!(k.handle("worker", marked).carrier("other").is_err());
 }
 
@@ -1594,7 +1672,7 @@ fn place_needs_read() {
     assert_eq!(err_id(k.order_as("placer", &place)), "object.not_found");
     assert_eq!(k.placements_of("t"), placed(&[("r1", "")]));
     // the carrier reads the task and may place it there
-    k.order_as(CARRIER, &place).unwrap();
+    k.order_as(SYSTEM, &place).unwrap();
     assert_eq!(k.placements_of("t"), placed(&[("r1", ""), ("h-tasks", "")]));
 }
 
@@ -1608,9 +1686,9 @@ fn frozen_objects_and_locks_stop_writing() {
     k.freeze("u");
     assert_eq!(err_id(k.order_as("worker", &rename_op("u", "x"))), "object.frozen");
     // a frozen object may still be placed
-    k.order_as(CARRIER, &json!([{ "op": "place", "id": "u", "room": "r2" }])).unwrap();
+    k.order_as(SYSTEM, &json!([{ "op": "place", "id": "u", "room": "r2" }])).unwrap();
     // escalate cannot see the lock beforehand: the run ends with the kernel's refusal
-    let e = err(k.request(CARRIER, "escalate", &json!({})));
+    let e = err(k.request(SYSTEM, "escalate", &json!({})));
     assert_eq!(e["error_id"], "lock.held");
     assert_eq!(e["params"]["task"], "t");
 }
@@ -1671,7 +1749,7 @@ fn advance_and_adopt_choose_the_room_the_same_way() {
     k.assign("w2", "worker", ROOT);
     assert_eq!(k.request("w2", "adoptSeries", &json!({ "id": "t1" })).unwrap()["next"], "new-1");
     assert_eq!(k.rooms_of("new-1"), vec!["r1", "h-tasks"]);
-    assert!(k.write_attempts.borrow().iter().all(|(who, _)| *who != CARRIER));
+    assert!(k.write_attempts.borrow().iter().all(|(who, _)| *who != SYSTEM));
 }
 
 #[test]
@@ -1736,7 +1814,7 @@ fn the_read_only_handle_never_reaches_the_kernel_with_a_write() {
     assert!(k.data_calls.borrow().is_empty());
     // without the wrapper the test kernel refuses, as the kernel does for a data source
     assert_eq!(err_id(carrier.order(&rename_op("t1", "x"))), "module.read_only");
-    assert_eq!(*k.write_attempts.borrow(), vec![(CARRIER, "order")]);
+    assert_eq!(*k.write_attempts.borrow(), vec![(SYSTEM, "order")]);
     assert_eq!(k.attr("t1", "subject"), "Monthly report");
 }
 
@@ -1831,12 +1909,12 @@ fn attaching_a_tray_by_order_places_the_holders_tasks() {
     ]);
     // a worker may not attach a tray; the carrier may, without write on the account
     assert_eq!(err_id(k.order_as("worker", &attach)), "rights.denied");
-    k.order_as(CARRIER, &attach).unwrap();
+    k.order_as(SYSTEM, &attach).unwrap();
     assert_eq!(k.placements_of("t"), placed(&[("r1", ""), ("h-tasks", "rule:tasks:assigned")]));
-    let e = err(k.order_as(CARRIER, &json!([{ "op": "attach", "id": "h", "type": TRAY }])));
+    let e = err(k.order_as(SYSTEM, &json!([{ "op": "attach", "id": "h", "type": TRAY }])));
     assert_eq!(e["error_id"], "type.already_attached");
     assert_eq!(e["status"], 409);
-    assert_eq!(err_id(k.order_as(CARRIER, &json!([{ "op": "move", "id": "t", "room": "r2" }]))), "order.bad_op");
+    assert_eq!(err_id(k.order_as(SYSTEM, &json!([{ "op": "move", "id": "t", "room": "r2" }]))), "order.bad_op");
 }
 
 /// A handle that answers `call_data` with a fixed value and passes everything else on.
@@ -1969,4 +2047,160 @@ fn tray_rooms_follows_parent_rooms_and_reveals_nothing_unreadable() {
     let e = err(k.request("worker", "trayRooms", &json!({ "rooms": ["t1"] })));
     assert_eq!(e["error_id"], "tasks.internal");
     assert_eq!(e["params"], json!({}));
+}
+
+// ---------- trays ----------
+
+/// `world()` with the module's link hooks on and a task `t` in `r1`.
+fn hooked() -> Kernel {
+    let mut k = world();
+    k.hooks = true;
+    k.add_task("t", "r1", json!({ "status": "open", "eligible": true }), json!({}));
+    k
+}
+
+/// The orders the carrier wrote.
+fn carrier_orders(k: &Kernel) -> Vec<Value> {
+    k.log.borrow().iter().filter(|(who, _)| *who == SYSTEM).map(|(_, ops)| ops.clone()).collect()
+}
+
+#[test]
+fn a_first_assignment_gives_a_group_its_tray() {
+    let k = hooked();
+    k.join("m", "g");
+    k.order_as("worker", &assign_op("t", "g")).unwrap();
+    assert!(part(&k.obj("g"), TRAY).is_some());
+    let (task_room, watch_room) = k.trays_of("g");
+    assert!(k.assignments.borrow().contains(&("g".to_string(), "assignee", task_room.clone())));
+    assert!(k.assignments.borrow().contains(&("g".to_string(), "escalation", watch_room.clone())));
+    // both rooms lie in tasks-trays, named without the holder
+    for (room, name) in [(&task_room, "tasks"), (&watch_room, "watch")] {
+        assert_eq!(first(&k.obj(room), "parent").unwrap(), ROOM_TRAYS);
+        assert_eq!(k.obj(room)["parts"][0]["attributes"]["name"], name);
+    }
+    assert!(k.placements_of("t").contains(&(task_room, "rule:tasks:assigned".to_string())));
+    assert!(k.who("m").may("t", "write").unwrap());
+    k.order_as("m", &rename_op("t", "Ours")).unwrap();
+}
+
+#[test]
+fn an_escalation_target_reads_but_does_not_write() {
+    let k = hooked();
+    k.order_as("worker", &json!([{ "op": "link", "reference": "tasks:Task.escalateTo", "from": "t", "to": "e" }])).unwrap();
+    let (_, watch_room) = k.trays_of("e");
+    assert_eq!(k.placements_of("t"), placed(&[("r1", ""), (watch_room.as_str(), "rule:tasks:watched")]));
+    assert!(k.who("e").get("t").is_ok());
+    assert!(!k.who("e").may("t", "write").unwrap());
+    assert_eq!(k.refs("t", "assignees"), json!([]));
+}
+
+#[test]
+fn the_tray_comes_in_one_order_and_its_attachment_places_the_task() {
+    // the rules are evaluated before the hook as well: they pass over h, then attaching the tray
+    // places the task by the end of the order
+    let mut k = hooked();
+    k.rules_before_hooks = true;
+    k.order_as("worker", &assign_op("t", "h")).unwrap();
+    let orders = carrier_orders(&k);
+    assert_eq!(orders.len(), 1);
+    let ops = orders[0].as_array().unwrap();
+    let creates = ops.iter().filter(|o| o["op"] == "create").count();
+    let attaches = ops.iter().filter(|o| o["op"] == "attach").count();
+    assert_eq!((creates, attaches), (4, 1), "two rooms, two assignments and the attached tray");
+    let (task_room, _) = k.trays_of("h");
+    assert_eq!(k.placements_of("t"), placed(&[("r1", ""), (task_room.as_str(), "rule:tasks:assigned")]));
+    assert!(k.who("h").may("t", "write").unwrap());
+}
+
+#[test]
+fn a_holder_with_a_tray_gets_nothing_new() {
+    let k = hooked();
+    k.order_as("worker", &assign_op("t", "h")).unwrap();
+    k.add_task("t2", "r1", json!({ "status": "open" }), json!({}));
+    k.add_task("t3", "r1", json!({ "status": "open" }), json!({}));
+    k.reads.borrow_mut().clear();
+    // a second task, and two more in one order
+    k.order_as("worker", &assign_op("t2", "h")).unwrap();
+    let two = json!([assign_op("t3", "h")[0], { "op": "link", "reference": "tasks:Task.escalateTo", "from": "t2", "to": "h" }]);
+    k.order_as("worker", &two).unwrap();
+    assert_eq!(carrier_orders(&k).len(), 1);
+    assert_eq!(k.objects.borrow().values().filter(|o| part(o, ROOM).is_some() && first(o, "parent").as_deref() == Some(ROOM_TRAYS)).count(), 2);
+    // each hook read the holder once as the carrier, and nothing else
+    let carrier_reads: Vec<String> = k.reads.borrow().iter().filter(|(who, _)| *who == SYSTEM).map(|(_, id)| id.clone()).collect();
+    assert_eq!(carrier_reads, vec!["h", "h", "h"]);
+    let (task_room, _) = k.trays_of("h");
+    assert!(k.rooms_of("t3").contains(&task_room));
+}
+
+#[test]
+fn ensure_tray_answers_what_it_did() {
+    let k = world();
+    let hook = |other: &str| k.hook("worker", "ensureTray", &json!({ "phase": "after", "on": "link", "type": TASK, "id": "t", "end": "assignees", "other": other }));
+    assert_eq!(hook("h").unwrap(), json!({ "tray": "created" }));
+    assert_eq!(hook("h").unwrap(), json!({ "tray": "exists" }));
+    // from the holder's side the holder is `id`
+    let r = k.hook("worker", "ensureTray", &json!({ "phase": "after", "on": "link", "type": HOLDER, "id": "e", "end": "assignedTasks", "other": "t" })).unwrap();
+    assert_eq!(r, json!({ "tray": "created" }));
+    assert_eq!(err_id(k.hook("worker", "ensureTray", &json!({ "end": "concerns", "other": "h" }))), "tasks.bad_params");
+}
+
+#[test]
+fn an_object_that_takes_no_tray_gets_none() {
+    // a task carries no base:Carrier, and the kernel would not attach a tray to it
+    let k = hooked();
+    let carrier = k.handle(SYSTEM, declared("ensureTray"));
+    assert_eq!(ensure_tray(&carrier, "t").unwrap(), TrayOutcome::None);
+    assert!(carrier_orders(&k).is_empty());
+}
+
+#[test]
+fn hooks_run_directly_only_as_hooks() {
+    let k = world();
+    let e = err(k.request("worker", "ensureTray", &json!({ "end": "assignees", "other": "h" })));
+    assert_eq!(e["error_id"], "module.hook_only");
+    assert!(part(&k.obj("h"), TRAY).is_none());
+}
+
+#[test]
+fn escalating_gives_the_target_its_tray_and_both_rooms() {
+    let k = hooked();
+    k.add_task("u", "r1", json!({ "status": "open", "eligible": true }), json!({ "escalateTo": ["e"] }));
+    let r = k.request(SYSTEM, "escalate", &json!({})).unwrap();
+    assert_eq!(r["escalated"], json!(["t", "u"]));
+    let (task_room, watch_room) = k.trays_of("e");
+    assert_eq!(k.placements_of("u"), placed(&[("r1", ""), (task_room.as_str(), "rule:tasks:assigned"), (watch_room.as_str(), "rule:tasks:watched")]));
+    assert!(k.who("e").may("u", "write").unwrap());
+}
+
+#[test]
+fn a_failed_tray_fails_the_assignment() {
+    let k = hooked();
+    // the carrier may no longer create rooms in tasks-trays
+    k.assignments.borrow_mut().retain(|(h, p, _)| !(h == SYSTEM && *p == "trays"));
+    assert_eq!(err_id(k.order_as("worker", &assign_op("t", "h"))), "rights.denied");
+    assert_eq!(k.refs("t", "assignees"), json!([]));
+    assert!(part(&k.obj("h"), TRAY).is_none());
+    assert_eq!(k.placements_of("t"), placed(&[("r1", "")]));
+}
+
+#[test]
+fn a_tray_attached_meanwhile_is_a_conflict_to_repeat() {
+    let mut k = hooked();
+    k.refuse = [("h".to_string(), "type.already_attached")].into();
+    let e = err(k.order_as("worker", &assign_op("t", "h")));
+    assert_eq!(e["error_id"], "tasks.tray_conflict");
+    assert_eq!(e["status"], 409);
+    assert_eq!(e["params"]["holder"], "h");
+    assert_eq!(k.refs("t", "assignees"), json!([]));
+    k.refuse.clear();
+    k.order_as("worker", &assign_op("t", "h")).unwrap();
+    assert!(part(&k.obj("h"), TRAY).is_some());
+}
+
+#[test]
+fn the_deadline_lies_with_its_task_in_the_new_tray_room() {
+    let k = hooked();
+    k.objects.borrow_mut().get_mut("t").unwrap()["parts"].as_array_mut().unwrap().push(json!({ "type": DEADLINE, "attributes": { "direction": "against_us" } }));
+    k.order_as("worker", &assign_op("t", "h")).unwrap();
+    assert!(k.who("h").may("t", "write@tasks:Deadline").unwrap());
 }

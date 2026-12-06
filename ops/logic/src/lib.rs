@@ -46,6 +46,10 @@ pub const TRAY_ROOMS_OP: &str = "tasks:trayRooms";
 pub const TRAY_ROOMS_MAX: usize = 50;
 /// The kernel's type of rooms.
 pub const ROOM: &str = "base:Room";
+/// The kernel's supertype of accounts and groups, the holders of rights.
+pub const CARRIER: &str = "base:Carrier";
+/// The trays of a holder, attached to it.
+pub const TRAY: &str = "tasks:Tray";
 
 /// What the operations need from the kernel. Every call is checked against the rights of the
 /// handle's identity.
@@ -383,6 +387,92 @@ fn next_room(host: &dyn Host, view: &Value) -> Result<Option<String>, String> {
         Some(room) if host.may_create(&room, TASK) => Ok(Some(room)),
         _ => Err(no_room()),
     }
+}
+
+/// What `ensure_tray` found or did.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TrayOutcome {
+    /// The holder already has its tray; nothing was written.
+    Exists,
+    /// The holder gets no tray: it is no holder of rights, or not eligible.
+    None,
+    /// The tray was created with its two rooms and assignments.
+    Created,
+}
+
+impl TrayOutcome {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            TrayOutcome::Exists => "exists",
+            TrayOutcome::None => "none",
+            TrayOutcome::Created => "created",
+        }
+    }
+}
+
+/// Whether a holder of rights (its view as the carrier reads it) gets a tray, and so access to the
+/// tasks assigned to it or escalated to it. The one place to narrow that down; every holder for now.
+pub fn eligible(_holder: &Value) -> bool {
+    true
+}
+
+/// The order that gives `holder` its tray: two rooms `tasks` and `watch` in the module's room
+/// `tasks-trays`, the tray attached to the holder with both room ends, and per room an assignment
+/// (`profileRooms: false`) of `tasks:assignee` at the task room and `tasks:escalation` at the watch
+/// room to the holder. The only place that knows the form of these operations.
+pub fn tray_ops(holder: &str) -> Value {
+    let mut ops = vec![
+        json!({ "op": "create", "ref": "taskRoom", "room": TRAYS_ROOM, "types": { ROOM: { "name": "tasks" } } }),
+        json!({ "op": "create", "ref": "watchRoom", "room": TRAYS_ROOM, "types": { ROOM: { "name": "watch" } } }),
+        json!({ "op": "attach", "id": holder, "type": TRAY }),
+        json!({ "op": "link", "reference": "tasks:Tray.taskRoom", "from": holder, "to": "taskRoom" }),
+        json!({ "op": "link", "reference": "tasks:Tray.watchRoom", "from": holder, "to": "watchRoom" }),
+    ];
+    for (local, room, profile) in [("assignTasks", "taskRoom", "tasks:assignee"), ("assignWatch", "watchRoom", "tasks:escalation")] {
+        ops.push(json!({ "op": "create", "ref": local, "room": room, "types": { "base:Assignment": { "profileRooms": false } } }));
+        ops.push(json!({ "op": "link", "reference": "base:Assignment.profile", "from": local, "to": profile }));
+        ops.push(json!({ "op": "link", "reference": "base:Assignment.holder", "from": local, "to": holder }));
+    }
+    Value::Array(ops)
+}
+
+/// Gives `holder` its tray unless it has one, through `carrier`, a handle that already acts as the
+/// module's carrier. Reads the holder once; writes one order only for a new tray. A tray attached
+/// meanwhile by another order is `tasks.tray_conflict` (409): repeating the assignment succeeds.
+pub fn ensure_tray(carrier: &dyn Host, holder: &str) -> Result<TrayOutcome, String> {
+    let view = carrier.get(holder)?;
+    if part(&view, TRAY).is_some() {
+        return Ok(TrayOutcome::Exists);
+    }
+    if !eligible(&view) {
+        return Ok(TrayOutcome::None);
+    }
+    // the view may leave out the supertype; then the kernel tells whether a tray fits the object
+    if part(&view, CARRIER).is_none() && !carrier.may(holder, &format!("create@{TRAY}"))? {
+        return Ok(TrayOutcome::None);
+    }
+    carrier.order(&tray_ops(holder)).map_err(|e| {
+        if e.contains("\"type.already_attached\"") {
+            error_with("tasks.tray_conflict", 409, "the holder got its tray from another order at the same time", "Repeat the assignment.", json!({ "holder": holder }))
+        } else {
+            e
+        }
+    })?;
+    Ok(TrayOutcome::Created)
+}
+
+/// Hook `ensureTray` (after a link of `assignees` or `escalateTo` of a task, also when made from
+/// the holder's side): gives the holder its tray, acting as the carrier. Answers `{tray: "exists" |
+/// "none" | "created"}`; an error aborts the whole order, the assignment included.
+pub fn ensure_tray_hook(host: &dyn Host, params: &Value) -> Result<Value, String> {
+    let holder = match params["end"].as_str() {
+        Some("assignees" | "escalateTo") => params["other"].as_str(),
+        Some("assignedTasks" | "escalationTasks") => params["id"].as_str(),
+        _ => None,
+    };
+    let holder = holder.ok_or_else(|| error("tasks.bad_params", "the hook got no holder", "ensureTray runs as a hook on links of assignees and escalateTo.", json!({ "end": params["end"] })))?;
+    let carrier = host.as_carrier("system")?;
+    Ok(json!({ "tray": ensure_tray(&*carrier, holder)?.as_str() }))
 }
 
 /// Levels of parent rooms `trayRooms` follows to find `tasks-trays`.
