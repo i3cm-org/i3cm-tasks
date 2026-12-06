@@ -31,8 +31,10 @@ const CARRIED: [(&str, &str); 4] = [
 /// Rule of the generator behind every series: it only looks whether the current occurrence is done.
 pub const GENERATOR_RULE: &str = "FREQ=HOURLY";
 
-/// Most tasks one run of `escalate` escalates; the rest follows in the next run.
-pub const ESCALATE_BUDGET: usize = 200;
+/// Most tasks one run of `escalate` escalates; the rest follows in the next runs. A run is one
+/// order with a deadline of 10 s, and each escalation writes the task, links its targets, may set
+/// up a tray and places the task: the number is a cautious estimate, to be measured on the server.
+pub const ESCALATE_BUDGET: usize = 30;
 /// Most candidates one run of `escalate` looks at, skipped ones included.
 pub const ESCALATE_SCAN_LIMIT: usize = 2000;
 
@@ -50,6 +52,8 @@ pub const ROOM: &str = "base:Room";
 pub const CARRIER: &str = "base:Carrier";
 /// The trays of a holder, attached to it.
 pub const TRAY: &str = "tasks:Tray";
+/// The required attribute of a tray: when it was attached.
+pub const TRAY_SINCE: &str = "since";
 
 /// What the operations need from the kernel. Every call is checked against the rights of the
 /// handle's identity.
@@ -337,9 +341,21 @@ fn view_rooms(view: &Value) -> Option<Vec<String>> {
     Some(rooms.iter().filter_map(|r| r.as_str().or_else(|| r["id"].as_str())).map(String::from).collect())
 }
 
-/// The parent room of a room's view.
-fn room_parent(view: &Value) -> Option<String> {
-    first_end(view, "parent")
+/// The parent room of a room's view: from 0.12 of the kernel a room lies in its parent, so its
+/// `rooms` names exactly that one (none for the top of the tree); older kernels show the end
+/// `parent`. Any other shape is `tasks.internal`.
+fn room_parent(view: &Value) -> Result<Option<String>, String> {
+    if let Some(rooms) = view_rooms(view) {
+        return match rooms.as_slice() {
+            [] if view["rooms"].as_array().is_some_and(|a| a.is_empty()) => Ok(None),
+            [parent] => Ok(Some(parent.clone())),
+            _ => Err(internal("a room shows more than one parent room")),
+        };
+    }
+    match view["references"]["parent"].as_array().map(Vec::as_slice) {
+        Some([p]) if p.is_string() => Ok(p.as_str().map(String::from)),
+        _ => Err(internal("a room shows no parent room")),
+    }
 }
 
 fn internal(description: &str) -> String {
@@ -394,7 +410,7 @@ fn next_room(host: &dyn Host, view: &Value) -> Result<Option<String>, String> {
 pub enum TrayOutcome {
     /// The holder already has its tray; nothing was written.
     Exists,
-    /// The holder gets no tray: it is no holder of rights, or not eligible.
+    /// The holder gets no tray: `eligible` refuses it.
     None,
     /// The tray was created with its two rooms and assignments.
     Created,
@@ -417,14 +433,20 @@ pub fn eligible(_holder: &Value) -> bool {
 }
 
 /// The order that gives `holder` its tray: two rooms `tasks` and `watch` in the module's room
-/// `tasks-trays`, the tray attached to the holder with both room ends, and per room an assignment
-/// (`profileRooms: false`) of `tasks:assignee` at the task room and `tasks:escalation` at the watch
-/// room to the holder. The only place that knows the form of these operations.
-pub fn tray_ops(holder: &str) -> Value {
+/// `tasks-trays`, the tray attached to the holder (with `since` set to `now`) and both room ends
+/// linked, and per room an assignment (`profileRooms: false`) of `tasks:assignee` at the task room
+/// and `tasks:escalation` at the watch room to the holder. The only place that knows the form of
+/// these operations.
+///
+/// The form is an assumption not yet checked against the kernel: assignments as `base:Assignment`
+/// objects with `profileRooms` and the ends `profile` and `holder`, the profile named by its name,
+/// and a room created in the same order named by its local name. Adjust it here once the kernel's
+/// form is known.
+pub fn tray_ops(holder: &str, now: DateTime<Utc>) -> Value {
     let mut ops = vec![
         json!({ "op": "create", "ref": "taskRoom", "room": TRAYS_ROOM, "types": { ROOM: { "name": "tasks" } } }),
         json!({ "op": "create", "ref": "watchRoom", "room": TRAYS_ROOM, "types": { ROOM: { "name": "watch" } } }),
-        json!({ "op": "attach", "id": holder, "type": TRAY }),
+        json!({ "op": "attach", "id": holder, "type": TRAY, "values": { TRAY_SINCE: stamp(now) } }),
         json!({ "op": "link", "reference": "tasks:Tray.taskRoom", "from": holder, "to": "taskRoom" }),
         json!({ "op": "link", "reference": "tasks:Tray.watchRoom", "from": holder, "to": "watchRoom" }),
     ];
@@ -436,35 +458,62 @@ pub fn tray_ops(holder: &str) -> Value {
     Value::Array(ops)
 }
 
+/// A kernel error met while giving `holder` its tray, as the assigning user gets it: only the
+/// kernel's error ID (`params.error`) and the holder, nothing the carrier read.
+fn tray_failed(e: &str, holder: &str) -> String {
+    let kernel: Value = serde_json::from_str(e).unwrap_or(Value::Null);
+    let status = kernel["status"].as_u64().and_then(|s| u16::try_from(s).ok()).unwrap_or(400);
+    error_with(
+        "tasks.tray_failed",
+        status,
+        "the holder's tray could not be set up",
+        "Report this to the operator; the assignment was not made.",
+        json!({ "holder": holder, "error": kernel["error_id"] }),
+    )
+}
+
 /// Gives `holder` its tray unless it has one, through `carrier`, a handle that already acts as the
-/// module's carrier. Reads the holder once; writes one order only for a new tray. A tray attached
-/// meanwhile by another order is `tasks.tray_conflict` (409): repeating the assignment succeeds.
+/// module's carrier. Reads the holder once and, for a holder without a tray, asks the kernel whether
+/// a tray fits it (an object that takes none is `tasks.not_a_holder`) and writes one order. A tray
+/// attached meanwhile by another order is `tasks.tray_conflict` (409): repeating the assignment
+/// succeeds. Other kernel errors are passed on as `tasks.tray_failed` (see `tray_failed`).
 pub fn ensure_tray(carrier: &dyn Host, holder: &str) -> Result<TrayOutcome, String> {
-    let view = carrier.get(holder)?;
+    let view = carrier.get(holder).map_err(|e| tray_failed(&e, holder))?;
     if part(&view, TRAY).is_some() {
         return Ok(TrayOutcome::Exists);
     }
     if !eligible(&view) {
         return Ok(TrayOutcome::None);
     }
-    // the view may leave out the supertype; then the kernel tells whether a tray fits the object
-    if part(&view, CARRIER).is_none() && !carrier.may(holder, &format!("create@{TRAY}"))? {
-        return Ok(TrayOutcome::None);
+    if !carrier.may(holder, &format!("create@{TRAY}")).map_err(|e| tray_failed(&e, holder))? {
+        return Err(error_with(
+            "tasks.not_a_holder",
+            422,
+            "tasks can only be assigned or escalated to accounts and groups",
+            "Assign the task to an account or a group.",
+            json!({ "holder": holder }),
+        ));
     }
-    carrier.order(&tray_ops(holder)).map_err(|e| {
-        if e.contains("\"type.already_attached\"") {
-            error_with("tasks.tray_conflict", 409, "the holder got its tray from another order at the same time", "Repeat the assignment.", json!({ "holder": holder }))
-        } else {
-            e
+    match carrier.order(&tray_ops(holder, carrier.now())) {
+        Ok(_) => Ok(TrayOutcome::Created),
+        Err(e) => {
+            let attached = e.contains("\"type.already_attached\"") && carrier.get(holder).is_ok_and(|v| part(&v, TRAY).is_some());
+            if attached {
+                Err(error_with("tasks.tray_conflict", 409, "the holder got its tray from another order at the same time", "Repeat the assignment.", json!({ "holder": holder })))
+            } else {
+                Err(tray_failed(&e, holder))
+            }
         }
-    })?;
-    Ok(TrayOutcome::Created)
+    }
 }
 
 /// Hook `ensureTray` (after a link of `assignees` or `escalateTo` of a task, also when made from
 /// the holder's side): gives the holder its tray, acting as the carrier. Answers `{tray: "exists" |
 /// "none" | "created"}`; an error aborts the whole order, the assignment included.
 pub fn ensure_tray_hook(host: &dyn Host, params: &Value) -> Result<Value, String> {
+    // From the task's side the holder is `other`. From the holder's side (the ends `assignedTasks`
+    // and `escalationTasks`) the kernel runs the hook too; that the holder is then `id` is assumed
+    // and checked in the server test.
     let holder = match params["end"].as_str() {
         Some("assignees" | "escalateTo") => params["other"].as_str(),
         Some("assignedTasks" | "escalationTasks") => params["id"].as_str(),
@@ -505,20 +554,32 @@ pub fn tray_rooms(host: &dyn Host, params: &Value) -> Result<Value, String> {
     let Some(trays) = carrier.module_rooms().map_err(failed)?[TRAYS_ROOM].as_str().map(String::from) else {
         return Ok(json!({ "trayRooms": [] }));
     };
+    // the module's room hangs directly below root; that tells which room is the top of the tree
+    let root = room_parent(&carrier.get(&trays).map_err(failed)?)?.ok_or_else(|| internal("the module's room shows no parent room"))?;
     let mut out: Vec<&str> = vec![];
     for id in readable {
+        if id == root || id == trays {
+            continue;
+        }
         let mut view = carrier.get(id).map_err(failed)?;
+        let mut decided = false;
         for _ in 0..TRAY_DEPTH {
-            match room_parent(&view) {
+            match room_parent(&view)? {
                 Some(p) if p == trays => {
                     out.push(id);
+                    decided = true;
+                    break;
+                }
+                Some(p) if p == root => {
+                    decided = true;
                     break;
                 }
                 Some(p) => view = carrier.get(&p).map_err(failed)?,
-                // the top of the room tree; anything else without a parent is no room
-                None if part(&view, ROOM).is_some() => break,
-                None => return Err(internal("a room without a parent room")),
+                None => return Err(internal("a room other than the top of the tree shows no parent room")),
             }
+        }
+        if !decided {
+            return Err(internal("the room lies deeper than trayRooms follows"));
         }
     }
     Ok(json!({ "trayRooms": out }))

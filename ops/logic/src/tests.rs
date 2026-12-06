@@ -95,8 +95,18 @@ struct Kernel {
     locks: RefCell<Vec<(String, &'static str, &'static str)>>,
     /// The module's link hooks (`ensureTray` on `assignees` and `escalateTo`) run.
     hooks: bool,
-    /// The placement rules are also evaluated before the link hooks of an order run.
-    rules_before_hooks: bool,
+    /// The placement rules are evaluated only before the link hooks of an order and after an order
+    /// call that attaches a type, not at the end of the order.
+    rules_on_attach: bool,
+    /// Room views show their parent as `rooms` (kernel 0.12) instead of the end `parent`.
+    rooms_shape: bool,
+    /// Required attributes per type, checked when the type is attached.
+    required: HashMap<&'static str, Vec<&'static str>>,
+    /// The first failed order of the running operation: the kernel aborts the whole order at its
+    /// end, whatever the operation answers.
+    poisoned: RefCell<Option<String>>,
+    /// A holder that gets its tray from another order just before the module attaches one.
+    attach_meanwhile: RefCell<Option<String>>,
     /// (identity, id) of every `get`.
     reads: RefCell<Vec<(&'static str, String)>>,
     /// Views a query still returns for objects deleted since.
@@ -219,8 +229,12 @@ impl Kernel {
         let created = *self.created.borrow();
         let placements = self.placements.borrow().clone();
         let assignments = self.assignments.borrow().clone();
-        let out = f();
-        if out.is_ok() && self.world {
+        *self.poisoned.borrow_mut() = None;
+        let mut out = f();
+        if let (Ok(_), Some(e)) = (&out, self.poisoned.borrow_mut().take()) {
+            out = Err(e);
+        }
+        if out.is_ok() && self.world && !self.rules_on_attach {
             // the kernel evaluates the placement rules once, at the end of the order
             self.apply_rules();
         }
@@ -425,7 +439,7 @@ impl Kernel {
         {
             let mut objects = self.objects.borrow_mut();
             let h = objects.get_mut(holder).unwrap();
-            h["parts"].as_array_mut().unwrap().push(json!({ "type": TRAY, "attributes": {} }));
+            h["parts"].as_array_mut().unwrap().push(json!({ "type": TRAY, "attributes": { TRAY_SINCE: "2026-11-01T00:00:00Z" } }));
             h["references"]["taskRoom"] = json!([task_room]);
             h["references"]["watchRoom"] = json!([watch_room]);
             Kernel::bump(h);
@@ -436,6 +450,9 @@ impl Kernel {
     }
 
     /// Assignments as the kernel derives them from `base:Assignment` objects (holder, profile, room).
+    /// The form (ends `holder` and `profile`, the profile named by its name, the room where the
+    /// object lies) mirrors the module's assumption in `tray_ops`; it is not yet checked against the
+    /// kernel.
     fn sync_assignments(&self) {
         let objects = self.objects.borrow();
         for (id, o) in objects.iter().filter(|(_, o)| part(o, ASSIGNMENT).is_some()) {
@@ -502,6 +519,7 @@ fn world() -> Kernel {
         ("trays", vec![(vec!["place"], vec!["*"]), (vec!["read", "write", "create", "remove", "delete"], vec![ROOM]), (vec!["read", "grant"], vec![ASSIGNMENT])]),
     ]
     .into();
+    k.required = [(TRAY, vec![TRAY_SINCE])].into();
     k.add_room(ROOT, "root", None);
     k.add_room(ROOM_TASKS, "tasks", Some(ROOT));
     k.add_room(ROOM_TRAYS, "tasks-trays", Some(ROOT));
@@ -550,13 +568,61 @@ impl<'a> As<'a> {
         Ok(As { k: self.k, who: SYSTEM, ctx: self.ctx })
     }
 
+    /// One call of `order`: applied completely or not at all.
+    fn order_once(&self, request: &Value) -> Result<Value, String> {
+        if self.ctx.data_source {
+            return Err(self.read_only());
+        }
+        let (ops, expect) = match request {
+            Value::Array(_) => (request.clone(), Map::new()),
+            _ => (request["ops"].clone(), request["expectVersions"].as_object().cloned().unwrap_or_default()),
+        };
+        for (id, v) in &expect {
+            if self.k.objects.borrow().get(id).map(|o| &o["_version"]) != Some(v) {
+                return Err(kernel_error("version.changed"));
+            }
+        }
+        self.k.log.borrow_mut().push((self.who, ops.clone()));
+        // another order attached the tray first: it is there, and this attach fails
+        let meanwhile = self.k.attach_meanwhile.borrow().clone();
+        if let Some(h) = meanwhile.filter(|h| ops.as_array().unwrap().iter().any(|op| op["op"] == "attach" && op["id"] == h.as_str())) {
+            *self.k.attach_meanwhile.borrow_mut() = None;
+            self.k.give_tray(&h);
+        }
+        for op in ops.as_array().unwrap() {
+            for key in ["id", "from"] {
+                if let Some(e) = op[key].as_str().and_then(|id| self.k.refuse.get(id)) {
+                    return Err(json!({ "error_id": e, "params": { "id": op[key] } }).to_string());
+                }
+            }
+        }
+        // one call is applied completely or not at all
+        let objects = self.k.objects.borrow().clone();
+        let placements = self.k.placements.borrow().clone();
+        let assignments = self.k.assignments.borrow().clone();
+        let out = self.apply(&ops).and_then(|created| {
+            self.k.sync_assignments();
+            self.link_hooks(&ops, &created)?;
+            if self.k.rules_on_attach && ops.as_array().unwrap().iter().any(|op| op["op"] == "attach") {
+                self.k.apply_rules();
+            }
+            Ok(created)
+        });
+        if out.is_err() {
+            *self.k.objects.borrow_mut() = objects;
+            *self.k.placements.borrow_mut() = placements;
+            *self.k.assignments.borrow_mut() = assignments;
+        }
+        out
+    }
+
     /// Runs the hook `ensureTray` after every link of `assignees` or `escalateTo` in the identity of
     /// the order, as the kernel does for hooks on `link`.
     fn link_hooks(&self, ops: &Value, created: &Value) -> Result<(), String> {
         if !self.k.hooks {
             return Ok(());
         }
-        if self.k.rules_before_hooks {
+        if self.k.rules_on_attach {
             self.k.apply_rules();
         }
         let local = |v: &Value| -> String {
@@ -717,6 +783,11 @@ impl<'a> As<'a> {
                     if !k.granted(self.who, "create", t, &k.rooms_of(id)) {
                         return Err(kernel_error("rights.denied"));
                     }
+                    for a in k.required.get(t).into_iter().flatten() {
+                        if op["values"][*a].is_null() {
+                            return Err(json!({ "error_id": "value.required", "status": 422, "params": { "type": t, "attribute": a } }).to_string());
+                        }
+                    }
                     let mut objects = k.objects.borrow_mut();
                     let o = objects.get_mut(id).unwrap();
                     o["parts"].as_array_mut().unwrap().push(json!({ "type": t, "attributes": op.get("values").cloned().unwrap_or(json!({})) }));
@@ -737,6 +808,11 @@ impl Host for As<'_> {
             return Err(not_found());
         }
         let mut o = k.objects.borrow().get(id).cloned().ok_or_else(not_found)?;
+        if k.world && k.rooms_shape && part(&o, ROOM).is_some() {
+            // from kernel 0.12 a room lies in its parent: `rooms` names it, the end goes away
+            let parent = o["references"].as_object_mut().unwrap().remove("parent");
+            o["rooms"] = parent.unwrap_or(json!([]));
+        }
         if k.world && part(&o, ROOM).is_none() {
             // only the parts the identity may read, and the ends of a hidden tray are hidden too
             let parts: Vec<Value> = o["parts"].as_array().unwrap().iter().filter(|p| k.can(self.who, "read", id, p["type"].as_str())).cloned().collect();
@@ -803,39 +879,9 @@ impl Host for As<'_> {
 
     fn order(&self, request: &Value) -> Result<Value, String> {
         self.k.write_attempts.borrow_mut().push((self.who, "order"));
-        if self.ctx.data_source {
-            return Err(self.read_only());
-        }
-        let (ops, expect) = match request {
-            Value::Array(_) => (request.clone(), Map::new()),
-            _ => (request["ops"].clone(), request["expectVersions"].as_object().cloned().unwrap_or_default()),
-        };
-        for (id, v) in &expect {
-            if self.k.objects.borrow().get(id).map(|o| &o["_version"]) != Some(v) {
-                return Err(kernel_error("version.changed"));
-            }
-        }
-        self.k.log.borrow_mut().push((self.who, ops.clone()));
-        for op in ops.as_array().unwrap() {
-            for key in ["id", "from"] {
-                if let Some(e) = op[key].as_str().and_then(|id| self.k.refuse.get(id)) {
-                    return Err(json!({ "error_id": e, "params": { "id": op[key] } }).to_string());
-                }
-            }
-        }
-        // one call is applied completely or not at all
-        let objects = self.k.objects.borrow().clone();
-        let placements = self.k.placements.borrow().clone();
-        let assignments = self.k.assignments.borrow().clone();
-        let out = self.apply(&ops).and_then(|created| {
-            self.k.sync_assignments();
-            self.link_hooks(&ops, &created)?;
-            Ok(created)
-        });
-        if out.is_err() {
-            *self.k.objects.borrow_mut() = objects;
-            *self.k.placements.borrow_mut() = placements;
-            *self.k.assignments.borrow_mut() = assignments;
+        let out = self.order_once(request);
+        if let Err(e) = &out {
+            self.k.poisoned.borrow_mut().get_or_insert_with(|| e.clone());
         }
         out
     }
@@ -1410,9 +1456,17 @@ fn escalation_pages_and_stops_at_the_budget() {
     let tasks: Vec<Value> = (0..250).map(|i| task_view(&format!("t{i:03}"), json!({ "status": "open", "eligible": true }))).collect();
     let k = Kernel::with(tasks);
     let system = k.who("system");
-    assert_eq!(escalate(&system).unwrap()["escalated"].as_array().unwrap().len(), ESCALATE_BUDGET);
-    assert_eq!(escalate(&system).unwrap()["escalated"].as_array().unwrap().len(), 50);
-    assert_eq!(escalate(&system).unwrap()["escalated"].as_array().unwrap().len(), 0);
+    let mut runs = vec![];
+    loop {
+        let n = escalate(&system).unwrap()["escalated"].as_array().unwrap().len();
+        runs.push(n);
+        if n == 0 {
+            break;
+        }
+    }
+    assert_eq!(runs.iter().sum::<usize>(), 250);
+    assert_eq!(runs[0], ESCALATE_BUDGET);
+    assert!(runs.iter().all(|n| *n <= ESCALATE_BUDGET));
 }
 
 /// Three overdue tasks `a`, `b`, `c`, each escalating to `boss`.
@@ -1903,15 +1957,19 @@ fn attaching_a_tray_by_order_places_the_holders_tasks() {
     k.add_room("h-tasks", "tasks", Some(ROOM_TRAYS));
     k.add_room("h-watch", "watch", Some(ROOM_TRAYS));
     let attach = json!([
-        { "op": "attach", "id": "h", "type": TRAY },
+        { "op": "attach", "id": "h", "type": TRAY, "values": { TRAY_SINCE: "2026-12-01T00:00:00Z" } },
         { "op": "link", "reference": "tasks:Tray.taskRoom", "from": "h", "to": "h-tasks" },
         { "op": "link", "reference": "tasks:Tray.watchRoom", "from": "h", "to": "h-watch" },
     ]);
-    // a worker may not attach a tray; the carrier may, without write on the account
+    // a worker may not attach a tray; the carrier may, without write on the account, but not
+    // without its required attribute
     assert_eq!(err_id(k.order_as("worker", &attach)), "rights.denied");
+    let e = err(k.order_as(SYSTEM, &json!([{ "op": "attach", "id": "h", "type": TRAY }])));
+    assert_eq!(e["error_id"], "value.required");
+    assert_eq!(e["params"]["attribute"], TRAY_SINCE);
     k.order_as(SYSTEM, &attach).unwrap();
     assert_eq!(k.placements_of("t"), placed(&[("r1", ""), ("h-tasks", "rule:tasks:assigned")]));
-    let e = err(k.order_as(SYSTEM, &json!([{ "op": "attach", "id": "h", "type": TRAY }])));
+    let e = err(k.order_as(SYSTEM, &json!([{ "op": "attach", "id": "h", "type": TRAY, "values": { TRAY_SINCE: "2026-12-01T00:00:00Z" } }])));
     assert_eq!(e["error_id"], "type.already_attached");
     assert_eq!(e["status"], 409);
     assert_eq!(err_id(k.order_as(SYSTEM, &json!([{ "op": "move", "id": "t", "room": "r2" }]))), "order.bad_op");
@@ -2096,10 +2154,10 @@ fn an_escalation_target_reads_but_does_not_write() {
 
 #[test]
 fn the_tray_comes_in_one_order_and_its_attachment_places_the_task() {
-    // the rules are evaluated before the hook as well: they pass over h, then attaching the tray
-    // places the task by the end of the order
+    // the rules run before the hook and pass over h; they are not evaluated at the end of the
+    // order, so only the re-evaluation when the tray is attached can place the task
     let mut k = hooked();
-    k.rules_before_hooks = true;
+    k.rules_on_attach = true;
     k.order_as("worker", &assign_op("t", "h")).unwrap();
     let orders = carrier_orders(&k);
     assert_eq!(orders.len(), 1);
@@ -2110,6 +2168,8 @@ fn the_tray_comes_in_one_order_and_its_attachment_places_the_task() {
     let (task_room, _) = k.trays_of("h");
     assert_eq!(k.placements_of("t"), placed(&[("r1", ""), (task_room.as_str(), "rule:tasks:assigned")]));
     assert!(k.who("h").may("t", "write").unwrap());
+    // the tray carries when it was attached
+    assert_eq!(part(&k.obj("h"), TRAY).unwrap()[TRAY_SINCE], "2026-11-27T15:00:00Z");
 }
 
 #[test]
@@ -2145,12 +2205,24 @@ fn ensure_tray_answers_what_it_did() {
 }
 
 #[test]
-fn an_object_that_takes_no_tray_gets_none() {
+fn a_target_that_takes_no_tray_is_refused() {
     // a task carries no base:Carrier, and the kernel would not attach a tray to it
     let k = hooked();
     let carrier = k.handle(SYSTEM, declared("ensureTray"));
-    assert_eq!(ensure_tray(&carrier, "t").unwrap(), TrayOutcome::None);
+    let e = err(ensure_tray(&carrier, "t").map(|o| json!(o.as_str())));
+    assert_eq!(e["error_id"], "tasks.not_a_holder");
+    assert_eq!(e["status"], 422);
     assert!(carrier_orders(&k).is_empty());
+}
+
+#[test]
+fn a_holder_the_carrier_cannot_read_aborts_loudly() {
+    let mut k = hooked();
+    k.hidden.insert(SYSTEM, ["h".to_string()].into());
+    let e = err(k.order_as("worker", &assign_op("t", "h")));
+    assert_eq!(e["error_id"], "tasks.tray_failed");
+    assert_eq!(e["params"], json!({ "holder": "h", "error": "object.not_found" }));
+    assert_eq!(k.refs("t", "assignees"), json!([]));
 }
 
 #[test]
@@ -2177,7 +2249,10 @@ fn a_failed_tray_fails_the_assignment() {
     let k = hooked();
     // the carrier may no longer create rooms in tasks-trays
     k.assignments.borrow_mut().retain(|(h, p, _)| !(h == SYSTEM && *p == "trays"));
-    assert_eq!(err_id(k.order_as("worker", &assign_op("t", "h"))), "rights.denied");
+    let e = err(k.order_as("worker", &assign_op("t", "h")));
+    assert_eq!(e["error_id"], "tasks.tray_failed");
+    // only the kernel's error ID reaches the assigning user
+    assert_eq!(e["params"], json!({ "holder": "h", "error": "rights.denied" }));
     assert_eq!(k.refs("t", "assignees"), json!([]));
     assert!(part(&k.obj("h"), TRAY).is_none());
     assert_eq!(k.placements_of("t"), placed(&[("r1", "")]));
@@ -2185,16 +2260,22 @@ fn a_failed_tray_fails_the_assignment() {
 
 #[test]
 fn a_tray_attached_meanwhile_is_a_conflict_to_repeat() {
-    let mut k = hooked();
-    k.refuse = [("h".to_string(), "type.already_attached")].into();
+    let k = hooked();
+    *k.attach_meanwhile.borrow_mut() = Some("h".to_string());
     let e = err(k.order_as("worker", &assign_op("t", "h")));
     assert_eq!(e["error_id"], "tasks.tray_conflict");
     assert_eq!(e["status"], 409);
     assert_eq!(e["params"]["holder"], "h");
     assert_eq!(k.refs("t", "assignees"), json!([]));
-    k.refuse.clear();
     k.order_as("worker", &assign_op("t", "h")).unwrap();
     assert!(part(&k.obj("h"), TRAY).is_some());
+
+    // the same kernel error without a tray to be seen is no conflict
+    let mut k = hooked();
+    k.refuse = [("h".to_string(), "type.already_attached")].into();
+    let e = err(k.order_as("worker", &assign_op("t", "h")));
+    assert_eq!(e["error_id"], "tasks.tray_failed");
+    assert_eq!(e["params"]["error"], "type.already_attached");
 }
 
 #[test]
@@ -2203,4 +2284,66 @@ fn the_deadline_lies_with_its_task_in_the_new_tray_room() {
     k.objects.borrow_mut().get_mut("t").unwrap()["parts"].as_array_mut().unwrap().push(json!({ "type": DEADLINE, "attributes": { "direction": "against_us" } }));
     k.order_as("worker", &assign_op("t", "h")).unwrap();
     assert!(k.who("h").may("t", "write@tasks:Deadline").unwrap());
+}
+
+#[test]
+fn a_failed_order_fails_the_operation_even_when_swallowed() {
+    let k = world();
+    k.add_task("t", "r1", json!({ "status": "open" }), json!({}));
+    let out = k.atomic(|| {
+        k.who("worker").order(&rename_op("t", "Kept?"))?;
+        // module code that ignores a refused order: the kernel still aborts the whole order
+        let _ = k.who("reader").order(&rename_op("t", "Refused"));
+        Ok(json!({ "fine": true }))
+    });
+    assert_eq!(err_id(out), "rights.denied");
+    assert_eq!(k.attr("t", "subject"), Value::Null);
+}
+
+#[test]
+fn tray_rooms_fails_closed_on_rooms_it_cannot_place() {
+    let k = series_in_rooms();
+    // deeper than trayRooms follows
+    let mut parent = "r1".to_string();
+    for i in 1..=9 {
+        let id = format!("d{i}");
+        k.add_room(&id, "deep", Some(&parent));
+        parent = id;
+    }
+    assert_eq!(err_id(k.request("worker", "trayRooms", &json!({ "rooms": ["d9"] }))), "tasks.internal");
+    assert_eq!(k.request("worker", "trayRooms", &json!({ "rooms": ["d7"] })).unwrap(), json!({ "trayRooms": [] }));
+    // the module's room shows no parent
+    k.objects.borrow_mut().get_mut(ROOM_TRAYS).unwrap()["references"] = json!({});
+    let e = err(k.request("worker", "trayRooms", &json!({ "rooms": ["r1"] })));
+    assert_eq!(e["error_id"], "tasks.internal");
+    assert_eq!(e["params"], json!({}));
+}
+
+#[test]
+fn rooms_that_show_their_parent_as_rooms_are_understood() {
+    let mut k = series_in_rooms();
+    k.rooms_shape = true;
+    k.add_room("h-sub", "sub", Some("h-tasks"));
+    let r = k.request("worker", "trayRooms", &json!({ "rooms": ["h-sub", "h-tasks", "r1", ROOT] })).unwrap();
+    assert_eq!(r, json!({ "trayRooms": ["h-sub", "h-tasks"] }));
+    k.request("worker", "complete", &json!({ "id": "t1" })).unwrap();
+    assert_eq!(k.rooms_of("new-1"), vec!["r1", "h-tasks"]);
+    // a room view with two parents is no shape this code knows
+    let two = json!({ "id": "x", "rooms": ["r1", "r2"] });
+    assert_eq!(err(room_parent(&two).map(|p| json!(p)))["error_id"], "tasks.internal");
+    assert_eq!(room_parent(&json!({ "rooms": [] })).unwrap(), None);
+    assert_eq!(err(room_parent(&json!({ "references": {} })).map(|p| json!(p)))["error_id"], "tasks.internal");
+}
+
+#[test]
+fn without_a_room_the_hook_on_done_completes_and_leaves_the_successor_pending() {
+    let k = series_in_rooms();
+    k.assign("w5", "reader", ROOT);
+    k.assign("w5", "worker", ROOM_TRAYS);
+    k.request("w5", "adoptSeries", &json!({ "id": "t1" })).unwrap();
+    k.order_as("w5", &json!([{ "op": "update", "id": "t1", "types": { TASK: { "status": "done" } } }])).unwrap();
+    let r = k.hook("w5", "onDone", &json!({ "id": "t1" })).unwrap();
+    assert_eq!(r, json!({ "id": "t1", "changed": true, "next": null, "pending": true }));
+    assert_eq!(k.attr("t1", "doneAt"), "2026-11-27T15:00:00Z");
+    assert!(k.occurrences("t1").is_empty());
 }
