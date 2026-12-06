@@ -54,8 +54,9 @@ A Cargo workspace with two crates:
 | `tasks-logic` | `ops/logic` | All behaviour, written against a small `Host` trait (`get`, `query`, `ends`, `order`, `generator`, `may`, `may_create`, `me`, `now`). Plain Rust, tested on the host without the kernel (`src/tests.rs` with a fake host). `src/rrule.rs` is the recurrence rule subset. |
 | `tasks-ops` | `ops/component` | The component (`cdylib`, target `wasm32-wasip2`) for the WIT world `i3cm:module`: implements `Host` on the kernel's `connection` and dispatches `run(op, params)` by name to `tasks-logic`. |
 
-`ops/wit/module.wit` is a copy of the kernel's WIT file (`i3cm:module@0.6.6`). The component uses
-no `impersonate`, `call`, `rooms`, `content`, `text` or uploads.
+`ops/wit/module.wit` is a copy of the kernel's WIT file (`i3cm:module@0.7.0`, kernel tag v0.11.3).
+The component binds `impersonate`, `call`, `may` and `room-children` for the planned trays; the
+operations declared today use none of them, nor `content`, `text` or uploads.
 
 ## How the module meets the kernel
 
@@ -140,7 +141,9 @@ can see, and escalation reads carriers with the carrier's `base:Carrier` read ri
 ## Planned (in progress): kernel 0.12
 
 Kernel 0.12 refuses rights with conditions and introduces rooms with placements. The module is
-being adapted on a separate branch; none of this is on `main` yet:
+being adapted. The module code for the items below (trays, migration, repair, `setParent`, the
+escalation budget) and the type `tasks:Tray` are on `main`, but `module.ts` does not declare
+these operations, hooks or rooms yet, so none of it runs:
 
 - `tasks:assignee` and `tasks:escalation` lose their conditions. Proposed design: each rights holder gets,
   on first assignment, two rooms of its own (a tray for assigned tasks and one for watched tasks)

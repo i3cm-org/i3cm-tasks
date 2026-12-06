@@ -61,6 +61,19 @@ attributes and can be written by anyone with write on the task.
 
 The template is itself the first task of the series; `COUNT` counts it.
 
+## `tasks:Tray` (planned)
+
+Declared for the planned adaptation to kernel 0.12 (see
+[decision 0010](../decisions/0010-assignee-access-through-trays.md)); no operation declared in
+`module.ts` writes it yet. A facet (`@requires(base:Carrier)`) on an account or group: the two rooms
+the module would keep for that rights holder.
+
+| Attribute or end | Type | Meaning |
+|---|---|---|
+| `traySince` | `DateTime`, required, indexed | when the module set the trays up |
+| `taskRoom` | `Ref<base:Room>`, required; reverse end `taskRoomOf` (0..1) | room for tasks assigned to the holder |
+| `watchRoom` | `Ref<base:Room>`, required; reverse end `watchRoomOf` (0..1) | room for tasks that would be escalated to the holder |
+
 ## `tasks:Deadline`
 
 A weighted deadline: a facet (`@requires(Task)`) attached to a task, not an object of its own.

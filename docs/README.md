@@ -31,5 +31,6 @@ The kernel's documentation explains the concepts these pages build on:
 
 These pages describe the branch `main` (module version 0.5.0, built against kernel 0.11). The
 adaptation to kernel 0.12 (rooms and placements instead of conditional rights) is planned and in
-progress on a separate branch; [architecture.md](architecture.md#planned-in-progress-kernel-012)
+progress: its module code and the type `tasks:Tray` are on `main`, but the module declaration
+does not use them yet; [architecture.md](architecture.md#planned-in-progress-kernel-012)
 summarises it.
