@@ -1,22 +1,69 @@
 //! Tests against a small in-memory kernel: objects with parts, references and versions, orders
 //! applied to them, generators, and a log of who wrote what.
+//!
+//! By default the kernel knows no rooms: a few sets decide what an identity may read, write and
+//! create. `world()` builds one with rooms instead: rooms as objects with a parent room, several
+//! placements per object with their origin, profiles assigned to holders (accounts and groups) at
+//! rooms and valid below them, parts that pass on the rights of their whole, trays attached to
+//! holders, the module's two placement rules re-evaluated after every order (also when a tray is
+//! attached) with the fallback room, `place` only with read, frozen objects and locks. Operations
+//! run as declared in the module: only those that name the carrier may impersonate it, a hook-only
+//! operation runs only as a hook, and a data source only reads.
 
 use super::*;
 use std::cell::RefCell;
 use std::collections::{BTreeMap, HashMap, HashSet};
+
+const ROOT: &str = "root";
+const ROOM_TASKS: &str = "room-tasks";
+const ROOM_TRAYS: &str = "room-trays";
+const CARRIER: &str = "tasks:system";
+const ROOM: &str = "base:Room";
+const HOLDER: &str = "base:Carrier";
+const GROUP: &str = "base:Group";
+const TRAY: &str = "tasks:Tray";
+/// Holder every identity belongs to; it only reads accounts and groups.
+const EVERYONE: &str = "everyone";
+
+/// How an operation is declared in the module.
+#[derive(Clone, Copy, Default, Debug)]
+struct Ctx {
+    op: &'static str,
+    hook_only: bool,
+    impersonates: bool,
+    data_source: bool,
+}
+
+const OPS: [Ctx; 8] = [
+    Ctx { op: "complete", hook_only: false, impersonates: false, data_source: false },
+    Ctx { op: "advance", hook_only: false, impersonates: false, data_source: false },
+    Ctx { op: "adoptSeries", hook_only: false, impersonates: false, data_source: false },
+    Ctx { op: "onDone", hook_only: true, impersonates: false, data_source: false },
+    Ctx { op: "onSeriesStart", hook_only: false, impersonates: false, data_source: false },
+    Ctx { op: "onSeriesEnd", hook_only: false, impersonates: false, data_source: false },
+    Ctx { op: "checkRule", hook_only: false, impersonates: false, data_source: false },
+    Ctx { op: "escalate", hook_only: false, impersonates: false, data_source: false },
+];
+
+fn declared(op: &str) -> Ctx {
+    *OPS.iter().find(|c| c.op == op).unwrap_or_else(|| panic!("operation {op} is not declared"))
+}
+
+/// (arts, types) a profile gives at the room it is assigned in and below.
+type Rights = Vec<(Vec<&'static str>, Vec<&'static str>)>;
 
 #[derive(Default)]
 struct Kernel {
     objects: RefCell<BTreeMap<String, Value>>,
     /// Objects an identity may not read.
     hidden: HashMap<&'static str, HashSet<String>>,
-    /// Identities that may create tasks.
+    /// Identities that may create tasks (without rooms).
     creators: HashSet<&'static str>,
-    /// Identities without write on templates.
+    /// Identities without write on templates (without rooms).
     no_write: HashSet<&'static str>,
     /// Drone identities, which own no generators.
     drones: HashSet<&'static str>,
-    /// Objects no identity may write.
+    /// Objects no identity may write (without rooms).
     unwritable: HashSet<String>,
     /// Objects whose writing the kernel refuses with the given error, unforeseeably for the module.
     refuse: HashMap<String, &'static str>,
@@ -24,12 +71,28 @@ struct Kernel {
     generators: RefCell<Vec<(String, String, &'static str, Value)>>,
     /// (identity, ops) of every order.
     log: RefCell<Vec<(&'static str, Value)>>,
+    /// (identity, function) of every attempt to write, also refused ones.
+    write_attempts: RefCell<Vec<(&'static str, &'static str)>>,
     created: RefCell<u32>,
+    /// Rooms and rights decide (built by `world()`).
+    world: bool,
+    profiles: HashMap<&'static str, Rights>,
+    /// (holder, profile, room)
+    assignments: RefCell<Vec<(String, &'static str, String)>>,
+    /// account -> its groups
+    members: RefCell<HashMap<String, HashSet<String>>>,
+    /// object -> [(room, origin)]; origin "" for an ordinary placement
+    placements: RefCell<BTreeMap<String, Vec<(String, String)>>>,
+    /// (object, holder, mode)
+    locks: RefCell<Vec<(String, &'static str, &'static str)>>,
+    /// Whether the object view shows locks (an open question to the kernel; off by default).
+    locks_visible: bool,
 }
 
 struct As<'a> {
     k: &'a Kernel,
     who: &'static str,
+    ctx: Ctx,
 }
 
 fn task_view(id: &str, attrs: Value) -> Value {
@@ -38,6 +101,18 @@ fn task_view(id: &str, attrs: Value) -> Value {
 
 fn other(id: &str) -> Value {
     json!({ "id": id, "parts": [], "references": {}, "_version": 1 })
+}
+
+fn kernel_error(id: &str) -> String {
+    json!({ "error_id": id }).to_string()
+}
+
+fn not_found() -> String {
+    kernel_error("object.not_found")
+}
+
+fn first(o: &Value, end: &str) -> Option<String> {
+    o["references"][end].as_array()?.first()?.as_str().map(String::from)
 }
 
 impl Kernel {
@@ -49,8 +124,29 @@ impl Kernel {
         k
     }
 
+    /// A handle outside any operation of the module.
     fn who(&self, who: &'static str) -> As<'_> {
-        As { k: self, who }
+        As { k: self, who, ctx: Ctx::default() }
+    }
+
+    /// A handle inside an operation declared as `ctx`.
+    fn handle(&self, who: &'static str, ctx: Ctx) -> As<'_> {
+        As { k: self, who, ctx }
+    }
+
+    /// A request `POST /v1/modules/tasks/ops/<op>` by `who`: refused for a hook-only operation.
+    fn request(&self, who: &'static str, op: &str, params: &Value) -> Result<Value, String> {
+        let ctx = declared(op);
+        if ctx.hook_only {
+            return Err(json!({ "error_id": "module.hook_only", "status": 400, "params": { "op": op } }).to_string());
+        }
+        self.atomic(|| dispatch(&self.handle(who, ctx), op, params))
+    }
+
+    /// A hook running `op` in the identity of the order.
+    fn hook(&self, who: &'static str, op: &str, params: &Value) -> Result<Value, String> {
+        let ctx = declared(op);
+        self.atomic(|| dispatch(&self.handle(who, ctx), op, params))
     }
 
     fn obj(&self, id: &str) -> Value {
@@ -102,11 +198,15 @@ impl Kernel {
         let objects = self.objects.borrow().clone();
         let generators = self.generators.borrow().clone();
         let created = *self.created.borrow();
+        let placements = self.placements.borrow().clone();
+        let assignments = self.assignments.borrow().clone();
         let out = f();
         if out.is_err() {
             *self.objects.borrow_mut() = objects;
             *self.generators.borrow_mut() = generators;
             *self.created.borrow_mut() = created;
+            *self.placements.borrow_mut() = placements;
+            *self.assignments.borrow_mut() = assignments;
         }
         out
     }
@@ -114,23 +214,420 @@ impl Kernel {
     fn bump(o: &mut Value) {
         o["_version"] = json!(o["_version"].as_u64().unwrap_or(0) + 1);
     }
+
+    // ---------- rooms and rights ----------
+
+    fn is_room(&self, id: &str) -> bool {
+        self.objects.borrow().get(id).is_some_and(|o| part(o, ROOM).is_some())
+    }
+
+    /// The room and the rooms above it, up to `root`.
+    fn ancestors(&self, room: &str) -> Vec<String> {
+        let objects = self.objects.borrow();
+        let mut out: Vec<String> = vec![];
+        let mut cur = Some(room.to_string());
+        while let Some(r) = cur {
+            if out.contains(&r) {
+                break;
+            }
+            cur = objects.get(&r).and_then(|o| first(o, "parent"));
+            out.push(r);
+        }
+        out
+    }
+
+    fn holders(&self, who: &str) -> HashSet<String> {
+        let mut h = self.members.borrow().get(who).cloned().unwrap_or_default();
+        h.insert(who.to_string());
+        h.insert(EVERYONE.to_string());
+        h
+    }
+
+    /// Does a profile assigned to one of `who`'s holders at one of `rooms` or above give `art` on `t`?
+    fn granted(&self, who: &str, art: &str, t: &str, rooms: &[String]) -> bool {
+        let holders = self.holders(who);
+        let above: HashSet<String> = rooms.iter().flat_map(|r| self.ancestors(r)).collect();
+        self.assignments.borrow().iter().any(|(h, p, at)| {
+            holders.contains(h)
+                && above.contains(at)
+                && self.profiles.get(p).is_some_and(|rights| rights.iter().any(|(arts, types)| arts.contains(&art) && (types.contains(&t) || types.contains(&"*"))))
+        })
+    }
+
+    /// The rooms whose rights count for an object: its own and those of its wholes (`parent`).
+    fn rights_rooms(&self, id: &str) -> Vec<String> {
+        let mut out = vec![];
+        let mut cur = Some(id.to_string());
+        let mut seen = HashSet::new();
+        while let Some(c) = cur {
+            if !seen.insert(c.clone()) {
+                break;
+            }
+            out.extend(self.placements.borrow().get(&c).into_iter().flatten().map(|(r, _)| r.clone()));
+            cur = self.objects.borrow().get(&c).and_then(|o| first(o, "parent"));
+        }
+        out
+    }
+
+    /// A room is readable for whoever holds an assignment at it or above it.
+    fn reads_room(&self, who: &str, room: &str) -> bool {
+        let mut holders = self.holders(who);
+        holders.remove(EVERYONE);
+        let above = self.ancestors(room);
+        self.assignments.borrow().iter().any(|(h, _, at)| holders.contains(h) && above.contains(at))
+    }
+
+    /// `art` (`read` or `write`) on the object, for one type or (without) as `may` asks: `read`
+    /// on at least one type, `write` on each.
+    fn can(&self, who: &str, art: &str, id: &str, t: Option<&str>) -> bool {
+        if self.hidden.get(who).is_some_and(|h| h.contains(id)) {
+            return false;
+        }
+        let Some(o) = self.objects.borrow().get(id).cloned() else { return false };
+        if !self.world {
+            return art == "read" || (!self.no_write.contains(who) && !self.unwritable.contains(id));
+        }
+        if part(&o, ROOM).is_some() {
+            return art == "read" && self.reads_room(who, id);
+        }
+        let rooms = self.rights_rooms(id);
+        let types: Vec<String> = match t {
+            Some(t) => vec![t.to_string()],
+            None => o["parts"].as_array().into_iter().flatten().filter_map(|p| p["type"].as_str().map(String::from)).collect(),
+        };
+        let ok = |t: &String| self.granted(who, art, t, &rooms);
+        match art {
+            "read" => types.iter().any(ok),
+            _ => !types.is_empty() && types.iter().all(ok),
+        }
+    }
+
+    fn placements_of(&self, id: &str) -> Vec<(String, String)> {
+        self.placements.borrow().get(id).cloned().unwrap_or_default()
+    }
+
+    fn rooms_of(&self, id: &str) -> Vec<String> {
+        self.placements_of(id).into_iter().map(|(r, _)| r).collect()
+    }
+
+    /// The module's placement rules `assigned` and `watched` as a target set for every task: a
+    /// placement per holder with a tray, nothing for a holder without one; placements of a rule
+    /// that are no longer wanted end; a task left in no room goes to the fallback room `tasks`.
+    fn apply_rules(&self) {
+        let objects = self.objects.borrow();
+        let mut placements = self.placements.borrow_mut();
+        for (id, o) in objects.iter().filter(|(_, o)| part(o, TASK).is_some()) {
+            let mut want: Vec<(String, String)> = vec![];
+            for (end, room_end, origin) in [("assignees", "taskRoom", "rule:tasks:assigned"), ("escalateTo", "watchRoom", "rule:tasks:watched")] {
+                for h in o["references"][end].as_array().into_iter().flatten().filter_map(Value::as_str) {
+                    if let Some(room) = objects.get(h).filter(|h| part(h, TRAY).is_some()).and_then(|h| first(h, room_end)) {
+                        want.push((room, origin.to_string()));
+                    }
+                }
+            }
+            let list = placements.entry(id.clone()).or_default();
+            list.retain(|(r, origin)| !origin.starts_with("rule:") || want.contains(&(r.clone(), origin.clone())));
+            for w in want {
+                if !list.contains(&w) {
+                    list.push(w);
+                }
+            }
+            if list.is_empty() {
+                list.push((ROOM_TASKS.to_string(), "fallback".to_string()));
+            }
+        }
+    }
+
+    fn add_room(&self, id: &str, name: &str, parent: Option<&str>) {
+        let refs = match parent {
+            Some(p) => json!({ "parent": [p] }),
+            None => json!({}),
+        };
+        self.objects.borrow_mut().insert(id.into(), json!({ "id": id, "parts": [{ "type": ROOM, "attributes": { "name": name } }], "references": refs, "_version": 1 }));
+    }
+
+    fn assign(&self, holder: &str, profile: &'static str, room: &str) {
+        self.assignments.borrow_mut().push((holder.to_string(), profile, room.to_string()));
+    }
+
+    fn add_holder(&self, id: &str, group: bool) {
+        let mut parts = vec![json!({ "type": HOLDER, "attributes": {} })];
+        if group {
+            parts.push(json!({ "type": GROUP, "attributes": {} }));
+        }
+        self.objects.borrow_mut().insert(id.into(), json!({ "id": id, "parts": parts, "references": {}, "_version": 1 }));
+        self.placements.borrow_mut().insert(id.into(), vec![(ROOT.to_string(), String::new())]);
+    }
+
+    /// A task placed in `room`.
+    fn add_task(&self, id: &str, room: &str, attrs: Value, refs: Value) {
+        let mut t = task_view(id, attrs);
+        t.as_object_mut().unwrap().remove("room");
+        t["references"] = refs;
+        self.objects.borrow_mut().insert(id.into(), t);
+        self.placements.borrow_mut().insert(id.into(), vec![(room.to_string(), String::new())]);
+        self.apply_rules();
+    }
+
+    /// Attaches a tray to `holder` as the module would: two rooms below `tasks-trays`, the
+    /// attachment with both room ends, and the two assignments. Re-evaluates the rules.
+    fn give_tray(&self, holder: &str) {
+        let (task_room, watch_room) = (format!("{holder}-tasks"), format!("{holder}-watch"));
+        self.add_room(&task_room, "tasks", Some(ROOM_TRAYS));
+        self.add_room(&watch_room, "watch", Some(ROOM_TRAYS));
+        {
+            let mut objects = self.objects.borrow_mut();
+            let h = objects.get_mut(holder).unwrap();
+            h["parts"].as_array_mut().unwrap().push(json!({ "type": TRAY, "attributes": {} }));
+            h["references"]["taskRoom"] = json!([task_room]);
+            h["references"]["watchRoom"] = json!([watch_room]);
+            Kernel::bump(h);
+        }
+        self.assign(holder, "assignee", &task_room);
+        self.assign(holder, "escalation", &watch_room);
+        self.apply_rules();
+    }
+
+    fn join(&self, account: &str, group: &str) {
+        self.members.borrow_mut().entry(account.into()).or_default().insert(group.into());
+    }
+
+    fn leave(&self, account: &str, group: &str) {
+        self.members.borrow_mut().entry(account.into()).or_default().remove(group);
+    }
+
+    /// The room an order names: an id, or the name of a room of this module.
+    fn room_named(&self, room: &str) -> String {
+        match room {
+            "tasks" => ROOM_TASKS.into(),
+            "tasks-trays" => ROOM_TRAYS.into(),
+            other => other.into(),
+        }
+    }
 }
 
-fn not_found() -> String {
-    r#"{"error_id":"object.not_found"}"#.into()
+/// A kernel with rooms: `root` with the module's rooms `tasks` and `tasks-trays` and the rooms
+/// `r1` and `r2`; the module's profiles as the specification gives them; the carrier
+/// `tasks:system`, a `worker` and a `reader` assigned at `root`; accounts `h`, `e`, `m`, `n` and a
+/// group `g`, readable for everyone.
+fn world() -> Kernel {
+    let task_types = vec![TASK, DEADLINE];
+    let mut k = Kernel { world: true, ..Kernel::default() };
+    k.profiles = [
+        ("reader", vec![(vec!["read"], task_types.clone())]),
+        ("worker", vec![(vec!["read", "write", "create", "delete"], task_types.clone())]),
+        ("assignee", vec![(vec!["read", "write"], task_types.clone())]),
+        ("escalation", vec![(vec!["read"], task_types.clone())]),
+        ("accounts", vec![(vec!["read"], vec![HOLDER, GROUP])]),
+        (
+            "system",
+            vec![
+                (vec!["read", "write", "create", "delete", "place"], task_types.clone()),
+                (vec!["read"], vec![HOLDER]),
+                (vec!["read", "write", "create", "delete"], vec![TRAY]),
+            ],
+        ),
+        ("trays", vec![(vec!["place"], vec!["*"]), (vec!["read", "write", "create", "remove", "delete"], vec![ROOM])]),
+    ]
+    .into();
+    k.add_room(ROOT, "root", None);
+    k.add_room(ROOM_TASKS, "tasks", Some(ROOT));
+    k.add_room(ROOM_TRAYS, "tasks-trays", Some(ROOT));
+    k.add_room("r1", "r1", Some(ROOT));
+    k.add_room("r2", "r2", Some(ROOT));
+    k.assign(CARRIER, "system", ROOT);
+    k.assign(CARRIER, "trays", ROOM_TRAYS);
+    k.assign("worker", "worker", ROOT);
+    k.assign("reader", "reader", ROOT);
+    k.assign(EVERYONE, "accounts", ROOT);
+    for h in ["h", "e", "m", "n"] {
+        k.add_holder(h, false);
+    }
+    k.add_holder("g", true);
+    k
+}
+
+/// Runs an operation of the module by name, as the component's dispatcher does.
+fn dispatch(h: &As, op: &str, params: &Value) -> Result<Value, String> {
+    match op {
+        "complete" => complete(h, params),
+        "onDone" => on_done(h, params),
+        "escalate" => escalate(h),
+        "advance" => advance(h, params),
+        "adoptSeries" => adopt_series(h, params),
+        "onSeriesStart" => on_series_start(h, params),
+        "onSeriesEnd" => on_series_end(h, params),
+        "checkRule" => check_rule(h, params),
+        other => panic!("no dispatch for {other}"),
+    }
+}
+
+impl<'a> As<'a> {
+    /// `impersonate`: a handle acting as the module's carrier, only inside an operation that names it.
+    fn carrier(&self, name: &str) -> Result<As<'a>, String> {
+        if !self.ctx.impersonates || name != "system" {
+            return Err(json!({ "error_id": "module.impersonate_denied", "params": { "op": self.ctx.op, "carrier": name } }).to_string());
+        }
+        Ok(As { k: self.k, who: CARRIER, ctx: self.ctx })
+    }
+
+    fn read_only(&self) -> String {
+        json!({ "error_id": "module.read_only", "params": { "reason": "data source" } }).to_string()
+    }
+
+    /// Checks of a write on an existing object: read, frozen, write, a lock of someone else.
+    fn check_write(&self, id: &str) -> Result<(), String> {
+        let k = self.k;
+        if !k.objects.borrow().contains_key(id) || !k.can(self.who, "read", id, None) {
+            return Err(not_found());
+        }
+        if k.objects.borrow()[id]["frozen"] == json!(true) {
+            return Err(json!({ "error_id": "object.frozen", "params": { "id": id } }).to_string());
+        }
+        if k.world && !k.can(self.who, "write", id, None) {
+            return Err(json!({ "error_id": "rights.denied", "params": { "id": id } }).to_string());
+        }
+        if k.locks.borrow().iter().any(|(o, holder, mode)| o == id && *holder != self.who && *mode != "delete") {
+            return Err(json!({ "error_id": "lock.held", "status": 409, "params": { "id": id } }).to_string());
+        }
+        Ok(())
+    }
+
+    fn apply(&self, ops: &Value) -> Result<Value, String> {
+        let k = self.k;
+        let mut created = Map::new();
+        let resolve = |created: &Map<String, Value>, v: &Value| -> String {
+            let s = v.as_str().unwrap();
+            created.get(s).and_then(Value::as_str).unwrap_or(s).to_string()
+        };
+        for op in ops.as_array().unwrap() {
+            match op["op"].as_str().unwrap() {
+                "update" => {
+                    let id = op["id"].as_str().unwrap();
+                    self.check_write(id)?;
+                    let mut objects = k.objects.borrow_mut();
+                    let o = objects.get_mut(id).ok_or_else(not_found)?;
+                    for (t, values) in op["types"].as_object().unwrap() {
+                        Kernel::set_part(o, t, values.as_object().unwrap());
+                    }
+                    Kernel::bump(o);
+                }
+                "create" => {
+                    let room = op["room"].as_str().map(|r| k.room_named(r));
+                    let types: Vec<String> = op["types"].as_object().unwrap().keys().cloned().collect();
+                    let allowed = if k.world {
+                        room.as_ref().is_some_and(|r| types.iter().all(|t| k.granted(self.who, "create", t, std::slice::from_ref(r))))
+                    } else {
+                        k.creators.contains(self.who)
+                    };
+                    if !allowed {
+                        return Err(kernel_error("rights.denied"));
+                    }
+                    *k.created.borrow_mut() += 1;
+                    let id = format!("new-{}", k.created.borrow());
+                    let parts: Vec<Value> = op["types"].as_object().unwrap().iter().map(|(t, a)| json!({ "type": t, "attributes": a })).collect();
+                    let mut o = json!({ "id": id, "parts": parts, "references": {}, "_version": 1 });
+                    if k.world {
+                        k.placements.borrow_mut().insert(id.clone(), vec![(room.clone().unwrap(), String::new())]);
+                    } else {
+                        o["room"] = op["room"].clone();
+                    }
+                    k.objects.borrow_mut().insert(id.clone(), o);
+                    created.insert(op["ref"].as_str().unwrap().to_string(), json!(id));
+                }
+                "link" => {
+                    let end = op["reference"].as_str().unwrap().rsplit('.').next().unwrap().to_string();
+                    let (from, to) = (resolve(&created, &op["from"]), resolve(&created, &op["to"]));
+                    if !k.objects.borrow().contains_key(&to) || !k.can(self.who, "read", &to, None) {
+                        return Err(kernel_error("rights.denied"));
+                    }
+                    self.check_write(&from)?;
+                    let mut objects = k.objects.borrow_mut();
+                    let o = objects.get_mut(&from).ok_or_else(not_found)?;
+                    o["references"].as_object_mut().unwrap().entry(end).or_insert(json!([])).as_array_mut().unwrap().push(json!(to));
+                    Kernel::bump(o);
+                }
+                "unlink" if op["end"] == "currentOf" => {
+                    // the end `currentOf` seen from the occurrence: ends `current` of the template
+                    let id = op["id"].as_str().unwrap();
+                    for o in k.objects.borrow_mut().values_mut() {
+                        if let Some(list) = o["references"].get_mut("current").and_then(Value::as_array_mut) {
+                            let before = list.len();
+                            list.retain(|x| x != id);
+                            if list.len() != before {
+                                o["references"].as_object_mut().unwrap().remove("current");
+                                Kernel::bump(o);
+                            }
+                        }
+                    }
+                }
+                "unlink" => {
+                    // `{"op": "unlink", "id", "end", "target"?}`
+                    let id = op["id"].as_str().unwrap();
+                    let end = op["end"].as_str().unwrap();
+                    self.check_write(id)?;
+                    let mut objects = k.objects.borrow_mut();
+                    let o = objects.get_mut(id).ok_or_else(not_found)?;
+                    if let Some(list) = o["references"].get_mut(end).and_then(Value::as_array_mut) {
+                        match op["target"].as_str() {
+                            Some(t) => list.retain(|x| x != t),
+                            None => list.clear(),
+                        }
+                    }
+                    Kernel::bump(o);
+                }
+                "place" => {
+                    // `place` needs read on the object: without it the object is not found
+                    let id = op["id"].as_str().unwrap();
+                    let room = k.room_named(op["room"].as_str().unwrap());
+                    if !k.can(self.who, "read", id, None) {
+                        return Err(not_found());
+                    }
+                    let types: Vec<String> = k.obj(id)["parts"].as_array().unwrap().iter().map(|p| p["type"].as_str().unwrap().to_string()).collect();
+                    if !types.iter().all(|t| k.granted(self.who, "place", t, std::slice::from_ref(&room))) {
+                        return Err(kernel_error("rights.denied"));
+                    }
+                    k.placements.borrow_mut().entry(id.into()).or_default().push((room, String::new()));
+                }
+                other => panic!("unexpected op {other}"),
+            }
+        }
+        Ok(Value::Object(created))
+    }
 }
 
 impl Host for As<'_> {
     fn get(&self, id: &str) -> Result<Value, String> {
-        if self.k.hidden.get(self.who).is_some_and(|h| h.contains(id)) {
+        let k = self.k;
+        if !k.can(self.who, "read", id, None) {
             return Err(not_found());
         }
-        let mut o = self.k.objects.borrow().get(id).cloned().ok_or_else(not_found)?;
+        let mut o = k.objects.borrow().get(id).cloned().ok_or_else(not_found)?;
+        if k.world && part(&o, ROOM).is_none() {
+            // only the parts the identity may read, and the ends of a hidden tray are hidden too
+            let parts: Vec<Value> = o["parts"].as_array().unwrap().iter().filter(|p| k.can(self.who, "read", id, p["type"].as_str())).cloned().collect();
+            if !parts.iter().any(|p| p["type"] == TRAY) {
+                for end in ["taskRoom", "watchRoom"] {
+                    o["references"].as_object_mut().unwrap().remove(end);
+                }
+            }
+            o["parts"] = json!(parts);
+            let mut rooms: Vec<String> = vec![];
+            for r in k.rooms_of(id) {
+                if !rooms.contains(&r) && k.reads_room(self.who, &r) {
+                    rooms.push(r);
+                }
+            }
+            o["rooms"] = json!(rooms);
+            if k.locks_visible {
+                o["locks"] = k.locks.borrow().iter().filter(|l| l.0 == id).map(|l| json!({ "mode": l.2, "mine": l.1 == self.who })).collect();
+            }
+        }
         // like the kernel: references to objects the identity cannot read are not shown
-        if let (Some(h), Some(refs)) = (self.k.hidden.get(self.who), o["references"].as_object_mut()) {
+        if let Some(refs) = o["references"].as_object_mut() {
             for list in refs.values_mut() {
                 if let Some(a) = list.as_array_mut() {
-                    a.retain(|x| !x.as_str().is_some_and(|x| h.contains(x)));
+                    a.retain(|x| x.as_str().is_some_and(|x| if k.world { k.can(self.who, "read", x, None) } else { !k.hidden.get(self.who).is_some_and(|h| h.contains(x)) }));
                 }
             }
         }
@@ -138,15 +635,14 @@ impl Host for As<'_> {
     }
 
     /// Stands in for the kernel's `where`: open, not escalated, marked `eligible` (the time
-    /// condition), and for deadlines only those against us.
+    /// condition), and for deadlines only those against us; only what the identity may read.
     fn query(&self, t: &str, filter: &Value) -> Result<Value, String> {
         let limit = filter["limit"].as_u64().unwrap_or(100) as usize;
         let after = filter["after"].as_str().unwrap_or("").to_string();
-        let objects = self.k.objects.borrow();
-        let hits: Vec<Value> = objects
+        let ids: Vec<String> = self.k.objects.borrow().keys().filter(|id| id.as_str() > after.as_str()).cloned().collect();
+        let hits: Vec<Value> = ids
             .iter()
-            .filter(|(id, _)| id.as_str() > after.as_str())
-            .map(|(_, o)| o.clone())
+            .filter_map(|id| self.get(id).ok())
             .filter(|o| {
                 let task = part(o, TASK).cloned().unwrap_or_default();
                 part(o, t).is_some()
@@ -173,14 +669,17 @@ impl Host for As<'_> {
     }
 
     fn order(&self, request: &Value) -> Result<Value, String> {
+        self.k.write_attempts.borrow_mut().push((self.who, "order"));
+        if self.ctx.data_source {
+            return Err(self.read_only());
+        }
         let (ops, expect) = match request {
             Value::Array(_) => (request.clone(), Map::new()),
             _ => (request["ops"].clone(), request["expectVersions"].as_object().cloned().unwrap_or_default()),
         };
-        let mut objects = self.k.objects.borrow_mut();
         for (id, v) in &expect {
-            if objects.get(id).map(|o| &o["_version"]) != Some(v) {
-                return Err(r#"{"error_id":"version.changed"}"#.into());
+            if self.k.objects.borrow().get(id).map(|o| &o["_version"]) != Some(v) {
+                return Err(kernel_error("version.changed"));
             }
         }
         self.k.log.borrow_mut().push((self.who, ops.clone()));
@@ -191,72 +690,38 @@ impl Host for As<'_> {
                 }
             }
         }
-        let mut created = Map::new();
-        let resolve = |created: &Map<String, Value>, v: &Value| -> String {
-            let s = v.as_str().unwrap();
-            created.get(s).and_then(Value::as_str).unwrap_or(s).to_string()
-        };
-        for op in ops.as_array().unwrap() {
-            match op["op"].as_str().unwrap() {
-                "update" => {
-                    let o = objects.get_mut(op["id"].as_str().unwrap()).ok_or_else(not_found)?;
-                    for (t, values) in op["types"].as_object().unwrap() {
-                        Kernel::set_part(o, t, values.as_object().unwrap());
-                    }
-                    Kernel::bump(o);
-                }
-                "create" => {
-                    if !self.k.creators.contains(self.who) {
-                        return Err(r#"{"error_id":"rights.denied"}"#.into());
-                    }
-                    *self.k.created.borrow_mut() += 1;
-                    let id = format!("new-{}", self.k.created.borrow());
-                    let parts: Vec<Value> = op["types"].as_object().unwrap().iter().map(|(t, a)| json!({ "type": t, "attributes": a })).collect();
-                    objects.insert(id.clone(), json!({ "id": id, "room": op["room"], "parts": parts, "references": {}, "_version": 1 }));
-                    created.insert(op["ref"].as_str().unwrap().to_string(), json!(id));
-                }
-                "link" => {
-                    let end = op["reference"].as_str().unwrap().rsplit('.').next().unwrap().to_string();
-                    let (from, to) = (resolve(&created, &op["from"]), resolve(&created, &op["to"]));
-                    if self.k.hidden.get(self.who).is_some_and(|h| h.contains(&to)) {
-                        return Err(r#"{"error_id":"rights.denied"}"#.into());
-                    }
-                    let o = objects.get_mut(&from).ok_or_else(not_found)?;
-                    o["references"].as_object_mut().unwrap().entry(end).or_insert(json!([])).as_array_mut().unwrap().push(json!(to));
-                    Kernel::bump(o);
-                }
-                "unlink" => {
-                    // only the form used by the module: the end `currentOf` seen from the occurrence
-                    assert_eq!(op["end"], "currentOf");
-                    let id = op["id"].as_str().unwrap();
-                    for o in objects.values_mut() {
-                        if let Some(list) = o["references"].get_mut("current").and_then(Value::as_array_mut) {
-                            let before = list.len();
-                            list.retain(|x| x != id);
-                            if list.len() != before {
-                                o["references"].as_object_mut().unwrap().remove("current");
-                                Kernel::bump(o);
-                            }
-                        }
-                    }
-                }
-                other => panic!("unexpected op {other}"),
+        // one call is applied completely or not at all
+        let objects = self.k.objects.borrow().clone();
+        let placements = self.k.placements.borrow().clone();
+        let out = self.apply(&ops);
+        match &out {
+            Err(_) => {
+                *self.k.objects.borrow_mut() = objects;
+                *self.k.placements.borrow_mut() = placements;
             }
+            Ok(_) if self.k.world => self.k.apply_rules(),
+            Ok(_) => {}
         }
-        Ok(Value::Object(created))
+        out
     }
 
     fn generator(&self, request: &Value) -> Result<Value, String> {
+        if request["action"] != "list" {
+            self.k.write_attempts.borrow_mut().push((self.who, "generator"));
+            if self.ctx.data_source {
+                return Err(self.read_only());
+            }
+        }
         let mut gens = self.k.generators.borrow_mut();
         match request["action"].as_str().unwrap() {
             "list" => Ok(gens.iter().map(|g| json!({ "id": g.0, "name": g.1, "identity": g.2 })).collect()),
             "create" => {
                 if self.k.drones.contains(self.who) {
-                    return Err(r#"{"error_id":"generator.drone"}"#.into());
+                    return Err(kernel_error("generator.drone"));
                 }
                 let name = request["name"].as_str().unwrap().to_string();
                 if gens.iter().any(|g| g.1 == name) {
-                    return Err(r#"{"error_id":"generator.exists"}"#.into());
+                    return Err(kernel_error("generator.exists"));
                 }
                 assert_eq!(request["rrule"], GENERATOR_RULE);
                 assert_eq!(request["target"]["op"], "tasks:advance");
@@ -272,20 +737,36 @@ impl Host for As<'_> {
         }
     }
 
+    /// `read`, `write`, `art@type`; `create@type` as `may_create`.
     fn may(&self, id: &str, art: &str) -> Result<bool, String> {
-        assert_eq!(art, "write");
-        Ok(self.get(id).is_ok() && !self.k.no_write.contains(self.who) && !self.k.unwritable.contains(id))
+        let (a, t) = match art.split_once('@') {
+            Some((a, t)) => (a, Some(t)),
+            None => (art, None),
+        };
+        if a == "create" {
+            return Ok(self.may_create(id, t.unwrap()));
+        }
+        if !self.k.world {
+            assert_eq!(art, "write");
+        }
+        Ok(self.k.can(self.who, a, id, t))
     }
 
     /// As the kernel answers: a task of its own beside an object, a deadline only at a task that
-    /// has none yet.
+    /// has none yet; in a room, the right to create there.
     fn may_create(&self, target: &str, t: &str) -> bool {
-        let objects = self.k.objects.borrow();
-        let o = objects.get(target).unwrap_or_else(|| panic!("create@{t} asked at {target}"));
-        if t == DEADLINE && (part(o, TASK).is_none() || part(o, DEADLINE).is_some()) {
+        let k = self.k;
+        if k.world && k.is_room(target) {
+            return k.reads_room(self.who, target) && k.granted(self.who, "create", t, &[target.to_string()]);
+        }
+        let o = k.objects.borrow().get(target).cloned().unwrap_or_else(|| panic!("create@{t} asked at {target}"));
+        if t == DEADLINE && (part(&o, TASK).is_none() || part(&o, DEADLINE).is_some()) {
             return false;
         }
-        self.k.creators.contains(self.who)
+        if k.world {
+            return k.granted(self.who, "create", t, &k.rooms_of(target));
+        }
+        k.creators.contains(self.who)
     }
 
     fn me(&self) -> String {
@@ -854,4 +1335,234 @@ fn an_error_without_params_gets_them() {
     let e: Value = serde_json::from_str(&with_param(r#"{"error_id":"x"}"#.into(), "task", "t1")).unwrap();
     assert_eq!(e["params"], json!({ "task": "t1" }));
     assert_eq!(with_param("plain".into(), "task", "t1"), "plain");
+}
+
+// ---------- the kernel with rooms ----------
+
+fn placed(list: &[(&str, &str)]) -> Vec<(String, String)> {
+    list.iter().map(|(r, o)| (r.to_string(), o.to_string())).collect()
+}
+
+fn assign_op(task: &str, holder: &str) -> Value {
+    json!([{ "op": "link", "reference": "tasks:Task.assignees", "from": task, "to": holder }])
+}
+
+fn unassign_op(task: &str, holder: &str) -> Value {
+    json!([{ "op": "unlink", "id": task, "end": "assignees", "target": holder }])
+}
+
+fn rename_op(task: &str, subject: &str) -> Value {
+    json!([{ "op": "update", "id": task, "types": { TASK: { "subject": subject } } }])
+}
+
+#[test]
+fn assigning_places_the_task_in_the_holders_task_room() {
+    // A1
+    let k = world();
+    k.give_tray("h");
+    k.add_task("t", "r1", json!({ "status": "open" }), json!({}));
+    let h = k.who("h");
+    assert_eq!(err_id(h.get("t")), "object.not_found");
+    k.who("worker").order(&assign_op("t", "h")).unwrap();
+    assert_eq!(k.placements_of("t"), placed(&[("r1", ""), ("h-tasks", "rule:tasks:assigned")]));
+    // h reads and writes the task, and sees only the room it may read
+    assert_eq!(h.get("t").unwrap()["rooms"], json!(["h-tasks"]));
+    assert!(h.may("t", "write").unwrap());
+    h.order(&rename_op("t", "Mine now")).unwrap();
+    assert_eq!(k.attr("t", "subject"), "Mine now");
+}
+
+#[test]
+fn unassigning_takes_the_placement_back() {
+    // A3
+    let k = world();
+    k.give_tray("h");
+    k.add_task("t", "r1", json!({ "status": "open" }), json!({}));
+    let worker = k.who("worker");
+    worker.order(&assign_op("t", "h")).unwrap();
+    worker.order(&unassign_op("t", "h")).unwrap();
+    assert_eq!(k.placements_of("t"), placed(&[("r1", "")]));
+    assert_eq!(err_id(k.who("h").get("t")), "object.not_found");
+    assert!(!k.who("h").may("t", "write").unwrap());
+    // the tray and its rooms stay
+    assert!(part(&k.obj("h"), TRAY).is_some());
+    assert!(k.is_room("h-tasks") && k.is_room("h-watch"));
+}
+
+#[test]
+fn a_holder_without_a_tray_is_passed_over() {
+    // A5
+    let k = world();
+    k.add_task("t", "r1", json!({ "status": "open" }), json!({}));
+    k.who("worker").order(&assign_op("t", "h")).unwrap();
+    assert_eq!(k.refs("t", "assignees"), json!(["h"]));
+    assert_eq!(k.placements_of("t"), placed(&[("r1", "")]));
+    assert_eq!(err_id(k.who("h").get("t")), "object.not_found");
+}
+
+#[test]
+fn the_rights_of_the_whole_pass_to_its_parts() {
+    // A13 (rights only; where the part lies is left to the server test)
+    let k = world();
+    k.give_tray("h");
+    k.add_task("p", "r1", json!({ "status": "open" }), json!({ "assignees": ["h"] }));
+    k.add_task("u", "r2", json!({ "status": "open" }), json!({ "parent": ["p"] }));
+    let h = k.who("h");
+    assert!(h.get("u").is_ok());
+    assert!(h.may("u", "write").unwrap());
+    h.order(&rename_op("u", "Part")).unwrap();
+    assert_eq!(k.attr("u", "subject"), "Part");
+    assert_eq!(k.placements_of("u"), placed(&[("r2", "")]));
+}
+
+#[test]
+fn the_tray_is_seen_only_by_the_carrier() {
+    // A27 (as far as the test kernel goes; the profiles themselves follow with the module file)
+    let k = world();
+    k.give_tray("h");
+    k.give_tray("e");
+    for who in ["reader", "worker", "h", "e"] {
+        let v = k.who(who).get("h").unwrap();
+        assert!(part(&v, TRAY).is_none(), "{who}");
+        assert!(v["references"].get("taskRoom").is_none() && v["references"].get("watchRoom").is_none(), "{who}");
+    }
+    let v = k.who(CARRIER).get("h").unwrap();
+    assert!(part(&v, TRAY).is_some());
+    assert_eq!(v["references"]["taskRoom"], json!(["h-tasks"]));
+}
+
+#[test]
+fn the_deadline_facet_comes_with_the_task() {
+    // A28
+    let k = world();
+    k.give_tray("h");
+    k.add_task("t", "r1", json!({ "status": "open" }), json!({}));
+    k.objects.borrow_mut().get_mut("t").unwrap()["parts"].as_array_mut().unwrap().push(json!({ "type": DEADLINE, "attributes": { "direction": "against_us" } }));
+    k.who("worker").order(&assign_op("t", "h")).unwrap();
+    let h = k.who("h");
+    assert!(part(&h.get("t").unwrap(), DEADLINE).is_some());
+    assert!(h.may("t", "write@tasks:Deadline").unwrap());
+    h.order(&json!([{ "op": "update", "id": "t", "types": { DEADLINE: { "effect": "Penalty" } } }])).unwrap();
+    assert_eq!(part(&k.obj("t"), DEADLINE).unwrap()["effect"], "Penalty");
+}
+
+#[test]
+fn an_escalated_task_lies_in_both_rooms_of_the_target() {
+    // A29
+    let k = world();
+    k.give_tray("e");
+    k.add_task("t", "r1", json!({ "status": "open", "eligible": true }), json!({ "escalateTo": ["e"] }));
+    let e = k.who("e");
+    assert!(e.get("t").is_ok());
+    assert!(!e.may("t", "write").unwrap());
+    assert_eq!(err_id(e.order(&rename_op("t", "Not mine"))), "rights.denied");
+    let r = k.request(CARRIER, "escalate", &json!({})).unwrap();
+    assert_eq!(r, json!({ "escalated": ["t"], "skipped": [] }));
+    assert_eq!(k.placements_of("t"), placed(&[("r1", ""), ("e-watch", "rule:tasks:watched"), ("e-tasks", "rule:tasks:assigned")]));
+    assert!(e.may("t", "write").unwrap());
+}
+
+#[test]
+fn members_of_a_group_come_and_go_without_the_module() {
+    // A30
+    let k = world();
+    k.give_tray("g");
+    k.join("m", "g");
+    k.add_task("t", "r1", json!({ "status": "open" }), json!({ "assignees": ["g"] }));
+    assert!(k.who("m").may("t", "write").unwrap());
+    assert!(k.who("n").get("t").is_err());
+    let writes = k.writes();
+    k.join("n", "g");
+    k.leave("m", "g");
+    assert!(k.who("n").may("t", "write").unwrap());
+    k.who("n").order(&rename_op("t", "Ours")).unwrap();
+    assert!(k.who("m").get("t").is_err());
+    assert_eq!(k.writes(), writes + 1);
+}
+
+#[test]
+fn a_task_left_in_no_room_goes_to_the_fallback_room() {
+    // A39
+    let k = world();
+    k.give_tray("h");
+    k.add_task("t", "r1", json!({ "status": "open" }), json!({ "assignees": ["h"] }));
+    // the ordinary placement has ended; only the rule's is left
+    k.placements.borrow_mut().get_mut("t").unwrap().retain(|p| !p.1.is_empty());
+    assert_eq!(k.placements_of("t"), placed(&[("h-tasks", "rule:tasks:assigned")]));
+    k.who("worker").order(&unassign_op("t", "h")).unwrap();
+    assert_eq!(k.placements_of("t"), placed(&[(ROOM_TASKS, "fallback")]));
+    assert!(k.who("h").get("t").is_err());
+    assert!(k.who("reader").get("t").is_ok());
+}
+
+#[test]
+fn only_operations_that_name_the_carrier_may_impersonate_it() {
+    // A41 (escalate); migrate and repairTrays follow with their operations
+    let k = world();
+    let e = err(k.handle(CARRIER, declared("escalate")).carrier("system").map(|_| json!({})));
+    assert_eq!(e["error_id"], "module.impersonate_denied");
+    assert!(k.who("worker").carrier("system").is_err());
+    let marked = Ctx { op: "marked", impersonates: true, ..Ctx::default() };
+    let c = k.handle("worker", marked).carrier("system").unwrap();
+    assert_eq!(c.me(), CARRIER);
+    assert!(k.handle("worker", marked).carrier("other").is_err());
+}
+
+#[test]
+fn a_hook_only_operation_runs_only_as_a_hook() {
+    let k = world();
+    k.add_task("t", "r1", json!({ "status": "done" }), json!({}));
+    let e = err(k.request("worker", "onDone", &json!({ "id": "t" })));
+    assert_eq!(e["error_id"], "module.hook_only");
+    assert_eq!(e["status"], 400);
+    assert_eq!(k.writes(), 0);
+    assert_eq!(k.hook("worker", "onDone", &json!({ "id": "t" })).unwrap()["changed"], true);
+}
+
+#[test]
+fn place_needs_read() {
+    // the kernel's rule (A14), so that the test kernel does not let the module rely on less
+    let k = world();
+    k.assign("placer", "trays", ROOM_TRAYS);
+    k.give_tray("h");
+    k.add_task("t", "r1", json!({ "status": "open" }), json!({}));
+    let place = json!([{ "op": "place", "id": "t", "room": "h-tasks" }]);
+    assert_eq!(err_id(k.who("placer").order(&place)), "object.not_found");
+    assert_eq!(k.placements_of("t"), placed(&[("r1", "")]));
+    // the carrier reads the task and may place it there
+    k.who(CARRIER).order(&place).unwrap();
+    assert_eq!(k.placements_of("t"), placed(&[("r1", ""), ("h-tasks", "")]));
+}
+
+#[test]
+fn frozen_objects_and_locks_stop_writing() {
+    let mut k = world();
+    k.add_task("t", "r1", json!({ "status": "open", "eligible": true }), json!({}));
+    k.add_task("u", "r1", json!({ "status": "open", "eligible": true }), json!({}));
+    k.locks.borrow_mut().push(("t".into(), "m", "write"));
+    assert_eq!(err_id(k.who("worker").order(&rename_op("t", "x"))), "lock.held");
+    k.objects.borrow_mut().get_mut("u").unwrap()["frozen"] = json!(true);
+    assert_eq!(err_id(k.who("worker").order(&rename_op("u", "x"))), "object.frozen");
+    // a frozen object may still be placed
+    k.who(CARRIER).order(&json!([{ "op": "place", "id": "u", "room": "r2" }])).unwrap();
+    // the view does not show locks unless the kernel says so; then escalate skips the locked task
+    let r = k.request(CARRIER, "escalate", &json!({}));
+    assert_eq!(err(r)["params"]["task"], "t");
+    k.locks_visible = true;
+    let r = k.request(CARRIER, "escalate", &json!({})).unwrap();
+    assert_eq!(r["skipped"], json!([{ "id": "t", "reason": "locked" }, { "id": "u", "reason": "frozen" }]));
+}
+
+#[test]
+fn a_data_source_only_reads() {
+    let k = world();
+    k.add_task("t", "r1", json!({ "status": "open" }), json!({}));
+    let ds = Ctx { op: "source", data_source: true, ..Ctx::default() };
+    let h = k.handle("worker", ds);
+    assert!(h.get("t").is_ok());
+    assert_eq!(err(h.order(&rename_op("t", "x")))["error_id"], "module.read_only");
+    assert_eq!(err(h.generator(&json!({ "action": "remove", "id": "g0" })))["params"]["reason"], "data source");
+    assert!(h.generator(&json!({ "action": "list" })).is_ok());
+    assert_eq!(*k.write_attempts.borrow(), vec![("worker", "order"), ("worker", "generator")]);
+    assert_eq!(k.writes(), 0);
 }
