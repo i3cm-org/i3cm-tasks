@@ -593,39 +593,202 @@ pub fn tray_rooms(host: &dyn Host, params: &Value) -> Result<Value, String> {
     if readable.is_empty() {
         return Ok(json!({ "trayRooms": [] }));
     }
-    let failed = |_| internal("the tray rooms could not be determined");
-    let carrier = host.as_carrier("system").map_err(failed)?;
+    let carrier = host.as_carrier("system").map_err(|_| internal("the tray rooms could not be determined"))?;
     let carrier = ReadOnly(&*carrier);
-    let trays = carrier.module_rooms().map_err(failed)?[TRAYS_ROOM].as_str().map(String::from).ok_or_else(|| internal("the module has no room tasks-trays"))?;
-    // the module's room hangs directly below root; that tells which room is the top of the tree
-    let root = room_parent(&carrier.get(&trays).map_err(failed)?)?.ok_or_else(|| internal("the module's room shows no parent room"))?;
+    let tree = TrayTree::read(&carrier)?;
     let mut out: Vec<&str> = vec![];
     for id in readable {
-        if id == root || id == trays {
-            continue;
-        }
-        let mut view = carrier.get(id).map_err(failed)?;
-        let mut decided = false;
-        for _ in 0..TRAY_DEPTH {
-            match room_parent(&view)? {
-                Some(p) if p == trays => {
-                    out.push(id);
-                    decided = true;
-                    break;
-                }
-                Some(p) if p == root => {
-                    decided = true;
-                    break;
-                }
-                Some(p) => view = carrier.get(&p).map_err(failed)?,
-                None => return Err(internal("a room other than the top of the tree shows no parent room")),
-            }
-        }
-        if !decided {
+        if tree.is_tray_room(&carrier, id)? {
             out.push(id);
         }
     }
     Ok(json!({ "trayRooms": out }))
+}
+
+/// Where tray rooms lie, read as the carrier: the module's room `tasks-trays` and the top of the
+/// room tree it hangs below. Errors on the carrier's side are `tasks.internal` without details.
+struct TrayTree {
+    trays: String,
+    root: String,
+}
+
+impl TrayTree {
+    fn read(carrier: &dyn Host) -> Result<TrayTree, String> {
+        let failed = |_| internal("the tray rooms could not be determined");
+        let trays = carrier.module_rooms().map_err(failed)?[TRAYS_ROOM].as_str().map(String::from).ok_or_else(|| internal("the module has no room tasks-trays"))?;
+        // the module's room hangs directly below root; that tells which room is the top of the tree
+        let root = room_parent(&carrier.get(&trays).map_err(failed)?)?.ok_or_else(|| internal("the module's room shows no parent room"))?;
+        Ok(TrayTree { trays, root })
+    }
+
+    /// Whether a room lies in `tasks-trays` or below it, following at most `TRAY_DEPTH` parent
+    /// rooms; a room not decided by then counts as a tray room.
+    fn is_tray_room(&self, carrier: &dyn Host, id: &str) -> Result<bool, String> {
+        if id == self.root || id == self.trays {
+            return Ok(false);
+        }
+        let failed = |_| internal("the tray rooms could not be determined");
+        let mut view = carrier.get(id).map_err(failed)?;
+        for _ in 0..TRAY_DEPTH {
+            match room_parent(&view)? {
+                Some(p) if p == self.trays => return Ok(true),
+                Some(p) if p == self.root => return Ok(false),
+                Some(p) => view = carrier.get(&p).map_err(failed)?,
+                None => return Err(internal("a room other than the top of the tree shows no parent room")),
+            }
+        }
+        Ok(true)
+    }
+}
+
+/// Most levels of wholes `setParent` follows to find a cycle.
+pub const PARENT_CHAIN_MAX: usize = 64;
+/// Most subtasks `setParent` reads to tell how deep the moved tasks reach.
+pub const DEEPEST_READ_MAX: usize = 300;
+
+fn not_permitted() -> String {
+    error_with("tasks.not_permitted", 404, "the task cannot be placed under that parent", "You need write and delete on the task, write on its old and new parent, and the right to create tasks in every room of the new parent.", json!({}))
+}
+
+/// The wholes above a task, nearest first, read as the carrier; at most `PARENT_CHAIN_MAX`.
+fn parent_chain(carrier: &dyn Host, id: &str) -> Result<Vec<String>, String> {
+    let mut chain = vec![];
+    let mut cur = first_end(&carrier.get(id)?, "parent");
+    while let Some(p) = cur {
+        if chain.contains(&p) || chain.len() >= PARENT_CHAIN_MAX {
+            break;
+        }
+        cur = first_end(&carrier.get(&p)?, "parent");
+        chain.push(p);
+    }
+    Ok(chain)
+}
+
+/// How many levels of subtasks lie below a task, read as the carrier; `None` beyond
+/// `DEEPEST_READ_MAX` subtasks.
+fn levels_below(carrier: &dyn Host, id: &str) -> Result<Option<usize>, String> {
+    let mut read = 0;
+    let mut levels = 0;
+    let mut level = vec![id.to_string()];
+    loop {
+        let mut next = vec![];
+        for t in &level {
+            let mut over = false;
+            each_end(carrier, t, END_SUBTASKS, |sub| {
+                read += 1;
+                over = read > DEEPEST_READ_MAX;
+                next.push(sub);
+                Ok(!over)
+            })?;
+            if over {
+                return Ok(None);
+            }
+        }
+        if next.is_empty() {
+            return Ok(Some(levels));
+        }
+        levels += 1;
+        level = next;
+    }
+}
+
+/// `setParent {id, parent}` (acting as the carrier after checking the caller): hangs the task `id`
+/// under the task `parent`, or out of its whole with `parent: null`. The caller needs, in this
+/// order, write and delete on `id`, write on its present whole, write on the new whole and, in
+/// every room of the new whole that is no tray room, read and the right to create a task; each
+/// refusal is `tasks.not_permitted` (404), so nothing is revealed. Then a cycle is
+/// `tasks.parent_cycle` (422) and a frozen task among the three `tasks.frozen` (409). Answers
+/// `{id, parent, level, deepest, rightsInherited}`: `level` of `id` below the topmost task of its
+/// chain, `deepest` the level of the deepest subtask moved along (`null` beyond
+/// `DEEPEST_READ_MAX`), and `rightsInherited` false when that is deeper than `SUBTASK_DEPTH` or
+/// unknown: rights held only on the topmost task then miss the deepest subtasks.
+pub fn set_parent(host: &dyn Host, params: &Value) -> Result<Value, String> {
+    let bad = |reason: &str| error("tasks.bad_params", reason, "Call setParent with {\"id\": \"<task>\", \"parent\": \"<task>\" | null}.", json!({}));
+    let id = params["id"].as_str().ok_or_else(|| bad("parameter id (the task) is required"))?;
+    let parent = match params.get("parent") {
+        Some(Value::Null) => None,
+        Some(Value::String(p)) => Some(p.as_str()),
+        _ => return Err(bad("parameter parent (a task or null) is required")),
+    };
+    // 1. the task itself; until decided otherwise, only who may delete it passes that right on
+    if !host.may(id, "write")? || !host.may(id, "delete")? {
+        return Err(not_permitted());
+    }
+    let carrier = host.as_carrier("system")?;
+    let carrier = &*carrier;
+    let view = carrier.get(id)?;
+    task_of(&view, id)?;
+    let old = first_end(&view, "parent");
+    // 2. the present whole
+    if let Some(a) = &old
+        && !host.may(a, "write")?
+    {
+        return Err(not_permitted());
+    }
+    // 3. the new whole and each of its rooms that is no tray room
+    let mut chain = vec![];
+    let mut pview = Value::Null;
+    if let Some(p) = parent {
+        if !host.may(p, "write")? {
+            return Err(not_permitted());
+        }
+        pview = carrier.get(p)?;
+        task_of(&pview, p)?;
+        let mine = host.get(p)?;
+        match view_rooms(&pview) {
+            Some(rooms) => {
+                let seen = view_rooms(&mine).unwrap_or_default();
+                let tree = TrayTree::read(carrier)?;
+                for room in rooms {
+                    if tree.is_tray_room(carrier, &room)? {
+                        continue;
+                    }
+                    if !seen.contains(&room) || !host.may_create(&room, TASK) {
+                        return Err(not_permitted());
+                    }
+                }
+            }
+            // an older kernel names one room
+            None => {
+                if let Some(room) = pview["room"].as_str()
+                    && (mine["room"].as_str() != Some(room) || !host.may_create(room, TASK))
+                {
+                    return Err(not_permitted());
+                }
+            }
+        }
+        // 4. no cycle
+        chain = parent_chain(carrier, p)?;
+        if p == id || chain.iter().any(|c| c == id) {
+            return Err(error_with("tasks.parent_cycle", 422, "a task cannot be placed below itself", "Choose a parent that is not the task or one of its subtasks.", json!({ "id": id, "parent": p })));
+        }
+    }
+    // 5. frozen tasks take no change of their ends
+    let old_view = match &old {
+        Some(a) => carrier.get(a)?,
+        None => Value::Null,
+    };
+    for (x, v) in [(Some(id), &view), (old.as_deref(), &old_view), (parent, &pview)] {
+        if let Some(x) = x
+            && is_frozen(v)
+        {
+            let shown = if host.may(x, "read")? { json!({ "id": x }) } else { json!({}) };
+            return Err(error_with("tasks.frozen", 409, "a frozen task cannot be moved, nor can a frozen whole take or give up parts", "Choose tasks that are not frozen.", shown));
+        }
+    }
+    let mut ops = vec![];
+    if old.is_some() {
+        ops.push(json!({ "op": "unlink", "id": id, "end": "parent" }));
+    }
+    if let Some(p) = parent {
+        ops.push(json!({ "op": "link", "reference": "tasks:Task.parent", "from": id, "to": p }));
+    }
+    if !ops.is_empty() {
+        carrier.order(&Value::Array(ops))?;
+    }
+    let level = if parent.is_some() { chain.len() + 1 } else { 0 };
+    let deepest = levels_below(carrier, id)?.map(|below| level + below);
+    Ok(json!({ "id": id, "parent": parent, "level": level, "deepest": deepest, "rightsInherited": deepest.is_some_and(|d| d <= SUBTASK_DEPTH) }))
 }
 
 /// May the identity create the next occurrence of the series at once? A deadline facet is created

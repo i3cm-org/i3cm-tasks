@@ -102,6 +102,7 @@ impl Guest for Tasks {
             "ensureTray" => tasks_logic::ensure_tray_hook(&host, &params),
             "migrate" => tasks_logic::migrate(&host, &params),
             "repairTrays" => tasks_logic::repair_trays(&host),
+            "setParent" => tasks_logic::set_parent(&host, &params),
             other => Err(tasks_logic::error_with("tasks.unknown_operation", 404, "no such operation", "See the operations in the module's README.", json!({ "op": other }))),
         };
         out.map(|v| v.to_string())

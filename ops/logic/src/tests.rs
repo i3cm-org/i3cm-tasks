@@ -40,7 +40,7 @@ struct Ctx {
     data_source: bool,
 }
 
-const OPS: [Ctx; 12] = [
+const OPS: [Ctx; 13] = [
     Ctx { op: "complete", hook_only: false, impersonates: false, data_source: false },
     Ctx { op: "advance", hook_only: false, impersonates: false, data_source: false },
     Ctx { op: "adoptSeries", hook_only: false, impersonates: false, data_source: false },
@@ -53,6 +53,7 @@ const OPS: [Ctx; 12] = [
     Ctx { op: "ensureTray", hook_only: true, impersonates: true, data_source: false },
     Ctx { op: "migrate", hook_only: true, impersonates: false, data_source: false },
     Ctx { op: "repairTrays", hook_only: false, impersonates: false, data_source: false },
+    Ctx { op: "setParent", hook_only: false, impersonates: true, data_source: false },
 ];
 
 fn declared(op: &str) -> Ctx {
@@ -578,6 +579,7 @@ fn dispatch(h: &As, op: &str, params: &Value) -> Result<Value, String> {
         "ensureTray" => ensure_tray_hook(h, params),
         "migrate" => migrate(h, params),
         "repairTrays" => repair_trays(h),
+        "setParent" => set_parent(h, params),
         other => panic!("no dispatch for {other}"),
     }
 }
@@ -3152,4 +3154,161 @@ fn teardown_passes_over_an_oversized_holder() {
     let r = k.atomic(|| repair_trays_with(&c, &Repair { eligible: &none, teardown: true })).unwrap();
     assert_eq!((r["removed"].clone(), r["oversized"].clone()), (json!(1), json!(["e"])));
     assert!(part(&k.obj("h"), TRAY).is_none() && part(&k.obj("e"), TRAY).is_some());
+}
+
+// ---------- setParent ----------
+
+fn set_parent_as(k: &Kernel, who: &'static str, id: &str, parent: Value) -> Result<Value, String> {
+    k.request(who, "setParent", &json!({ "id": id, "parent": parent }))
+}
+
+#[test]
+fn a_worker_hangs_a_task_under_another() {
+    let k = world();
+    put_task(&k, "p", "r1", json!({}));
+    put_task(&k, "t", "r2", json!({}));
+    k.apply_rules();
+    let r = set_parent_as(&k, "worker", "t", json!("p")).unwrap();
+    assert_eq!(r, json!({ "id": "t", "parent": "p", "level": 1, "deepest": 1, "rightsInherited": true }));
+    assert_eq!(k.refs("t", "parent"), json!(["p"]));
+    assert!(k.placements_of("t").contains(&("r1".to_string(), "whole".to_string())));
+    // written by the carrier
+    assert_eq!(carrier_orders(&k).len(), 1);
+    // and out again
+    let r = set_parent_as(&k, "worker", "t", Value::Null).unwrap();
+    assert_eq!((r["parent"].clone(), r["level"].clone()), (Value::Null, json!(0)));
+    assert_eq!(k.refs("t", "parent"), json!([]));
+    assert_eq!(err_id(set_parent_as(&k, "worker", "t", json!(1))), "tasks.bad_params");
+}
+
+#[test]
+fn set_parent_needs_the_task_readable() {
+    // h writes p (assigned) but cannot read t
+    let k = world();
+    k.give_tray("h");
+    put_task(&k, "p", "r1", json!({ "assignees": ["h"] }));
+    put_task(&k, "t", "r2", json!({}));
+    k.apply_rules();
+    let e = err(set_parent_as(&k, "h", "t", json!("p")));
+    assert_eq!((e["error_id"].clone(), e["status"].clone()), (json!("tasks.not_permitted"), json!(404)));
+    assert!(carrier_orders(&k).is_empty());
+}
+
+#[test]
+fn set_parent_needs_every_room_of_the_parent() {
+    let k = world();
+    put_task(&k, "p", "r1", json!({}));
+    k.placements.borrow_mut().get_mut("p").unwrap().push(("r2".to_string(), String::new()));
+    put_task(&k, "t", "r1", json!({}));
+    k.apply_rules();
+    // w3 works in r1 only and does not read r2
+    k.assign("w3", "worker", "r1");
+    assert_eq!(err_id(set_parent_as(&k, "w3", "t", json!("p"))), "tasks.not_permitted");
+    // w4 reads r2 but may not create tasks there
+    k.assign("w4", "worker", "r1");
+    k.assign("w4", "reader", "r2");
+    assert_eq!(err_id(set_parent_as(&k, "w4", "t", json!("p"))), "tasks.not_permitted");
+    assert_eq!(k.refs("t", "parent"), json!([]));
+    // a worker over both succeeds
+    set_parent_as(&k, "worker", "t", json!("p")).unwrap();
+}
+
+#[test]
+fn set_parent_refuses_cycles() {
+    let k = world();
+    put_task(&k, "p", "r1", json!({}));
+    put_task(&k, "u", "r1", json!({ "parent": ["p"] }));
+    k.apply_rules();
+    let e = err(set_parent_as(&k, "worker", "p", json!("u")));
+    assert_eq!((e["error_id"].clone(), e["status"].clone()), (json!("tasks.parent_cycle"), json!(422)));
+    assert_eq!(err_id(set_parent_as(&k, "worker", "p", json!("p"))), "tasks.parent_cycle");
+}
+
+#[test]
+fn set_parent_needs_write_on_the_old_whole() {
+    let k = world();
+    put_task(&k, "a", "r2", json!({}));
+    put_task(&k, "t", "r1", json!({ "parent": ["a"] }));
+    put_task(&k, "p", "r1", json!({}));
+    k.apply_rules();
+    k.assign("w3", "worker", "r1");
+    assert_eq!(err_id(set_parent_as(&k, "w3", "t", json!("p"))), "tasks.not_permitted");
+    assert_eq!(err_id(set_parent_as(&k, "w3", "t", Value::Null)), "tasks.not_permitted");
+    assert_eq!(k.refs("t", "parent"), json!(["a"]));
+}
+
+#[test]
+fn set_parent_leaves_frozen_tasks_alone() {
+    for frozen in ["t", "a", "p"] {
+        let k = world();
+        put_task(&k, "a", "r1", json!({}));
+        put_task(&k, "t", "r1", json!({ "parent": ["a"] }));
+        put_task(&k, "p", "r1", json!({}));
+        k.apply_rules();
+        k.freeze(frozen);
+        let e = err(set_parent_as(&k, "worker", "t", json!("p")));
+        assert_eq!((e["error_id"].clone(), e["status"].clone(), e["params"]["id"].clone()), (json!("tasks.frozen"), json!(409), json!(frozen)));
+        assert_eq!(k.refs("t", "parent"), json!(["a"]));
+    }
+}
+
+#[test]
+fn a_tray_room_of_the_parent_does_not_count() {
+    for shape in [false, true] {
+        let mut k = world();
+        k.rooms_shape = shape;
+        k.give_tray("h");
+        put_task(&k, "p", "r1", json!({ "assignees": ["h"] }));
+        put_task(&k, "t", "r1", json!({}));
+        k.apply_rules();
+        assert!(k.rooms_of("p").contains(&"h-tasks".to_string()));
+        // w3 works in r1 only: it neither reads h's task room nor may create there
+        k.assign("w3", "worker", "r1");
+        set_parent_as(&k, "w3", "t", json!("p")).unwrap();
+        assert_eq!(k.refs("t", "parent"), json!(["p"]), "rooms shape {shape}");
+    }
+}
+
+#[test]
+fn set_parent_tells_how_deep_the_moved_tasks_reach() {
+    let k = world();
+    k.give_tray("h");
+    put_task(&k, "p", "r1", json!({ "assignees": ["h"] }));
+    put_task(&k, "u1", "r1", json!({ "parent": ["p"] }));
+    put_task(&k, "u2", "r1", json!({ "parent": ["u1"] }));
+    put_task(&k, "u3", "r1", json!({ "parent": ["u2"] }));
+    put_task(&k, "u4", "r2", json!({}));
+    put_task(&k, "u5", "r2", json!({ "parent": ["u4"] }));
+    k.apply_rules();
+    let r = set_parent_as(&k, "worker", "u4", json!("u3")).unwrap();
+    assert_eq!(r, json!({ "id": "u4", "parent": "u3", "level": 4, "deepest": 5, "rightsInherited": false }));
+    // h, assigned only to p, reads the fourth level, not the fifth
+    assert!(k.who("h").get("u4").is_ok());
+    assert!(k.who("h").get("u5").is_err());
+
+    // beyond the read limit the depth is unknown
+    let k = world();
+    put_task(&k, "p", "r1", json!({}));
+    put_task(&k, "t", "r1", json!({}));
+    put_subtasks(&k, "t", DEEPEST_READ_MAX + 1);
+    k.apply_rules();
+    let r = set_parent_as(&k, "worker", "t", json!("p")).unwrap();
+    assert_eq!((r["deepest"].clone(), r["rightsInherited"].clone()), (Value::Null, json!(false)));
+}
+
+#[test]
+fn only_who_may_delete_the_task_passes_that_on() {
+    let k = world();
+    k.give_tray("h");
+    put_task(&k, "t", "r1", json!({ "assignees": ["h"] }));
+    put_task(&k, "p", "r2", json!({ "assignees": ["h"] }));
+    k.apply_rules();
+    // h writes t and p but may not delete t
+    assert_eq!(err_id(set_parent_as(&k, "h", "t", json!("p"))), "tasks.not_permitted");
+    assert_eq!(k.refs("t", "parent"), json!([]));
+    // a worker may; afterwards whoever may delete p may delete t
+    k.assign("w5", "worker", "r2");
+    assert!(!k.who("w5").may("t", "delete").unwrap());
+    set_parent_as(&k, "worker", "t", json!("p")).unwrap();
+    assert!(k.who("w5").may("t", "delete").unwrap());
 }
