@@ -79,6 +79,10 @@ impl Host for Kernel<'_> {
     fn module_rooms(&self) -> Result<Value, String> {
         parse(self.conn().rooms())
     }
+
+    fn room_children(&self, room: &str, limit: u32, cursor: &str) -> Result<Value, String> {
+        parse(self.conn().room_children(room, limit, cursor))
+    }
 }
 
 impl Guest for Tasks {
@@ -96,6 +100,8 @@ impl Guest for Tasks {
             "checkRule" => tasks_logic::check_rule(&host, &params),
             "trayRooms" => tasks_logic::tray_rooms(&host, &params),
             "ensureTray" => tasks_logic::ensure_tray_hook(&host, &params),
+            "migrate" => tasks_logic::migrate(&host, &params),
+            "repairTrays" => tasks_logic::repair_trays(&host),
             other => Err(tasks_logic::error_with("tasks.unknown_operation", 404, "no such operation", "See the operations in the module's README.", json!({ "op": other }))),
         };
         out.map(|v| v.to_string())
