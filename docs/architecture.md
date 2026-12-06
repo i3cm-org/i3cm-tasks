@@ -164,3 +164,10 @@ Several points are open, among them who may grant access by assigning, frozen ta
 the next occurrence; see the
 [open questions of 0010](decisions/0010-assignee-access-through-trays.md#open-questions). Types, views
 and the calendar stay as described here.
+
+### Planned: full-text search through the kernel
+
+The module has no search of its own: views filter on attributes, the calendar reads by date. Kernel
+0.12 is planned to bring a full-text index over the texts and explicit attributes of all objects,
+with rights checked per hit. Tasks will then be found by subject and description through that
+kernel search; the module plans no index or search endpoint of its own.
