@@ -53,7 +53,7 @@ pub const CARRIER: &str = "base:Carrier";
 /// The trays of a holder, attached to it.
 pub const TRAY: &str = "tasks:Tray";
 /// The required attribute of a tray: when it was attached.
-pub const TRAY_SINCE: &str = "since";
+pub const TRAY_SINCE: &str = "traySince";
 
 /// What the operations need from the kernel. Every call is checked against the rights of the
 /// handle's identity.
@@ -433,7 +433,7 @@ pub fn eligible(_holder: &Value) -> bool {
 }
 
 /// The order that gives `holder` its tray: two rooms `tasks` and `watch` in the module's room
-/// `tasks-trays`, the tray attached to the holder (with `since` set to `now`) and both room ends
+/// `tasks-trays`, the tray attached to the holder (with `traySince` set to `now`) and both room ends
 /// linked, and per room an assignment (`profileRooms: false`) of `tasks:assignee` at the task room
 /// and `tasks:escalation` at the watch room to the holder. The only place that knows the form of
 /// these operations.
