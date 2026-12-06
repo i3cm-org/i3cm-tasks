@@ -19,7 +19,6 @@ const ROOT: &str = "root";
 const ROOM_TASKS: &str = "room-tasks";
 const ROOM_TRAYS: &str = "room-trays";
 const CARRIER: &str = "tasks:system";
-const ROOM: &str = "base:Room";
 const HOLDER: &str = "base:Carrier";
 const GROUP: &str = "base:Group";
 const TRAY: &str = "tasks:Tray";
@@ -1687,12 +1686,12 @@ fn without_another_room_the_next_occurrence_goes_to_the_modules_room() {
 #[test]
 fn rooms_the_identity_may_not_create_in_are_not_asked_about() {
     let k = series_in_rooms();
-    // a creator only in r2 sees the template's rooms but may create in neither
+    // a creator only in r2 sees the template's rooms but may create in neither, nor in `tasks`
     k.assign("w2", "reader", ROOT);
     k.assign("w2", "worker", "r2");
     let h = k.handle("w2", declared("advance"));
     let s = load_series(&h, "t1").unwrap().unwrap();
-    assert_eq!(next_room(&h, &s.cview).unwrap(), Some(TASKS_ROOM.to_string()));
+    assert_eq!(err(next_room(&h, &s.cview).map(|r| json!(r)))["error_id"], "tasks.no_room");
     assert!(k.data_calls.borrow().is_empty());
 }
 
@@ -1732,7 +1731,9 @@ fn the_read_only_handle_never_reaches_the_kernel_with_a_write() {
     assert_eq!(err_id(ro.order(&rename_op("t1", "x"))), "tasks.read_only");
     assert_eq!(err_id(ro.generator(&json!({ "action": "remove", "id": "g0" }))), "tasks.read_only");
     assert!(ro.as_carrier("system").is_err());
+    assert_eq!(err_id(ro.call_data(TRAY_ROOMS_OP, &json!({ "rooms": [] }))), "tasks.read_only");
     assert!(k.write_attempts.borrow().is_empty());
+    assert!(k.data_calls.borrow().is_empty());
     // without the wrapper the test kernel refuses, as the kernel does for a data source
     assert_eq!(err_id(carrier.order(&rename_op("t1", "x"))), "module.read_only");
     assert_eq!(*k.write_attempts.borrow(), vec![(CARRIER, "order")]);
@@ -1836,4 +1837,136 @@ fn attaching_a_tray_by_order_places_the_holders_tasks() {
     assert_eq!(e["error_id"], "type.already_attached");
     assert_eq!(e["status"], 409);
     assert_eq!(err_id(k.order_as(CARRIER, &json!([{ "op": "move", "id": "t", "room": "r2" }]))), "order.bad_op");
+}
+
+/// A handle that answers `call_data` with a fixed value and passes everything else on.
+struct Answering<'a> {
+    inner: As<'a>,
+    answer: Value,
+}
+
+impl Host for Answering<'_> {
+    fn get(&self, id: &str) -> Result<Value, String> {
+        self.inner.get(id)
+    }
+    fn query(&self, t: &str, filter: &Value) -> Result<Value, String> {
+        self.inner.query(t, filter)
+    }
+    fn ends(&self, id: &str, end: &str, offset: u32, limit: u32) -> Result<Vec<String>, String> {
+        self.inner.ends(id, end, offset, limit)
+    }
+    fn order(&self, ops: &Value) -> Result<Value, String> {
+        self.inner.order(ops)
+    }
+    fn generator(&self, request: &Value) -> Result<Value, String> {
+        self.inner.generator(request)
+    }
+    fn may(&self, id: &str, art: &str) -> Result<bool, String> {
+        self.inner.may(id, art)
+    }
+    fn may_create(&self, target: &str, t: &str) -> bool {
+        self.inner.may_create(target, t)
+    }
+    fn me(&self) -> String {
+        self.inner.me()
+    }
+    fn now(&self) -> DateTime<Utc> {
+        self.inner.now()
+    }
+    fn as_carrier(&self, name: &str) -> Result<Box<dyn Host + '_>, String> {
+        self.inner.as_carrier(name)
+    }
+    fn call_data(&self, _op: &str, _params: &Value) -> Result<Value, String> {
+        Ok(self.answer.clone())
+    }
+    fn module_rooms(&self) -> Result<Value, String> {
+        self.inner.module_rooms()
+    }
+}
+
+#[test]
+fn a_doubtful_answer_of_tray_rooms_is_an_error_not_a_room() {
+    let k = series_in_rooms();
+    let view = json!({ "rooms": ["h-tasks", "r1"] });
+    for answer in [json!({}), json!({ "trayRooms": "h-tasks" }), json!({ "trayRooms": ["h-tasks", "r9"] }), json!({ "trayRooms": [1] })] {
+        let h = Answering { inner: k.handle("worker", declared("complete")), answer: answer.clone() };
+        assert_eq!(err(next_room(&h, &view).map(|r| json!(r)))["error_id"], "tasks.internal", "{answer}");
+    }
+    let h = Answering { inner: k.handle("worker", declared("complete")), answer: json!({ "trayRooms": ["h-tasks"] }) };
+    assert_eq!(next_room(&h, &view).unwrap(), Some("r1".to_string()));
+}
+
+#[test]
+fn rooms_may_come_as_objects() {
+    let k = series_in_rooms();
+    let h = k.handle("worker", declared("complete"));
+    assert_eq!(next_room(&h, &json!({ "rooms": [{ "id": "h-tasks" }, { "id": "r1" }] })).unwrap(), Some("r1".to_string()));
+}
+
+#[test]
+fn a_free_room_found_only_in_the_second_chunk() {
+    let k = series_in_rooms();
+    // 50 tray rooms sort before the ordinary room r1
+    for i in 0..50 {
+        let id = format!("a{i:02}");
+        k.add_room(&id, "tasks", Some(ROOM_TRAYS));
+        k.placements.borrow_mut().get_mut("t1").unwrap().push((id, String::new()));
+    }
+    k.request("worker", "complete", &json!({ "id": "t1" })).unwrap();
+    assert_eq!(k.placements_of("new-1"), placed(&[("r1", ""), ("h-tasks", "rule:tasks:assigned")]));
+    assert_eq!(k.data_calls.borrow().len(), 2);
+}
+
+#[test]
+fn an_actor_assigned_only_below_root_sees_only_its_room() {
+    let k = series_in_rooms();
+    k.assign("w3", "worker", "r1");
+    let h = k.handle("w3", declared("advance"));
+    let view = h.get("t1").unwrap();
+    assert_eq!(view["rooms"], json!(["r1"]));
+    assert_eq!(next_room(&h, &view).unwrap(), Some("r1".to_string()));
+    assert_eq!(*k.data_calls.borrow(), vec![("w3", TRAY_ROOMS_OP.to_string())]);
+}
+
+#[test]
+fn the_holder_sees_its_tray_room_but_creates_nothing_there() {
+    let k = series_in_rooms();
+    let h = k.handle("h", declared("advance"));
+    let view = h.get("t1").unwrap();
+    assert_eq!(view["rooms"], json!(["h-tasks"]));
+    assert_eq!(err(next_room(&h, &view).map(|r| json!(r)))["error_id"], "tasks.no_room");
+    assert!(k.data_calls.borrow().is_empty());
+}
+
+#[test]
+fn without_a_room_completing_leaves_the_successor_pending_and_advance_names_it() {
+    let k = series_in_rooms();
+    // the owner of the new generator may create tasks only below tasks-trays
+    k.assign("w5", "reader", ROOT);
+    k.assign("w5", "worker", ROOM_TRAYS);
+    k.request("w5", "adoptSeries", &json!({ "id": "t1" })).unwrap();
+    let r = k.request("w5", "complete", &json!({ "id": "t1" })).unwrap();
+    assert_eq!(r, json!({ "id": "t1", "changed": true, "next": null, "pending": true }));
+    assert_eq!(k.attr("t1", "status"), "done");
+    let e = err(k.request("w5", "advance", &json!({ "series": "t1" })));
+    assert_eq!(e["error_id"], "tasks.no_room");
+    assert_eq!(e["status"], 422);
+    assert!(k.occurrences("t1").is_empty());
+}
+
+#[test]
+fn tray_rooms_follows_parent_rooms_and_reveals_nothing_unreadable() {
+    let k = series_in_rooms();
+    k.give_tray("e");
+    // a room below a tray room is a tray room too
+    k.add_room("h-sub", "sub", Some("h-tasks"));
+    let r = k.request("worker", "trayRooms", &json!({ "rooms": ["h-sub", "r1"] })).unwrap();
+    assert_eq!(r, json!({ "trayRooms": ["h-sub"] }));
+    // h asks about another holder's watch room: it cannot read it, so nothing is said
+    assert_eq!(k.request("h", "trayRooms", &json!({ "rooms": ["e-watch"] })).unwrap(), json!({ "trayRooms": [] }));
+    assert_eq!(k.request("h", "trayRooms", &json!({ "rooms": [] })).unwrap(), json!({ "trayRooms": [] }));
+    // an object that is no room ends with a neutral error
+    let e = err(k.request("worker", "trayRooms", &json!({ "rooms": ["t1"] })));
+    assert_eq!(e["error_id"], "tasks.internal");
+    assert_eq!(e["params"], json!({}));
 }

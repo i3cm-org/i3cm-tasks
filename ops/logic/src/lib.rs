@@ -44,6 +44,8 @@ pub const TRAYS_ROOM: &str = "tasks-trays";
 pub const TRAY_ROOMS_OP: &str = "tasks:trayRooms";
 /// Most rooms one call of `trayRooms` takes.
 pub const TRAY_ROOMS_MAX: usize = 50;
+/// The kernel's type of rooms.
+pub const ROOM: &str = "base:Room";
 
 /// What the operations need from the kernel. Every call is checked against the rights of the
 /// handle's identity.
@@ -79,8 +81,8 @@ pub trait Host {
     fn module_rooms(&self) -> Result<Value, String>;
 }
 
-/// A handle that only reads: writing through it (`order`, `generator`) and acting as another
-/// identity fail before they reach the kernel. Wraps the carrier in the data source `trayRooms`,
+/// A handle that only reads: writing through it (`order`, `generator`), calling other code
+/// (`call_data`) and acting as another identity fail before they reach the kernel. Wraps the carrier in the data source `trayRooms`,
 /// besides the kernel, which keeps every data source read only anyway.
 struct ReadOnly<'a>(&'a dyn Host);
 
@@ -119,8 +121,8 @@ impl Host for ReadOnly<'_> {
     fn as_carrier(&self, _name: &str) -> Result<Box<dyn Host + '_>, String> {
         Err(read_only_error("impersonate"))
     }
-    fn call_data(&self, op: &str, params: &Value) -> Result<Value, String> {
-        self.0.call_data(op, params)
+    fn call_data(&self, _op: &str, _params: &Value) -> Result<Value, String> {
+        Err(read_only_error("call-data"))
     }
     fn module_rooms(&self) -> Result<Value, String> {
         self.0.module_rooms()
@@ -324,38 +326,73 @@ fn create_next(host: &dyn Host, s: &Series) -> Result<Value, String> {
     Ok(json!({ "next": next, "due": stamp(next_due) }))
 }
 
+/// The rooms a view lists that the identity can read (`rooms`, as IDs or `{id}` objects), if it
+/// lists them at all; older kernels name a single `room` instead.
+fn view_rooms(view: &Value) -> Option<Vec<String>> {
+    let rooms = view["rooms"].as_array()?;
+    Some(rooms.iter().filter_map(|r| r.as_str().or_else(|| r["id"].as_str())).map(String::from).collect())
+}
+
+/// The parent room of a room's view.
+fn room_parent(view: &Value) -> Option<String> {
+    first_end(view, "parent")
+}
+
+fn internal(description: &str) -> String {
+    error_with("tasks.internal", 400, description, "Report this to the operator.", json!({}))
+}
+
+fn no_room() -> String {
+    error_with(
+        "tasks.no_room",
+        422,
+        "there is no room the next occurrence may be created in",
+        "Let someone who may create tasks in an ordinary room of the series, or in the module's room tasks, run it.",
+        json!({}),
+    )
+}
+
 /// The room of the next occurrence. A view with `rooms` lists every room the completed occurrence
 /// lies in that the identity can read: of those where it may create a task, tray rooms are struck
 /// (a task created there would keep an ordinary placement after the assignment ends), and the first
-/// remaining one by ID is taken, else the module's room `tasks`. The identity cannot tell tray rooms
-/// itself, so the data source `trayRooms` is asked, and only when the view has `rooms`. A view with
-/// a single `room` (older kernels) keeps that room.
+/// remaining one by ID is taken, else the module's room `tasks` if the identity may create a task
+/// there, else `tasks.no_room`. The identity cannot tell tray rooms itself, so the data source
+/// `trayRooms` is asked, and only when the view has `rooms`; any doubt about its answer is an
+/// error, never a guessed room. A view with a single `room` (older kernels) keeps that room.
 fn next_room(host: &dyn Host, view: &Value) -> Result<Option<String>, String> {
-    let Some(rooms) = view["rooms"].as_array() else {
+    let Some(rooms) = view_rooms(view) else {
         return Ok(view["room"].as_str().map(String::from));
     };
-    let mut candidates: Vec<String> = rooms
-        .iter()
-        .filter_map(|r| r.as_str().or_else(|| r["id"].as_str()))
-        .filter(|r| host.may_create(r, TASK))
-        .map(String::from)
-        .collect();
+    let mut candidates: Vec<String> = rooms.into_iter().filter(|r| host.may_create(r, TASK)).collect();
     candidates.sort();
     candidates.dedup();
     for chunk in candidates.chunks(TRAY_ROOMS_MAX) {
         let out = host.call_data(TRAY_ROOMS_OP, &json!({ "rooms": chunk }))?;
-        let trays: Vec<&str> = out["trayRooms"].as_array().into_iter().flatten().filter_map(Value::as_str).collect();
+        let list = out["trayRooms"].as_array().ok_or_else(|| internal("trayRooms gave no list"))?;
+        let mut trays: Vec<&str> = vec![];
+        for t in list {
+            let t = t.as_str().filter(|t| chunk.iter().any(|c| c == t)).ok_or_else(|| internal("trayRooms named a room it was not asked about"))?;
+            trays.push(t);
+        }
         if let Some(room) = chunk.iter().find(|r| !trays.contains(&r.as_str())) {
             return Ok(Some(room.clone()));
         }
     }
-    Ok(Some(TASKS_ROOM.to_string()))
+    let tasks_room = host.module_rooms()?[TASKS_ROOM].as_str().map(String::from);
+    match tasks_room {
+        Some(room) if host.may_create(&room, TASK) => Ok(Some(room)),
+        _ => Err(no_room()),
+    }
 }
 
+/// Levels of parent rooms `trayRooms` follows to find `tasks-trays`.
+const TRAY_DEPTH: usize = 8;
+
 /// Data source `trayRooms {rooms}` (acting as the carrier, read only): which of the given rooms
-/// (at most `TRAY_ROOMS_MAX`) are tray rooms, that is lie directly in the module's room
-/// `tasks-trays`. Answers `{trayRooms: [id, …]}` with IDs from the input only; rooms the carrier
-/// cannot see are none. Reveals nothing else about the rooms.
+/// (at most `TRAY_ROOMS_MAX`) are tray rooms, that is lie in the module's room `tasks-trays` or in a
+/// room below it. Only rooms the caller can read are looked at, so the answer tells nothing about
+/// others. Answers `{trayRooms: [id, …]}` with IDs from the input only. Whatever goes wrong on the
+/// carrier's side is reported as `tasks.internal`, without details.
 pub fn tray_rooms(host: &dyn Host, params: &Value) -> Result<Value, String> {
     let bad = |reason: &str| error("tasks.bad_params", reason, "Call trayRooms with {\"rooms\": [\"<room>\", …]}, at most 50 IDs.", json!({ "max": TRAY_ROOMS_MAX }));
     let rooms = params["rooms"].as_array().ok_or_else(|| bad("parameter rooms (a list of room IDs) is required"))?;
@@ -363,21 +400,35 @@ pub fn tray_rooms(host: &dyn Host, params: &Value) -> Result<Value, String> {
         return Err(bad("too many rooms"));
     }
     let ids: Vec<&str> = rooms.iter().map(Value::as_str).collect::<Option<_>>().ok_or_else(|| bad("rooms must be IDs"))?;
-    let carrier = host.as_carrier("system")?;
-    let carrier = ReadOnly(&*carrier);
-    let mut out: Vec<&str> = vec![];
-    let Some(trays) = carrier.module_rooms()?[TRAYS_ROOM].as_str().map(String::from) else {
-        return Ok(json!({ "trayRooms": out }));
-    };
+    let mut readable: Vec<&str> = vec![];
     for id in ids {
-        if out.contains(&id) {
-            continue;
+        if !readable.contains(&id) && host.may(id, "read")? {
+            readable.push(id);
         }
-        match carrier.get(id) {
-            Ok(view) if first_end(&view, "parent").as_deref() == Some(trays.as_str()) => out.push(id),
-            Ok(_) => {}
-            Err(e) if e.contains("\"object.not_found\"") => {}
-            Err(e) => return Err(e),
+    }
+    if readable.is_empty() {
+        return Ok(json!({ "trayRooms": [] }));
+    }
+    let failed = |_| internal("the tray rooms could not be determined");
+    let carrier = host.as_carrier("system").map_err(failed)?;
+    let carrier = ReadOnly(&*carrier);
+    let Some(trays) = carrier.module_rooms().map_err(failed)?[TRAYS_ROOM].as_str().map(String::from) else {
+        return Ok(json!({ "trayRooms": [] }));
+    };
+    let mut out: Vec<&str> = vec![];
+    for id in readable {
+        let mut view = carrier.get(id).map_err(failed)?;
+        for _ in 0..TRAY_DEPTH {
+            match room_parent(&view) {
+                Some(p) if p == trays => {
+                    out.push(id);
+                    break;
+                }
+                Some(p) => view = carrier.get(&p).map_err(failed)?,
+                // the top of the room tree; anything else without a parent is no room
+                None if part(&view, ROOM).is_some() => break,
+                None => return Err(internal("a room without a parent room")),
+            }
         }
     }
     Ok(json!({ "trayRooms": out }))
@@ -404,9 +455,18 @@ fn after_done(host: &dyn Host, view: &Value, id: &str) -> Result<Value, String> 
         return Ok(json!({ "next": null }));
     }
     if host.me() == owner && may_create_next(host, &s) {
-        return create_next(host, &s);
+        return or_pending(create_next(host, &s));
     }
     Ok(json!({ "next": null, "pending": true }))
+}
+
+/// Creating the next occurrence at once found no room: the generator's run reports it, completing
+/// or adopting goes on (`pending`).
+fn or_pending(next: Result<Value, String>) -> Result<Value, String> {
+    match next {
+        Err(e) if e.contains("\"tasks.no_room\"") => Ok(json!({ "next": null, "pending": true })),
+        other => other,
+    }
 }
 
 fn needs_create(template: &str) -> String {
@@ -563,7 +623,7 @@ pub fn adopt_series(host: &dyn Host, params: &Value) -> Result<Value, String> {
         && needs_next(&s.cview)
         && may_create_next(host, &s)
     {
-        out = merge(out, create_next(host, &s)?);
+        out = merge(out, or_pending(create_next(host, &s))?);
     }
     Ok(out)
 }
