@@ -31,8 +31,37 @@ const CARRIED: [(&str, &str); 4] = [
 /// Rule of the generator behind every series: it only looks whether the current occurrence is done.
 pub const GENERATOR_RULE: &str = "FREQ=HOURLY";
 
-/// Most tasks one run of `escalate` handles; the rest follows in the next run.
-pub const ESCALATE_BUDGET: usize = 200;
+/// Cost budget of one order written by the module in a run (`escalate`, and the migration): about
+/// the number of objects one order may write and place within the kernel's deadline of 10 s.
+pub const CHUNK_COST: usize = 400;
+/// Above this cost a task is not escalated, a holder gets no tray from `repairTrays` (`oversized`),
+/// and the migration fails before writing; between `CHUNK_COST` and this, one is written alone as
+/// the only write of a run. Derived from the budget until the server has measured how much one
+/// order can write; raise it only after that measurement.
+pub const OVERSIZED: usize = CHUNK_COST * 7 / 5;
+/// Cost of a target that has no tray yet: the hook sets one up in the same order.
+pub const TRAY_COST: usize = 20;
+/// Levels of subtasks that a placement of their whole reaches.
+pub const SUBTASK_DEPTH: usize = 4;
+/// Most candidates one run of `escalate` looks at, skipped ones included.
+pub const ESCALATE_SCAN_LIMIT: usize = 2000;
+
+/// The module's room for tasks; the next occurrence of a series goes there when no other room fits.
+pub const TASKS_ROOM: &str = "tasks";
+/// The module's room the rooms of the trays lie in.
+pub const TRAYS_ROOM: &str = "tasks-trays";
+/// The data source that tells which rooms are tray rooms.
+pub const TRAY_ROOMS_OP: &str = "tasks:trayRooms";
+/// Most rooms one call of `trayRooms` takes.
+pub const TRAY_ROOMS_MAX: usize = 50;
+/// The kernel's type of rooms.
+pub const ROOM: &str = "base:Room";
+/// The kernel's supertype of accounts and groups, the holders of rights.
+pub const CARRIER: &str = "base:Carrier";
+/// The trays of a holder, attached to it.
+pub const TRAY: &str = "tasks:Tray";
+/// The required attribute of a tray: when it was attached.
+pub const TRAY_SINCE: &str = "traySince";
 
 /// What the operations need from the kernel. Every call is checked against the rights of the
 /// handle's identity.
@@ -58,6 +87,75 @@ pub trait Host {
     /// The account the handle acts as.
     fn me(&self) -> String;
     fn now(&self) -> DateTime<Utc>;
+    /// A handle acting as the module's carrier `name` (`impersonate`). The kernel allows it only in
+    /// operations that name the carrier.
+    fn as_carrier(&self, name: &str) -> Result<Box<dyn Host + '_>, String>;
+    /// Calls a data source `ns:op` of a module in the same order and identity, read only
+    /// (`call-data`).
+    fn call_data(&self, op: &str, params: &Value) -> Result<Value, String>;
+    /// The rooms of this module as `{name: id}`.
+    fn module_rooms(&self) -> Result<Value, String>;
+    /// What lies directly in a room: `{"objects": [{"id", "types"}], "rooms": [{"id"}], "roomsMore",
+    /// "next"}`, at most `limit` objects from `cursor` ("" for the first page); child rooms only with
+    /// the first page.
+    fn room_children(&self, room: &str, limit: u32, cursor: &str) -> Result<Value, String>;
+}
+
+/// A handle that only reads: writing through it (`order`, `generator`), calling other code
+/// (`call_data`) and acting as another identity fail before they reach the kernel. Wraps the carrier in the data source `trayRooms`,
+/// besides the kernel, which keeps every data source read only anyway.
+struct ReadOnly<'a>(&'a dyn Host);
+
+fn read_only_error(what: &str) -> String {
+    error_with(
+        "tasks.read_only",
+        400,
+        "this handle only reads",
+        "Write through the handle of an operation that may write.",
+        json!({ "call": what }),
+    )
+}
+
+impl Host for ReadOnly<'_> {
+    fn get(&self, id: &str) -> Result<Value, String> {
+        self.0.get(id)
+    }
+    fn query(&self, t: &str, filter: &Value) -> Result<Value, String> {
+        self.0.query(t, filter)
+    }
+    fn ends(&self, id: &str, end: &str, offset: u32, limit: u32) -> Result<Vec<String>, String> {
+        self.0.ends(id, end, offset, limit)
+    }
+    fn order(&self, _ops: &Value) -> Result<Value, String> {
+        Err(read_only_error("order"))
+    }
+    fn generator(&self, _request: &Value) -> Result<Value, String> {
+        Err(read_only_error("generator"))
+    }
+    fn may(&self, id: &str, art: &str) -> Result<bool, String> {
+        self.0.may(id, art)
+    }
+    fn may_create(&self, target: &str, t: &str) -> bool {
+        self.0.may_create(target, t)
+    }
+    fn me(&self) -> String {
+        self.0.me()
+    }
+    fn now(&self) -> DateTime<Utc> {
+        self.0.now()
+    }
+    fn as_carrier(&self, _name: &str) -> Result<Box<dyn Host + '_>, String> {
+        Err(read_only_error("impersonate"))
+    }
+    fn call_data(&self, _op: &str, _params: &Value) -> Result<Value, String> {
+        Err(read_only_error("call-data"))
+    }
+    fn module_rooms(&self) -> Result<Value, String> {
+        self.0.module_rooms()
+    }
+    fn room_children(&self, room: &str, limit: u32, cursor: &str) -> Result<Value, String> {
+        self.0.room_children(room, limit, cursor)
+    }
 }
 
 /// A module error as the kernel expects it: `error_id`, `description`, `hint`, `params` and an
@@ -121,6 +219,11 @@ fn end_of(host: &dyn Host, view: &Value, id: &str, end: &str) -> Result<Vec<Stri
                 .collect()
         })
         .unwrap_or_default())
+}
+
+/// Whether the view shows the object frozen.
+fn is_frozen(view: &Value) -> bool {
+    view["frozen"] == json!(true)
 }
 
 fn first_end(view: &Value, end: &str) -> Option<String> {
@@ -261,8 +364,9 @@ fn needs_next(view: &Value) -> bool {
         .is_some_and(|t| text(t, "status") == Some("done") && text(t, "advancedAt").is_none())
 }
 
-/// Creates the next occurrence after the current one, in the handle's identity, in one order that
-/// also moves `current` and marks the current one `advancedAt`. Fails with `version.changed` if
+/// Creates the next occurrence after the current one, in the handle's identity and in the room
+/// `next_room` picks, in one order that also moves `current` and marks the current one
+/// `advancedAt`. Fails with `version.changed` if
 /// the template or the current occurrence changed since they were read. When the rule is used up
 /// (`COUNT`, `UNTIL`) only the mark is written and the generator removed (`seriesEnded`).
 fn create_next(host: &dyn Host, s: &Series) -> Result<Value, String> {
@@ -292,7 +396,15 @@ fn create_next(host: &dyn Host, s: &Series) -> Result<Value, String> {
         return ended(vec![mark]);
     };
     let mut create = json!({ "op": "create", "ref": "next", "types": next_occurrence(task, part(&s.cview, DEADLINE), due, next_due) });
-    if let Some(room) = s.cview["room"].as_str() {
+    // a doubt about the room is marked, so that completing a task can leave the successor pending
+    let room = next_room(host, &s.cview).map_err(|e| {
+        if e.contains("\"tasks.internal\"") {
+            with_param(e, "stage", "room")
+        } else {
+            e
+        }
+    })?;
+    if let Some(room) = room {
         create["room"] = json!(room);
     }
     let mut ops = vec![
@@ -323,6 +435,597 @@ fn create_next(host: &dyn Host, s: &Series) -> Result<Value, String> {
     Ok(json!({ "next": next, "due": stamp(next_due) }))
 }
 
+/// The rooms a view lists that the identity can read (`rooms`, as IDs or `{id}` objects), if it
+/// lists them at all; older kernels name a single `room` instead.
+fn view_rooms(view: &Value) -> Option<Vec<String>> {
+    let rooms = view["rooms"].as_array()?;
+    Some(
+        rooms
+            .iter()
+            .filter_map(|r| r.as_str().or_else(|| r["id"].as_str()))
+            .map(String::from)
+            .collect(),
+    )
+}
+
+/// The parent room of a room's view: from 0.12 of the kernel a room lies in its parent, so its
+/// `rooms` names exactly that one (none for the top of the tree); older kernels show the end
+/// `parent`. Any other shape is `tasks.internal`.
+fn room_parent(view: &Value) -> Result<Option<String>, String> {
+    if let Some(rooms) = view_rooms(view) {
+        return match rooms.as_slice() {
+            [] if view["rooms"].as_array().is_some_and(|a| a.is_empty()) => Ok(None),
+            [parent] => Ok(Some(parent.clone())),
+            _ => Err(internal("a room shows more than one parent room")),
+        };
+    }
+    match view["references"]["parent"].as_array().map(Vec::as_slice) {
+        Some([p]) if p.is_string() => Ok(p.as_str().map(String::from)),
+        _ => Err(internal("a room shows no parent room")),
+    }
+}
+
+fn internal(description: &str) -> String {
+    error_with(
+        "tasks.internal",
+        400,
+        description,
+        "Report this to the operator.",
+        json!({}),
+    )
+}
+
+fn no_room() -> String {
+    error_with(
+        "tasks.no_room",
+        422,
+        "there is no room the next occurrence may be created in",
+        "Let someone who may create tasks in an ordinary room of the series, or in the module's room tasks, run it.",
+        json!({}),
+    )
+}
+
+/// The room of the next occurrence. A view with `rooms` lists every room the completed occurrence
+/// lies in that the identity can read: of those where it may create a task, tray rooms are struck
+/// (a task created there would keep an ordinary placement after the assignment ends), and the first
+/// remaining one by ID is taken, else the module's room `tasks` if the identity may create a task
+/// there, else `tasks.no_room`. The identity cannot tell tray rooms itself, so the data source
+/// `trayRooms` is asked, and only when the view has `rooms`; any doubt about its answer is an
+/// error, never a guessed room. A view with a single `room` (older kernels) keeps that room.
+fn next_room(host: &dyn Host, view: &Value) -> Result<Option<String>, String> {
+    let Some(rooms) = view_rooms(view) else {
+        return Ok(view["room"].as_str().map(String::from));
+    };
+    let mut candidates: Vec<String> = rooms
+        .into_iter()
+        .filter(|r| host.may_create(r, TASK))
+        .collect();
+    candidates.sort();
+    candidates.dedup();
+    for chunk in candidates.chunks(TRAY_ROOMS_MAX) {
+        let out = host.call_data(TRAY_ROOMS_OP, &json!({ "rooms": chunk }))?;
+        let list = out["trayRooms"]
+            .as_array()
+            .ok_or_else(|| internal("trayRooms gave no list"))?;
+        let mut trays: Vec<&str> = vec![];
+        for t in list {
+            let t = t
+                .as_str()
+                .filter(|t| chunk.iter().any(|c| c == t))
+                .ok_or_else(|| internal("trayRooms named a room it was not asked about"))?;
+            trays.push(t);
+        }
+        if let Some(room) = chunk.iter().find(|r| !trays.contains(&r.as_str())) {
+            return Ok(Some(room.clone()));
+        }
+    }
+    let tasks_room = host.module_rooms()?[TASKS_ROOM].as_str().map(String::from);
+    match tasks_room {
+        Some(room) if host.may_create(&room, TASK) => Ok(Some(room)),
+        _ => Err(no_room()),
+    }
+}
+
+/// What `ensure_tray` found or did.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TrayOutcome {
+    /// The holder already has its tray; nothing was written.
+    Exists,
+    /// The holder gets no tray: `eligible` refuses it.
+    None,
+    /// The tray was created with its two rooms and assignments.
+    Created,
+}
+
+impl TrayOutcome {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            TrayOutcome::Exists => "exists",
+            TrayOutcome::None => "none",
+            TrayOutcome::Created => "created",
+        }
+    }
+}
+
+/// Whether a holder of rights (its view as the carrier reads it) gets a tray, and so access to the
+/// tasks assigned to it or escalated to it. The one place to narrow that down; every holder for now.
+pub fn eligible(_holder: &Value) -> bool {
+    true
+}
+
+/// The order that gives `holder` its tray: two rooms `tasks` and `watch` in the module's room
+/// `tasks-trays`, the tray attached to the holder (with `traySince` set to `now`) and both room ends
+/// linked, and per room an assignment (`profileRooms: false`) of `tasks:assignee` at the task room
+/// and `tasks:escalation` at the watch room to the holder. The only place that knows the form of
+/// these operations.
+///
+/// The form is an assumption not yet checked against the kernel: assignments as `base:Assignment`
+/// objects with `profileRooms` and the ends `profile` and `holder`, the profile named by its name,
+/// and a room created in the same order named by its local name. Adjust it here once the kernel's
+/// form is known.
+pub fn tray_ops(holder: &str, now: DateTime<Utc>) -> Value {
+    let mut ops = vec![
+        json!({ "op": "create", "ref": "taskRoom", "room": TRAYS_ROOM, "types": { ROOM: { "name": "tasks" } } }),
+        json!({ "op": "create", "ref": "watchRoom", "room": TRAYS_ROOM, "types": { ROOM: { "name": "watch" } } }),
+        json!({ "op": "attach", "id": holder, "type": TRAY, "values": { TRAY_SINCE: stamp(now) } }),
+        json!({ "op": "link", "reference": "tasks:Tray.taskRoom", "from": holder, "to": "taskRoom" }),
+        json!({ "op": "link", "reference": "tasks:Tray.watchRoom", "from": holder, "to": "watchRoom" }),
+    ];
+    for (local, room, profile) in [
+        ("assignTasks", "taskRoom", "tasks:assignee"),
+        ("assignWatch", "watchRoom", "tasks:escalation"),
+    ] {
+        ops.push(json!({ "op": "create", "ref": local, "room": room, "types": { "base:Assignment": { "profileRooms": false } } }));
+        ops.push(json!({ "op": "link", "reference": "base:Assignment.profile", "from": local, "to": profile }));
+        ops.push(json!({ "op": "link", "reference": "base:Assignment.holder", "from": local, "to": holder }));
+    }
+    Value::Array(ops)
+}
+
+/// A kernel error met while giving `holder` its tray, as the assigning user gets it: only the
+/// kernel's error ID (`params.error`) and the holder, nothing the carrier read.
+fn tray_failed(e: &str, holder: &str) -> String {
+    let kernel: Value = serde_json::from_str(e).unwrap_or(Value::Null);
+    error_with(
+        "tasks.tray_failed",
+        409,
+        "the holder's tray could not be set up",
+        "Report this to the operator; the assignment was not made.",
+        json!({ "holder": holder, "error": kernel["error_id"] }),
+    )
+}
+
+/// Why `try_tray` failed: before any order (nothing written), or the order itself (which aborts the
+/// whole open order in the kernel).
+enum TrayFailure {
+    Before(String),
+    Order(String),
+}
+
+impl TrayFailure {
+    fn error(self) -> String {
+        match self {
+            TrayFailure::Before(e) | TrayFailure::Order(e) => e,
+        }
+    }
+}
+
+/// Gives `holder` its tray unless it has one, through `carrier`, a handle that already acts as the
+/// module's carrier. Reads the holder once and, for a holder without a tray, asks the kernel whether
+/// a tray fits it (an object that takes none is `tasks.not_a_holder`) and writes one order. Tells
+/// also whether the tray came from another order meanwhile (`type.already_attached`, and the tray
+/// now visible); that failed order still aborts the open order in the kernel. Kernel errors are
+/// returned unchanged.
+fn try_tray_seen(carrier: &dyn Host, holder: &str) -> Result<(TrayOutcome, bool), TrayFailure> {
+    let view = carrier.get(holder).map_err(TrayFailure::Before)?;
+    if part(&view, TRAY).is_some() {
+        return Ok((TrayOutcome::Exists, false));
+    }
+    if !eligible(&view) {
+        return Ok((TrayOutcome::None, false));
+    }
+    if !carrier
+        .may(holder, &format!("create@{TRAY}"))
+        .map_err(TrayFailure::Before)?
+    {
+        return Err(TrayFailure::Before(error_with(
+            "tasks.not_a_holder",
+            422,
+            "tasks can only be assigned or escalated to accounts and groups",
+            "Assign the task to an account or a group.",
+            json!({ "holder": holder }),
+        )));
+    }
+    match carrier.order(&tray_ops(holder, carrier.now())) {
+        Ok(_) => Ok((TrayOutcome::Created, false)),
+        Err(e)
+            if e.contains("\"type.already_attached\"")
+                && carrier.get(holder).is_ok_and(|v| part(&v, TRAY).is_some()) =>
+        {
+            Ok((TrayOutcome::Exists, true))
+        }
+        Err(e) => Err(TrayFailure::Order(e)),
+    }
+}
+
+/// `try_tray_seen` as the hook uses it: a tray attached meanwhile by another order is
+/// `tasks.tray_conflict` (409), since the assignment has to be repeated.
+pub fn ensure_tray(carrier: &dyn Host, holder: &str) -> Result<TrayOutcome, String> {
+    match try_tray_seen(carrier, holder) {
+        Ok((_, true)) => Err(error_with(
+            "tasks.tray_conflict",
+            409,
+            "the holder got its tray from another order at the same time",
+            "Repeat the assignment.",
+            json!({ "holder": holder }),
+        )),
+        Ok((o, false)) => Ok(o),
+        Err(f) => Err(f.error()),
+    }
+}
+
+/// Hook `ensureTray` (after a link of `assignees` or `escalateTo` of a task, also when made from
+/// the holder's side): gives the holder its tray, acting as the carrier. Answers `{tray: "exists" |
+/// "none" | "created"}`; an error aborts the whole order, the assignment included.
+pub fn ensure_tray_hook(host: &dyn Host, params: &Value) -> Result<Value, String> {
+    // From the task's side the holder is `other`. From the holder's side (the ends `assignedTasks`
+    // and `escalationTasks`) the kernel runs the hook too; that the holder is then `id` is assumed
+    // and checked in the server test.
+    let holder = match params["end"].as_str() {
+        Some("assignees" | "escalateTo") => params["other"].as_str(),
+        Some(END_ASSIGNED | END_ESCALATIONS) => params["id"].as_str(),
+        _ => None,
+    };
+    let holder = holder.ok_or_else(|| {
+        error(
+            "tasks.bad_params",
+            "the hook got no holder",
+            "ensureTray runs as a hook on links of assignees and escalateTo.",
+            json!({ "end": params["end"] }),
+        )
+    })?;
+    let carrier = host.as_carrier("system")?;
+    // acting as the carrier for a user: kernel errors reach the user without what the carrier read
+    let outcome = ensure_tray(&*carrier, holder).map_err(|e| {
+        if e.contains("\"tasks.tray_conflict\"") || e.contains("\"tasks.not_a_holder\"") {
+            e
+        } else {
+            tray_failed(&e, holder)
+        }
+    })?;
+    Ok(json!({ "tray": outcome.as_str() }))
+}
+
+/// Levels of parent rooms `trayRooms` follows to find `tasks-trays`; a room deeper than that is
+/// counted as a tray room, so it is never chosen.
+const TRAY_DEPTH: usize = 32;
+
+/// Data source `trayRooms {rooms}` (acting as the carrier, read only): which of the given rooms
+/// (at most `TRAY_ROOMS_MAX`) are tray rooms, that is lie in the module's room `tasks-trays` or in a
+/// room below it. Only rooms the caller can read are looked at, so the answer tells nothing about
+/// others. Answers `{trayRooms: [id, …]}` with IDs from the input only. Whatever goes wrong on the
+/// carrier's side is reported as `tasks.internal`, without details.
+pub fn tray_rooms(host: &dyn Host, params: &Value) -> Result<Value, String> {
+    let bad = |reason: &str| {
+        error(
+            "tasks.bad_params",
+            reason,
+            "Call trayRooms with {\"rooms\": [\"<room>\", …]}, at most 50 IDs.",
+            json!({ "max": TRAY_ROOMS_MAX }),
+        )
+    };
+    let rooms = params["rooms"]
+        .as_array()
+        .ok_or_else(|| bad("parameter rooms (a list of room IDs) is required"))?;
+    if rooms.len() > TRAY_ROOMS_MAX {
+        return Err(bad("too many rooms"));
+    }
+    let ids: Vec<&str> = rooms
+        .iter()
+        .map(Value::as_str)
+        .collect::<Option<_>>()
+        .ok_or_else(|| bad("rooms must be IDs"))?;
+    let mut readable: Vec<&str> = vec![];
+    for id in ids {
+        if !readable.contains(&id) && host.may(id, "read")? {
+            readable.push(id);
+        }
+    }
+    if readable.is_empty() {
+        return Ok(json!({ "trayRooms": [] }));
+    }
+    let carrier = host
+        .as_carrier("system")
+        .map_err(|_| internal("the tray rooms could not be determined"))?;
+    let carrier = ReadOnly(&*carrier);
+    let tree = TrayTree::read(&carrier)?;
+    let mut out: Vec<&str> = vec![];
+    for id in readable {
+        // a room whose place cannot be told counts as a tray room, so it is never chosen
+        if tree.room_kind(&carrier, id)? != RoomKind::Ordinary {
+            out.push(id);
+        }
+    }
+    Ok(json!({ "trayRooms": out }))
+}
+
+/// What kind of room `TrayTree::room_kind` found.
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum RoomKind {
+    /// In `tasks-trays` or below it.
+    Tray,
+    /// Elsewhere below the top of the tree.
+    Ordinary,
+    /// Not decided within `TRAY_DEPTH` parent rooms.
+    Unknown,
+}
+
+/// Where tray rooms lie, read as the carrier: the module's room `tasks-trays` and the top of the
+/// room tree it hangs below. Errors on the carrier's side are `tasks.internal` without details.
+struct TrayTree {
+    trays: String,
+    root: String,
+}
+
+impl TrayTree {
+    fn read(carrier: &dyn Host) -> Result<TrayTree, String> {
+        let failed = |_| internal("the tray rooms could not be determined");
+        let trays = carrier.module_rooms().map_err(failed)?[TRAYS_ROOM]
+            .as_str()
+            .map(String::from)
+            .ok_or_else(|| internal("the module has no room tasks-trays"))?;
+        // the module's room hangs directly below root; that tells which room is the top of the tree
+        let root = room_parent(&carrier.get(&trays).map_err(failed)?)?
+            .ok_or_else(|| internal("the module's room shows no parent room"))?;
+        Ok(TrayTree { trays, root })
+    }
+
+    /// Whether a room lies in `tasks-trays` or below it, following at most `TRAY_DEPTH` parent
+    /// rooms; a room not decided by then is `Unknown`.
+    fn room_kind(&self, carrier: &dyn Host, id: &str) -> Result<RoomKind, String> {
+        if id == self.root || id == self.trays {
+            return Ok(RoomKind::Ordinary);
+        }
+        let failed = |_| internal("the tray rooms could not be determined");
+        let mut view = carrier.get(id).map_err(failed)?;
+        for _ in 0..TRAY_DEPTH {
+            match room_parent(&view)? {
+                Some(p) if p == self.trays => return Ok(RoomKind::Tray),
+                Some(p) if p == self.root => return Ok(RoomKind::Ordinary),
+                Some(p) => view = carrier.get(&p).map_err(failed)?,
+                None => {
+                    return Err(internal(
+                        "a room other than the top of the tree shows no parent room",
+                    ));
+                }
+            }
+        }
+        Ok(RoomKind::Unknown)
+    }
+}
+
+/// Most levels of wholes `setParent` follows to find a cycle.
+pub const PARENT_CHAIN_MAX: usize = 64;
+/// Most subtasks `setParent` reads to tell how deep the moved tasks reach.
+pub const DEEPEST_READ_MAX: usize = 300;
+
+fn not_permitted() -> String {
+    error_with(
+        "tasks.not_permitted",
+        404,
+        "the task cannot be placed under that parent",
+        "You need write and delete on the task, write on its old and new parent, and the right to create tasks in every room of the new parent.",
+        json!({}),
+    )
+}
+
+/// The wholes above a task, nearest first, read as the carrier; at most `PARENT_CHAIN_MAX`, and
+/// whether the chain was cut there before reaching its top.
+fn parent_chain(carrier: &dyn Host, id: &str) -> Result<(Vec<String>, bool), String> {
+    let mut chain = vec![];
+    let mut cur = first_end(&carrier.get(id)?, "parent");
+    while let Some(p) = cur {
+        if chain.contains(&p) {
+            break;
+        }
+        if chain.len() >= PARENT_CHAIN_MAX {
+            return Ok((chain, true));
+        }
+        cur = first_end(&carrier.get(&p)?, "parent");
+        chain.push(p);
+    }
+    Ok((chain, false))
+}
+
+/// How many levels of subtasks lie below a task, read as the carrier; `None` beyond
+/// `DEEPEST_READ_MAX` subtasks.
+fn levels_below(carrier: &dyn Host, id: &str) -> Result<Option<usize>, String> {
+    let mut read = 0;
+    let mut levels = 0;
+    let mut level = vec![id.to_string()];
+    loop {
+        let mut next = vec![];
+        for t in &level {
+            let mut over = false;
+            each_end(carrier, t, END_SUBTASKS, |sub| {
+                read += 1;
+                over = read > DEEPEST_READ_MAX;
+                next.push(sub);
+                Ok(!over)
+            })?;
+            if over {
+                return Ok(None);
+            }
+        }
+        if next.is_empty() {
+            return Ok(Some(levels));
+        }
+        levels += 1;
+        level = next;
+    }
+}
+
+/// A kernel error met by the carrier in `setParent`, as the caller gets it: only the kernel's
+/// error ID, the task and the parent.
+fn parent_failed(e: &str, id: &str, parent: Option<&str>) -> String {
+    error_with(
+        "tasks.parent_failed",
+        409,
+        "the task could not be placed under that parent",
+        "If the error names placement.denied, the task carries a part of another module that the tasks module may not place there.",
+        json!({ "id": id, "parent": parent, "error": error_id(e) }),
+    )
+}
+
+/// `setParent {id, parent}` (acting as the carrier after checking the caller): hangs the task `id`
+/// under the task `parent`, or out of its whole with `parent: null`. The caller needs, in this
+/// order, write and delete on `id`, write on its present whole, write on the new whole and, in
+/// every room of the new whole that is no tray room, read and the right to create a task; each
+/// refusal is `tasks.not_permitted` (404), so nothing is revealed; a room whose place cannot be
+/// told counts as a refusal. Then a cycle is `tasks.parent_cycle` (422), a chain too long to check
+/// `tasks.parent_too_deep` (422) and a frozen task among the three `tasks.frozen` (409). What fails
+/// on the carrier's side comes back as `tasks.parent_failed` with only the kernel's error ID. Answers
+/// `{id, parent, level, deepest, rightsInherited}`: `level` of `id` below the topmost task of its
+/// chain, `deepest` the level of the deepest subtask moved along (`null` beyond
+/// `DEEPEST_READ_MAX`), and `rightsInherited` false when that is deeper than `SUBTASK_DEPTH` or
+/// unknown: rights held only on the topmost task then miss the deepest subtasks.
+pub fn set_parent(host: &dyn Host, params: &Value) -> Result<Value, String> {
+    let bad = |reason: &str| {
+        error(
+            "tasks.bad_params",
+            reason,
+            "Call setParent with {\"id\": \"<task>\", \"parent\": \"<task>\" | null}.",
+            json!({}),
+        )
+    };
+    let id = params["id"]
+        .as_str()
+        .ok_or_else(|| bad("parameter id (the task) is required"))?;
+    let parent = match params.get("parent") {
+        Some(Value::Null) => None,
+        Some(Value::String(p)) => Some(p.as_str()),
+        _ => return Err(bad("parameter parent (a task or null) is required")),
+    };
+    // 1. the task itself; until decided otherwise, only who may delete it passes that right on
+    if !host.may(id, "write")? || !host.may(id, "delete")? {
+        return Err(not_permitted());
+    }
+    let carrier = host.as_carrier("system")?;
+    let carrier = &*carrier;
+    let failed = |e: String| parent_failed(&e, id, parent);
+    let view = carrier.get(id).map_err(failed)?;
+    task_of(&view, id)?;
+    let old = first_end(&view, "parent");
+    // 2. the present whole
+    if let Some(a) = &old
+        && !host.may(a, "write")?
+    {
+        return Err(not_permitted());
+    }
+    // 3. the new whole and each of its rooms that is no tray room
+    let mut chain = vec![];
+    let mut pview = Value::Null;
+    if let Some(p) = parent {
+        if !host.may(p, "write")? {
+            return Err(not_permitted());
+        }
+        pview = carrier.get(p).map_err(failed)?;
+        task_of(&pview, p)?;
+        let mine = host.get(p)?;
+        match view_rooms(&pview) {
+            Some(rooms) => {
+                let seen = view_rooms(&mine).unwrap_or_default();
+                let tree = TrayTree::read(carrier)?;
+                for room in rooms {
+                    match tree.room_kind(carrier, &room)? {
+                        RoomKind::Tray => continue,
+                        // a room whose place cannot be told is not taken on trust
+                        RoomKind::Unknown => return Err(not_permitted()),
+                        RoomKind::Ordinary => {}
+                    }
+                    if !seen.contains(&room) || !host.may_create(&room, TASK) {
+                        return Err(not_permitted());
+                    }
+                }
+            }
+            // an older kernel names one room
+            None => {
+                if let Some(room) = pview["room"].as_str()
+                    && (mine["room"].as_str() != Some(room) || !host.may_create(room, TASK))
+                {
+                    return Err(not_permitted());
+                }
+            }
+        }
+        // 4. no cycle, and a chain whose top can be found
+        let (wholes, cut) = parent_chain(carrier, p).map_err(failed)?;
+        chain = wholes;
+        if p == id || chain.iter().any(|c| c == id) {
+            return Err(error_with(
+                "tasks.parent_cycle",
+                422,
+                "a task cannot be placed below itself",
+                "Choose a parent that is not the task or one of its subtasks.",
+                json!({ "id": id, "parent": p }),
+            ));
+        }
+        if cut {
+            return Err(error_with(
+                "tasks.parent_too_deep",
+                422,
+                "the new parent lies too deep below other tasks to check the chain",
+                "Choose a parent nearer the top of its chain.",
+                json!({ "id": id, "parent": p, "max": PARENT_CHAIN_MAX }),
+            ));
+        }
+    }
+    // 5. frozen tasks take no change of their ends
+    let old_view = match &old {
+        Some(a) => carrier.get(a).map_err(failed)?,
+        None => Value::Null,
+    };
+    for (x, v) in [
+        (Some(id), &view),
+        (old.as_deref(), &old_view),
+        (parent, &pview),
+    ] {
+        if let Some(x) = x
+            && is_frozen(v)
+        {
+            // the caller writes all three, so it reads them; the check is only a safeguard
+            let shown = if host.may(x, "read")? {
+                json!({ "id": x })
+            } else {
+                json!({})
+            };
+            return Err(error_with(
+                "tasks.frozen",
+                409,
+                "a frozen task cannot be moved, nor can a frozen whole take or give up parts",
+                "Choose tasks that are not frozen.",
+                shown,
+            ));
+        }
+    }
+    let mut ops = vec![];
+    if old.is_some() {
+        ops.push(json!({ "op": "unlink", "id": id, "end": "parent" }));
+    }
+    if let Some(p) = parent {
+        ops.push(json!({ "op": "link", "reference": "tasks:Task.parent", "from": id, "to": p }));
+    }
+    if !ops.is_empty() {
+        carrier.order(&Value::Array(ops)).map_err(failed)?;
+    }
+    let level = if parent.is_some() { chain.len() + 1 } else { 0 };
+    let deepest = levels_below(carrier, id)
+        .map_err(failed)?
+        .map(|below| level + below);
+    Ok(
+        json!({ "id": id, "parent": parent, "level": level, "deepest": deepest, "rightsInherited": deepest.is_some_and(|d| d <= SUBTASK_DEPTH) }),
+    )
+}
+
 /// May the identity create the next occurrence of the series at once? A deadline facet is created
 /// together with the task, and the kernel has no question for that (a type with a host is only
 /// asked for at an existing host), so an occurrence with a deadline is left to the generator: a
@@ -348,9 +1051,23 @@ fn after_done(host: &dyn Host, view: &Value, id: &str) -> Result<Value, String> 
         return Ok(json!({ "next": null }));
     }
     if host.me() == owner && may_create_next(host, &s) {
-        return create_next(host, &s);
+        return or_pending(create_next(host, &s));
     }
     Ok(json!({ "next": null, "pending": true }))
+}
+
+/// Creating the next occurrence at once found no room, or could not tell the rooms apart: the
+/// generator's run reports it, completing or adopting goes on (`pending`).
+fn or_pending(next: Result<Value, String>) -> Result<Value, String> {
+    match next {
+        Err(e)
+            if e.contains("\"tasks.no_room\"")
+                || (e.contains("\"tasks.internal\"") && e.contains("\"stage\":\"room\"")) =>
+        {
+            Ok(json!({ "next": null, "pending": true }))
+        }
+        other => other,
+    }
 }
 
 fn needs_create(template: &str) -> String {
@@ -581,7 +1298,7 @@ pub fn adopt_series(host: &dyn Host, params: &Value) -> Result<Value, String> {
         && needs_next(&s.cview)
         && may_create_next(host, &s)
     {
-        out = merge(out, create_next(host, &s)?);
+        out = merge(out, or_pending(create_next(host, &s))?);
     }
     Ok(out)
 }
@@ -604,25 +1321,269 @@ pub const ESCALATE_DEADLINES: &str = "direction = 'against_us' and status != 'do
 /// Overdue tasks; those with a deadline facet are left to `ESCALATE_DEADLINES`.
 pub const ESCALATE_TASKS: &str = "due < now() and status != 'done' and escalatedAt.empty()";
 
-/// IDs of the tasks to escalate now, at most `ESCALATE_BUDGET`.
-fn escalation_candidates(host: &dyn Host) -> Result<Vec<String>, String> {
-    let mut out: Vec<String> = vec![];
-    for (t, wh, skip_deadlines) in [
+/// Why a task cannot be escalated now, as far as can be told before writing: gone since the query,
+/// frozen, or not writable for the handle's identity. Locks are not shown in the view nor in `may`,
+/// so a lock held by someone else aborts the run.
+fn escalation_blocker(
+    host: &dyn Host,
+    view: &Value,
+    id: &str,
+) -> Result<Option<&'static str>, String> {
+    if is_frozen(view) {
+        return Ok(Some("frozen"));
+    }
+    match host.may(id, "write") {
+        Ok(true) => Ok(None),
+        Ok(false) => Ok(Some("not_writable")),
+        Err(e) if is_not_found(&e) => Ok(Some("gone")),
+        Err(e) => Err(e),
+    }
+}
+
+fn is_not_found(e: &str) -> bool {
+    e.contains("\"object.not_found\"")
+}
+
+/// A kernel error with `params.<key>` added; `params` that are no object are kept under
+/// `params.detail`; text that is no error object is left as it is.
+fn with_param(e: String, key: &str, value: &str) -> String {
+    match serde_json::from_str::<Value>(&e) {
+        Ok(Value::Object(mut m)) => {
+            let params = m.entry("params").or_insert(Value::Null);
+            if !params.is_object() {
+                *params = match params.take() {
+                    Value::Null => json!({}),
+                    old => json!({ "detail": old }),
+                };
+            }
+            params[key] = json!(value);
+            Value::Object(m).to_string()
+        }
+        _ => e,
+    }
+}
+
+/// What `escalate` does with one candidate.
+enum Escalation {
+    Nothing,
+    Skip(&'static str),
+    /// More than the rest of the budget allows: left to a later run, nothing of it written.
+    TooCostly,
+    Write {
+        ops: Vec<Value>,
+        cost: usize,
+    },
+}
+
+/// The search end from a task to its subtasks.
+pub const END_SUBTASKS: &str = "subtasks";
+/// The search end from a holder to the tasks assigned to it.
+pub const END_ASSIGNED: &str = "assignedTasks";
+/// The search end from a holder to the tasks escalating to it.
+pub const END_ESCALATIONS: &str = "escalationTasks";
+/// The search end from a room to the tray it is the task room of.
+pub const END_TASK_ROOM_OF: &str = "taskRoomOf";
+/// The search end from a room to the tray it is the watch room of.
+pub const END_WATCH_ROOM_OF: &str = "watchRoomOf";
+
+/// Reads an end page by page (500 at a time) and hands each ID to `each`; stops after the page on
+/// which `each` answered `false`.
+fn each_end(
+    host: &dyn Host,
+    id: &str,
+    end: &str,
+    mut each: impl FnMut(String) -> Result<bool, String>,
+) -> Result<(), String> {
+    let mut offset = 0;
+    loop {
+        let page = host.ends(id, end, offset, 500)?;
+        let n = page.len();
+        for x in page {
+            if !each(x)? {
+                return Ok(());
+            }
+        }
+        if n < 500 {
+            return Ok(());
+        }
+        offset += 500;
+    }
+}
+
+/// Subtasks of a task down to `SUBTASK_DEPTH` levels, counted only up to just above `limit`; reads
+/// no page after the one that passes the limit.
+fn subtask_count(host: &dyn Host, id: &str, limit: usize) -> Result<usize, String> {
+    let mut n = 0;
+    let mut level = vec![id.to_string()];
+    for _ in 0..SUBTASK_DEPTH {
+        let mut next = vec![];
+        for t in &level {
+            each_end(host, t, END_SUBTASKS, |sub| {
+                n += 1;
+                next.push(sub);
+                Ok(n <= limit)
+            })?;
+            if n > limit {
+                return Ok(n);
+            }
+        }
+        if next.is_empty() {
+            break;
+        }
+        level = next;
+    }
+    Ok(n)
+}
+
+/// Placements a new tray of `holder` causes when attached: one per task at `assignedTasks` and
+/// `escalationTasks`, and per subtask of those down to `SUBTASK_DEPTH` levels. Counted up to just
+/// above `limit`; reads no page after the one that passes it.
+fn tray_placements(host: &dyn Host, holder: &str, limit: usize) -> Result<usize, String> {
+    let mut n = 0;
+    for end in [END_ASSIGNED, END_ESCALATIONS] {
+        each_end(host, holder, end, |t| {
+            n += 1;
+            if n <= limit {
+                n += subtask_count(host, &t, limit - n)?;
+            }
+            Ok(n <= limit)
+        })?;
+        if n > limit {
+            return Ok(n);
+        }
+    }
+    Ok(n)
+}
+
+/// The order that escalates one task and its estimated cost: 1 for the task, and per target that
+/// is not yet an assignee 1 for its link and placement plus the subtasks that placement reaches,
+/// and for a target without a tray `TRAY_COST` plus the placements that tray causes (as in the
+/// migration). Counting stops just above `limit`; only the first write of a run counts up to
+/// `OVERSIZED` and so can tell an oversized task. The weights are estimates, to be measured on
+/// the server.
+fn plan_escalation(
+    host: &dyn Host,
+    id: &str,
+    now: &str,
+    limit: usize,
+    first: bool,
+) -> Result<Escalation, String> {
+    let view = match host.get(id) {
+        Ok(v) => v,
+        Err(e) if is_not_found(&e) => return Ok(Escalation::Skip("gone")),
+        Err(e) => return Err(e),
+    };
+    let Some(task) = part(&view, TASK) else {
+        return Ok(Escalation::Nothing);
+    };
+    if text(task, "escalatedAt").is_some() {
+        return Ok(Escalation::Nothing);
+    }
+    if let Some(reason) = escalation_blocker(host, &view, id)? {
+        return Ok(Escalation::Skip(reason));
+    }
+    let assignees = end_of(host, &view, id, "assignees")?;
+    let mut ops =
+        vec![json!({ "op": "update", "id": id, "types": { TASK: { "escalatedAt": now } } })];
+    let mut cost = 1;
+    let mut subtasks: Option<usize> = None;
+    for target in end_of(host, &view, id, "escalateTo")? {
+        if assignees.contains(&target) {
+            continue;
+        }
+        ops.push(
+            json!({ "op": "link", "reference": "tasks:Task.assignees", "from": id, "to": target }),
+        );
+        let n = match subtasks {
+            Some(n) => n,
+            None => *subtasks.insert(subtask_count(host, id, limit)?),
+        };
+        // the link and the task's own placement in the target's room, and the subtasks it reaches
+        cost += 1 + n;
+        let has_tray = host.get(&target).is_ok_and(|v| part(&v, TRAY).is_some());
+        if !has_tray {
+            cost += TRAY_COST + tray_placements(host, &target, limit.saturating_sub(cost))?;
+        }
+        if cost > limit {
+            // the order is not complete: never write it
+            return Ok(if first {
+                Escalation::Skip("oversized")
+            } else {
+                Escalation::TooCostly
+            });
+        }
+    }
+    Ok(Escalation::Write { ops, cost })
+}
+
+/// Schedule `escalate` (hourly, as the module's account `tasks:system`): marks the tasks found by
+/// `ESCALATE_DEADLINES` and `ESCALATE_TASKS` with `escalatedAt` and adds the targets of `escalateTo`
+/// to `assignees`. Each task is escalated once; emptying `escalatedAt` arms it again.
+///
+/// A run writes tasks up to a cost of `CHUNK_COST` (see `plan_escalation`) and looks at no more than
+/// `ESCALATE_SCAN_LIMIT` candidates; the rest follows in the next runs (`truncated` when the scan
+/// limit stopped it). A task that alone costs more than the budget is escalated only as the single
+/// write of a run, one above `OVERSIZED` not at all (`oversized`).
+///
+/// The run is one order, so a single refusal undoes all of it. What can be told beforehand is
+/// skipped instead: a task gone since the query, a frozen one and one the identity may not write.
+/// Any other error ends the run with `params.task` added; nothing is escalated then and the next
+/// run tries again. Answers `{escalated: [id, …], skipped: [{id, reason}, …], truncated}` with
+/// `reason` one of `gone`, `frozen`, `not_writable`, `oversized`.
+pub fn escalate(host: &dyn Host) -> Result<Value, String> {
+    let now = stamp(host.now());
+    let mut done: Vec<String> = vec![];
+    let mut skipped = vec![];
+    let mut seen: Vec<String> = vec![];
+    let mut spent = 0;
+    let mut truncated = false;
+    'scan: for (t, wh, skip_deadlines) in [
         (DEADLINE, ESCALATE_DEADLINES, false),
         (TASK, ESCALATE_TASKS, true),
     ] {
         let mut after = Value::Null;
-        while out.len() < ESCALATE_BUDGET {
+        loop {
             let page = host.query(t, &json!({ "where": wh, "after": after, "limit": 100 }))?;
             for item in page["items"].as_array().into_iter().flatten() {
                 if skip_deadlines && part(item, DEADLINE).is_some() {
                     continue;
                 }
-                if let Some(id) = item["id"]
+                let Some(id) = item["id"]
                     .as_str()
-                    .filter(|id| !out.iter().any(|o| o == id))
+                    .filter(|id| !seen.iter().any(|s| s == id))
+                else {
+                    continue;
+                };
+                if seen.len() >= ESCALATE_SCAN_LIMIT {
+                    truncated = true;
+                    break 'scan;
+                }
+                seen.push(id.to_string());
+                let first = done.is_empty();
+                let limit = if first { OVERSIZED } else { CHUNK_COST - spent };
+                let (ops, cost) = match plan_escalation(host, id, &now, limit, first)
+                    .map_err(|e| with_param(e, "task", id))?
                 {
-                    out.push(id.to_string());
+                    Escalation::Nothing => continue,
+                    Escalation::Skip(reason) => {
+                        skipped.push(json!({ "id": id, "reason": reason }));
+                        continue;
+                    }
+                    // the budget is used up; this task comes first in a later run
+                    Escalation::TooCostly => break 'scan,
+                    Escalation::Write { ops, cost } => (ops, cost),
+                };
+                let alone = cost > CHUNK_COST;
+                if spent + cost > CHUNK_COST && !(alone && done.is_empty()) {
+                    // the budget is used up; this task comes first in a later run
+                    break 'scan;
+                }
+                host.order(&Value::Array(ops))
+                    .map_err(|e| with_param(e, "task", id))?;
+                done.push(id.to_string());
+                spent += cost;
+                if alone {
+                    break 'scan;
                 }
             }
             after = page["next"].clone();
@@ -631,37 +1592,7 @@ fn escalation_candidates(host: &dyn Host) -> Result<Vec<String>, String> {
             }
         }
     }
-    out.truncate(ESCALATE_BUDGET);
-    Ok(out)
-}
-
-/// Schedule `escalate` (hourly, as the module's account `tasks:system`): marks the tasks found by
-/// `ESCALATE_DEADLINES` and `ESCALATE_TASKS` with `escalatedAt` and adds the targets of `escalateTo`
-/// to `assignees`. Each task is escalated once; emptying `escalatedAt` arms it again. Answers
-/// `{escalated: [id, …]}`.
-pub fn escalate(host: &dyn Host) -> Result<Value, String> {
-    let now = stamp(host.now());
-    let mut done = vec![];
-    for id in escalation_candidates(host)? {
-        let view = host.get(&id)?;
-        let Some(task) = part(&view, TASK) else {
-            continue;
-        };
-        if text(task, "escalatedAt").is_some() {
-            continue;
-        }
-        let assignees = end_of(host, &view, &id, "assignees")?;
-        let mut ops =
-            vec![json!({ "op": "update", "id": id, "types": { TASK: { "escalatedAt": now } } })];
-        for target in end_of(host, &view, &id, "escalateTo")? {
-            if !assignees.contains(&target) {
-                ops.push(json!({ "op": "link", "reference": "tasks:Task.assignees", "from": id, "to": target }));
-            }
-        }
-        host.order(&Value::Array(ops))?;
-        done.push(id);
-    }
-    Ok(json!({ "escalated": done }))
+    Ok(json!({ "escalated": done, "skipped": skipped, "truncated": truncated }))
 }
 
 /// The type parts of the next occurrence: `subject` and `description` (not the rule, which stays on
@@ -705,6 +1636,642 @@ pub fn next_occurrence(
         types.insert(DEADLINE.into(), Value::Object(f));
     }
     Value::Object(types)
+}
+
+// ---------- migration and repair: trays for holders that have none ----------
+
+/// Most tasks one section of the migration (and one run of `repairTrays`) reads.
+pub const SCAN_CAP: usize = 300;
+/// Most tasks the `activate` guard reads.
+pub const GUARD_SCAN: usize = 3000;
+/// Most reads (`get`, `query`, `ends`, …) one section, run or guard makes; it ends after that.
+pub const READ_BUDGET: usize = 5000;
+/// The module's named filter for tasks that name a holder, addressed with the module's prefix.
+pub const HELD_FILTER: &str = "@tasks:held";
+/// Errors with which a kernel refuses the named filter in a query; then the scan goes over all
+/// tasks. The exact IDs are to be confirmed by the kernel.
+pub const FILTER_REFUSALS: [&str; 2] = ["query.path_not_allowed", "query.filter_unknown"];
+/// Cost of deleting the two rooms of a holder that no longer exists.
+pub const ROOM_PAIR_COST: usize = 10;
+/// Most orphaned rooms one run of `repairTrays` deletes.
+pub const ORPHAN_ROOMS_MAX: usize = 20;
+/// Most rooms below `tasks-trays` one run of `repairTrays` looks at.
+pub const ROOMS_CHECKED: usize = 100;
+/// Day from which the start point of `repairTrays` moves on.
+const REPAIR_EPOCH: (i32, u32, u32) = (2026, 1, 1);
+
+/// `state.after` of a lifecycle hook continuing in sections.
+fn state_after(params: &Value) -> Option<String> {
+    params["state"]["after"].as_str().map(String::from)
+}
+
+/// The child rooms an answer of `room_children` names.
+fn child_rooms(children: &Value) -> Vec<String> {
+    children["rooms"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|r| r["id"].as_str().map(String::from))
+        .collect()
+}
+
+/// Whether an answer of `room_children` shows nothing in the room.
+fn shows_empty(children: &Value) -> bool {
+    children["objects"].as_array().is_none_or(|a| a.is_empty()) && child_rooms(children).is_empty()
+}
+
+/// A handle that counts the reads made through it.
+struct Counted<'a> {
+    inner: &'a dyn Host,
+    reads: &'a std::cell::Cell<usize>,
+}
+
+impl Counted<'_> {
+    fn read(&self) {
+        self.reads.set(self.reads.get() + 1);
+    }
+}
+
+impl Host for Counted<'_> {
+    fn get(&self, id: &str) -> Result<Value, String> {
+        self.read();
+        self.inner.get(id)
+    }
+    fn query(&self, t: &str, filter: &Value) -> Result<Value, String> {
+        self.read();
+        self.inner.query(t, filter)
+    }
+    fn ends(&self, id: &str, end: &str, offset: u32, limit: u32) -> Result<Vec<String>, String> {
+        self.read();
+        self.inner.ends(id, end, offset, limit)
+    }
+    fn order(&self, ops: &Value) -> Result<Value, String> {
+        self.inner.order(ops)
+    }
+    fn generator(&self, request: &Value) -> Result<Value, String> {
+        self.inner.generator(request)
+    }
+    fn may(&self, id: &str, art: &str) -> Result<bool, String> {
+        self.read();
+        self.inner.may(id, art)
+    }
+    fn may_create(&self, target: &str, t: &str) -> bool {
+        self.read();
+        self.inner.may_create(target, t)
+    }
+    fn me(&self) -> String {
+        self.inner.me()
+    }
+    fn now(&self) -> DateTime<Utc> {
+        self.inner.now()
+    }
+    fn as_carrier(&self, name: &str) -> Result<Box<dyn Host + '_>, String> {
+        self.inner.as_carrier(name)
+    }
+    fn call_data(&self, op: &str, params: &Value) -> Result<Value, String> {
+        self.inner.call_data(op, params)
+    }
+    fn module_rooms(&self) -> Result<Value, String> {
+        self.inner.module_rooms()
+    }
+    fn room_children(&self, room: &str, limit: u32, cursor: &str) -> Result<Value, String> {
+        self.read();
+        self.inner.room_children(room, limit, cursor)
+    }
+}
+
+/// What to do with a holder whose tray would exceed `OVERSIZED` placements.
+#[derive(Clone, Copy, PartialEq)]
+enum TooBig {
+    /// End before writing (`tasks.migrate_incomplete`).
+    Fail,
+    /// Leave it out and name it (`oversized`).
+    Report,
+}
+
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum Stop {
+    /// The filter has no more tasks.
+    Exhausted,
+    /// The next holder does not fit the budget (or one alone used it up).
+    Budget,
+    /// The limit of tasks read is reached.
+    Cap,
+    /// The limit of reads is reached.
+    Reads,
+}
+
+impl Stop {
+    fn reason(self) -> &'static str {
+        match self {
+            Stop::Exhausted => "done",
+            Stop::Budget => "budget",
+            Stop::Cap | Stop::Reads => "cap",
+        }
+    }
+}
+
+/// One pass over the tasks of the filter `held`, planning trays for holders without one: holders
+/// already seen are not read again, and the cost of each new tray is estimated before it is
+/// planned (`TRAY_COST` plus its placements). Only reads. With `TooBig::Report` a holder that
+/// cannot be read is collected in `failed` and the pass goes on.
+struct Sweep<'a> {
+    eligible: &'a dyn Fn(&Value) -> bool,
+    cap: usize,
+    budget: usize,
+    too_big: TooBig,
+    all_tasks: bool,
+    reads: std::cell::Cell<usize>,
+    seen: Vec<String>,
+    planned: Vec<(String, usize)>,
+    oversized: Vec<(String, usize)>,
+    failed: Vec<Value>,
+    cost: usize,
+    read: usize,
+    /// The last task whose holders are all handled.
+    done_after: Option<String>,
+    stop: Stop,
+}
+
+impl<'a> Sweep<'a> {
+    fn new(
+        eligible: &'a dyn Fn(&Value) -> bool,
+        cap: usize,
+        budget: usize,
+        too_big: TooBig,
+    ) -> Self {
+        Sweep {
+            eligible,
+            cap,
+            budget,
+            too_big,
+            all_tasks: false,
+            reads: std::cell::Cell::new(0),
+            seen: vec![],
+            planned: vec![],
+            oversized: vec![],
+            failed: vec![],
+            cost: 0,
+            read: 0,
+            done_after: None,
+            stop: Stop::Exhausted,
+        }
+    }
+
+    fn page(&mut self, host: &dyn Host, after: &Value, limit: usize) -> Result<Value, String> {
+        let request = |all: bool| {
+            let mut q = json!({ "after": after, "limit": limit, "references": true });
+            if !all {
+                q["where"] = json!(HELD_FILTER);
+            }
+            host.query(TASK, &q)
+        };
+        match request(self.all_tasks) {
+            // a kernel that does not take the named filter in a query: go over all tasks
+            Err(e)
+                if !self.all_tasks
+                    && FILTER_REFUSALS
+                        .iter()
+                        .any(|id| error_id(&e).as_deref() == Some(id)) =>
+            {
+                self.all_tasks = true;
+                request(true)
+            }
+            other => other,
+        }
+    }
+
+    /// Reads tasks after `after` (and, with `until`, only those before it) until the filter, a read
+    /// limit or the budget ends the pass.
+    fn run(
+        &mut self,
+        host: &dyn Host,
+        after: Option<String>,
+        until: Option<&str>,
+    ) -> Result<(), String> {
+        let reads = std::cell::Cell::new(self.reads.get());
+        let counted = Counted {
+            inner: host,
+            reads: &reads,
+        };
+        let out = self.run_counted(&counted, after, until);
+        self.reads.set(reads.get());
+        out
+    }
+
+    fn run_counted(
+        &mut self,
+        host: &Counted,
+        after: Option<String>,
+        until: Option<&str>,
+    ) -> Result<(), String> {
+        let mut after = after.map(Value::String).unwrap_or(Value::Null);
+        loop {
+            if self.read >= self.cap {
+                self.stop = Stop::Cap;
+                return Ok(());
+            }
+            let page = self.page(host, &after, (self.cap - self.read).min(100))?;
+            for item in page["items"].as_array().into_iter().flatten() {
+                let Some(id) = item["id"].as_str() else {
+                    continue;
+                };
+                if until.is_some_and(|u| id >= u) {
+                    self.stop = Stop::Exhausted;
+                    return Ok(());
+                }
+                // with the named filter every hit names a holder, so it must show its references; going
+                // over all tasks, a hit without them is taken as a task without references (an
+                // assumption for the server test)
+                if !self.all_tasks
+                    && item.get("references").is_none()
+                    && item.get("referencesTruncated").is_none()
+                {
+                    return Err(internal("the query gave tasks without their references"));
+                }
+                if host.reads.get() >= READ_BUDGET {
+                    self.stop = Stop::Reads;
+                    return Ok(());
+                }
+                self.read += 1;
+                if !self.task(host, item, id)? {
+                    return Ok(());
+                }
+                self.done_after = Some(id.to_string());
+                if self.read >= self.cap {
+                    self.stop = Stop::Cap;
+                    return Ok(());
+                }
+            }
+            after = page["next"].clone();
+            if after.is_null() {
+                self.stop = Stop::Exhausted;
+                return Ok(());
+            }
+        }
+    }
+
+    /// The holders of one task; `false` when the budget or the read limit ends the pass here.
+    fn task(&mut self, host: &Counted, item: &Value, id: &str) -> Result<bool, String> {
+        let mut holders = end_of(host, item, id, "assignees")?;
+        holders.extend(end_of(host, item, id, "escalateTo")?);
+        for holder in holders {
+            if self.seen.contains(&holder) {
+                continue;
+            }
+            if host.reads.get() >= READ_BUDGET {
+                self.stop = Stop::Reads;
+                return Ok(false);
+            }
+            let view = match host.get(&holder) {
+                Ok(v) => v,
+                Err(e) if self.too_big == TooBig::Report => {
+                    self.failed
+                        .push(json!({ "holder": holder, "error": error_id(&e) }));
+                    self.seen.push(holder);
+                    continue;
+                }
+                Err(e) => return Err(with_param(e, "holder", &holder)),
+            };
+            if part(&view, TRAY).is_some() || !(self.eligible)(&view) {
+                self.seen.push(holder);
+                continue;
+            }
+            let first = self.planned.is_empty();
+            let limit = if first {
+                OVERSIZED
+            } else {
+                self.budget.saturating_sub(self.cost + TRAY_COST)
+            };
+            let placements = tray_placements(host, &holder, limit)
+                .map_err(|e| with_param(e, "holder", &holder))?;
+            if first && TRAY_COST + placements > OVERSIZED {
+                match self.too_big {
+                    TooBig::Fail => {
+                        return Err(migrate_incomplete(
+                            json!({ "holder": holder, "placements": placements, "reason": "oversized" }),
+                        ));
+                    }
+                    TooBig::Report => {
+                        self.oversized.push((holder.clone(), placements));
+                        self.seen.push(holder);
+                        continue;
+                    }
+                }
+            }
+            let cost = TRAY_COST + placements;
+            if !first && self.cost + cost > self.budget {
+                self.stop = Stop::Budget;
+                return Ok(false);
+            }
+            self.planned.push((holder.clone(), placements));
+            self.seen.push(holder);
+            self.cost += cost;
+            if cost > self.budget {
+                // a holder that alone exceeds the budget is the only write
+                self.stop = Stop::Budget;
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    }
+
+    fn placements(&self) -> usize {
+        self.planned.iter().map(|(_, p)| p).sum()
+    }
+
+    /// Writes the planned trays, each in its own order; a tray attached meanwhile by another order
+    /// ends the run with `tasks.tray_conflict`. A failure before writing is collected in
+    /// `failed` (`refused` for an object that takes no tray) when `keep_going`; any other error, and
+    /// every failed order (it aborts the whole open order anyway), ends with `params.holder`.
+    fn write(&mut self, host: &dyn Host, keep_going: bool) -> Result<usize, String> {
+        let mut created = 0;
+        for (holder, _) in self.planned.clone() {
+            match try_tray_seen(host, &holder) {
+                Ok((TrayOutcome::Created, _)) => created += 1,
+                // the failed order aborts the whole open order in the kernel: end the run now
+                Ok((_, true)) => {
+                    return Err(error_with(
+                        "tasks.tray_conflict",
+                        409,
+                        "another order gave a holder its tray at the same time; this run ends",
+                        "Nothing to do; the next run continues.",
+                        json!({ "holder": holder }),
+                    ));
+                }
+                Ok(_) => {}
+                Err(TrayFailure::Before(e)) if keep_going => {
+                    let id = error_id(&e);
+                    let error = if id.as_deref() == Some("tasks.not_a_holder") {
+                        json!("refused")
+                    } else {
+                        json!(id)
+                    };
+                    self.failed
+                        .push(json!({ "holder": holder, "error": error }));
+                }
+                Err(f) => return Err(with_param(f.error(), "holder", &holder)),
+            }
+        }
+        Ok(created)
+    }
+}
+
+/// The `error_id` of a kernel or module error, whatever its layout.
+fn error_id(e: &str) -> Option<String> {
+    serde_json::from_str::<Value>(e).ok()?["error_id"]
+        .as_str()
+        .map(String::from)
+}
+
+fn migrate_incomplete(params: Value) -> String {
+    error_with(
+        "tasks.migrate_incomplete",
+        409,
+        "the tasks module could not give every holder of tasks its trays",
+        "The kernel has to run the migration as an upgrade in sections; report this to the operator.",
+        params,
+    )
+}
+
+/// Whether `from` is a readable version (`MAJOR.MINOR.PATCH`) of 0.6.0 or later.
+fn is_current(from: &Value) -> bool {
+    let Some(text) = from.as_str() else {
+        return false;
+    };
+    let parts: Vec<u64> = match text
+        .split('.')
+        .map(|p| p.parse::<u64>())
+        .collect::<Result<Vec<_>, _>>()
+    {
+        Ok(p) if p.len() == 3 => p,
+        _ => return false,
+    };
+    (parts[0], parts[1], parts[2]) >= (0, 6, 0)
+}
+
+/// Hooks `upgrade` and `activate` (`migrate`, as the carrier): every holder named by a task gets
+/// its tray.
+///
+/// - `upgrade` migrates in sections: it ends at once for a readable `from` of 0.6.0 or later, and
+///   otherwise (`from: null`, older or unreadable) reads at most `SCAN_CAP` tasks (and
+///   `READ_BUDGET` reads) and writes trays up to `CHUNK_COST`, answering `{more: true, state:
+///   {after}}` until it answers `{trays, tasks}`; those two count only the last section. A holder
+///   whose tray alone exceeds the budget gets a section of its own; one above `OVERSIZED` ends the
+///   section before its first order with `tasks.migrate_incomplete`.
+/// - `activate` is only a guard: in a new tenant it ends at once; with data it reads up to
+///   `GUARD_SCAN` tasks and writes the missing trays only if they all fit one section, else it
+///   ends with `tasks.migrate_incomplete` before the first order (`params.holders`: at least that
+///   many holders miss their tray; `reason`: `cap`, `budget` or `oversized`).
+///
+/// Writes no task. Kernel errors come back unchanged, with `params.holder`.
+pub fn migrate(host: &dyn Host, params: &Value) -> Result<Value, String> {
+    match params["on"].as_str() {
+        Some("upgrade") => {
+            if is_current(&params["from"]) {
+                return Ok(json!({ "skipped": "current" }));
+            }
+            let after = state_after(params);
+            let mut sweep = Sweep::new(&eligible, SCAN_CAP, CHUNK_COST, TooBig::Fail);
+            sweep.run(host, after.clone(), None)?;
+            let trays = sweep.write(host, false)?;
+            if sweep.stop == Stop::Exhausted {
+                return Ok(json!({ "trays": trays, "tasks": sweep.read }));
+            }
+            Ok(json!({ "more": true, "state": { "after": sweep.done_after.or(after) } }))
+        }
+        Some("activate") => {
+            let mut sweep = Sweep::new(&eligible, GUARD_SCAN, CHUNK_COST, TooBig::Fail);
+            sweep.run(host, None, None)?;
+            let fits = sweep.stop == Stop::Exhausted && sweep.cost <= CHUNK_COST;
+            if !fits {
+                // the holder that did not fit counts too, unless one alone used up the budget
+                let missing = sweep.planned.len()
+                    + usize::from(sweep.stop == Stop::Budget && sweep.cost <= CHUNK_COST);
+                return Err(migrate_incomplete(json!({
+                    "holders": missing, "placements": sweep.placements(), "reason": sweep.stop.reason(),
+                    "scanned": sweep.read, "truncated": matches!(sweep.stop, Stop::Cap | Stop::Reads),
+                })));
+            }
+            let trays = sweep.write(host, false)?;
+            Ok(json!({ "trays": trays, "tasks": sweep.read }))
+        }
+        _ => Err(error(
+            "tasks.bad_params",
+            "migrate runs as the hook upgrade or activate",
+            "Let the kernel run it.",
+            json!({ "on": params["on"] }),
+        )),
+    }
+}
+
+/// How `repairTrays` runs: which holders may keep or get a tray, and whether trays of holders no
+/// longer eligible are taken down. While `eligible` admits everyone the teardown has nothing to
+/// do and does not run.
+pub struct Repair<'a> {
+    pub eligible: &'a dyn Fn(&Value) -> bool,
+    pub teardown: bool,
+}
+
+/// The first ID of the window `repairTrays` starts at on the handle's day: one of 256 points, two
+/// hex digits from the days since a fixed date.
+fn repair_start(now: DateTime<Utc>) -> String {
+    format!(
+        "{:02x}000000-0000-0000-0000-000000000000",
+        repair_day(now) % 256
+    )
+}
+
+/// Days since the fixed date `repairTrays` counts from.
+fn repair_day(now: DateTime<Utc>) -> usize {
+    let (y, m, d) = REPAIR_EPOCH;
+    let epoch = chrono::NaiveDate::from_ymd_opt(y, m, d).unwrap_or_default();
+    (now.date_naive() - epoch).num_days().max(0) as usize
+}
+
+/// Schedule `repairTrays` (daily, as the carrier); see `repair_trays_with`.
+pub fn repair_trays(host: &dyn Host) -> Result<Value, String> {
+    repair_trays_with(
+        host,
+        &Repair {
+            eligible: &eligible,
+            teardown: false,
+        },
+    )
+}
+
+/// `repairTrays` with its policy: only as the carrier (else `tasks.not_permitted`).
+///
+/// - Gives trays to holders that miss one, reading at most `SCAN_CAP` tasks of the filter `held`
+///   from a start point that moves with the day and wraps around, within `CHUNK_COST`. A holder
+///   above `OVERSIZED` is named in `oversized`, not tried; a holder that cannot be read or takes
+///   no tray is named in `failed` and the run goes on. A failed order ends the run: the kernel
+///   aborts the whole open order anyway.
+/// - With `teardown`, a holder `eligible` refuses loses its tray (both ends unlinked, then detached,
+///   in one order; the rules take its placements back; the three ops fit in `TRAY_COST`); its rooms, with the assignments that lie in them, go with the clean-up of a
+///   later run. This path is tested only against the test kernel so far.
+/// - Only a run that created and took down nothing cleans up: it looks at up to `ROOMS_CHECKED`
+///   rooms below `tasks-trays`, a window that moves on by its own size each day, and deletes those no
+///   tray names and that show nothing inside, each in its own order (at most `ORPHAN_ROOMS_MAX`,
+///   `ROOM_PAIR_COST` per pair). A room the carrier may not delete (`may(room, "delete")`, which
+///   is assumed to see content the carrier cannot read) is named in `notEmpty`. That `ends` shows
+///   the tray of a holder the carrier cannot read is assumed too; both are for the server test.
+///
+/// Answers `{created, removed, rooms, scanned, truncated, roomsMore, oversized, notEmpty, failed}`.
+pub fn repair_trays_with(host: &dyn Host, policy: &Repair) -> Result<Value, String> {
+    let trays_room = host.module_rooms()?[TRAYS_ROOM].as_str().map(String::from);
+    let carrier = match &trays_room {
+        Some(r) => host.may(r, &format!("create@{ROOM}"))?,
+        None => false,
+    };
+    let Some(trays_room) = trays_room.filter(|_| carrier) else {
+        return Err(error_with(
+            "tasks.not_permitted",
+            404,
+            "repairTrays runs only as the module's account",
+            "It runs daily on its own; nothing to call.",
+            json!({}),
+        ));
+    };
+    let start = repair_start(host.now());
+    let mut sweep = Sweep::new(policy.eligible, SCAN_CAP, CHUNK_COST, TooBig::Report);
+    sweep.run(host, Some(start.clone()), None)?;
+    if sweep.stop == Stop::Exhausted {
+        sweep.run(host, None, Some(&start))?;
+    }
+    let mut truncated = sweep.stop != Stop::Exhausted;
+    let created = sweep.write(host, true)?;
+    let mut spent = sweep.cost;
+
+    let mut removed = 0;
+    let mut torn_oversized: Vec<String> = vec![];
+    if policy.teardown {
+        let mut after = Value::Null;
+        loop {
+            // a query of the attached type lists the holders carrying it
+            let page = host.query(TRAY, &json!({ "after": after, "limit": 100 }))?;
+            for item in page["items"].as_array().into_iter().flatten() {
+                let Some(holder) = item["id"].as_str() else {
+                    continue;
+                };
+                if (policy.eligible)(item) {
+                    continue;
+                }
+                let placements = tray_placements(host, holder, OVERSIZED)
+                    .map_err(|e| with_param(e, "holder", holder))?;
+                let cost = TRAY_COST + placements;
+                if cost > OVERSIZED {
+                    torn_oversized.push(holder.to_string());
+                    continue;
+                }
+                if spent + cost > CHUNK_COST && spent > 0 {
+                    truncated = true;
+                    continue;
+                }
+                // the kernel refuses to detach a type whose ends are still linked at the end of
+                // the order, so both ends are unlinked first; the rooms stay for the clean-up
+                host.order(&json!([
+                    { "op": "unlink", "id": holder, "end": "taskRoom" },
+                    { "op": "unlink", "id": holder, "end": "watchRoom" },
+                    { "op": "detach", "id": holder, "type": TRAY },
+                ]))
+                .map_err(|e| with_param(e, "holder", holder))?;
+                removed += 1;
+                spent += cost;
+            }
+            after = page["next"].clone();
+            if after.is_null() {
+                break;
+            }
+        }
+    }
+
+    let mut rooms = 0;
+    let mut rooms_more = false;
+    let mut not_empty: Vec<Value> = vec![];
+    if created == 0 && removed == 0 {
+        let children = host.room_children(&trays_room, 1, "")?;
+        rooms_more = children["roomsMore"] == json!(true);
+        let mut all = child_rooms(&children);
+        all.sort();
+        // the window of rooms moves on by its own size each day over the rooms listed
+        let from = if all.is_empty() {
+            0
+        } else {
+            (repair_day(host.now()) * ROOMS_CHECKED) % all.len()
+        };
+        let window: Vec<String> = all
+            .iter()
+            .cycle()
+            .skip(from)
+            .take(all.len().min(ROOMS_CHECKED))
+            .cloned()
+            .collect();
+        truncated |= all.len() > ROOMS_CHECKED;
+        for r in &window {
+            if rooms >= ORPHAN_ROOMS_MAX || spent + ROOM_PAIR_COST / 2 > CHUNK_COST {
+                truncated = true;
+                break;
+            }
+            let owned = !host.ends(r, END_TASK_ROOM_OF, 0, 1)?.is_empty()
+                || !host.ends(r, END_WATCH_ROOM_OF, 0, 1)?.is_empty();
+            if owned {
+                continue;
+            }
+            if !shows_empty(&host.room_children(r, 1, "")?) || !host.may(r, "delete")? {
+                not_empty.push(json!(r));
+                continue;
+            }
+            host.order(&json!([{ "op": "delete", "id": r }]))?;
+            rooms += 1;
+            spent += ROOM_PAIR_COST / 2;
+        }
+    }
+    Ok(json!({
+        "created": created, "removed": removed, "rooms": rooms, "scanned": sweep.read, "truncated": truncated,
+        "roomsMore": rooms_more, "oversized": sweep.oversized.iter().map(|(h, _)| h.clone()).chain(torn_oversized).collect::<Vec<_>>(),
+        "notEmpty": not_empty, "failed": sweep.failed,
+    }))
 }
 
 #[cfg(test)]

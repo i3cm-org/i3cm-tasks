@@ -1,5 +1,5 @@
 import { ns, requires, indexed, partOf, ordered, Ref, Text, DateTime, Enum, Recurrence, AnyObject } from "@i3cm/lib";
-import { Carrier, Person } from "@i3cm/base";
+import { Carrier, Person, Room } from "@i3cm/base";
 
 /**
  * A task. To-dos and tasks are one type. Projects, checklists and series are structure, not
@@ -64,4 +64,17 @@ export class Deadline {
   effect?: Text<"MD">;
   /** Legal or contractual basis of the deadline. */
   basis?: string;
+}
+
+/**
+ * The trays of a rights holder (an account or a group): two rooms the module keeps for it.
+ * Tasks assigned to the holder are placed in `taskRoom`, tasks that would be escalated to it in
+ * `watchRoom`. Written only by the module's account.
+ */
+@ns("tasks") @requires(Carrier)
+export class Tray {
+  /** When the module set the trays up. */
+  @indexed traySince!: DateTime;
+  taskRoom!: Ref<Room, "taskRoomOf", "0..1">;
+  watchRoom!: Ref<Room, "watchRoomOf", "0..1">;
 }

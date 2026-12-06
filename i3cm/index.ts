@@ -1,1 +1,1 @@
-export { Task, Deadline } from "./types/tasks";
+export { Task, Deadline, Tray } from "./types/tasks";
