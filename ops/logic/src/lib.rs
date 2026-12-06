@@ -875,8 +875,8 @@ fn subtask_count(host: &dyn Host, id: &str, limit: usize) -> Result<usize, Strin
 }
 
 /// The order that escalates one task and its estimated cost: 1 for the task, and per target that
-/// is not yet an assignee the subtasks its placement reaches, plus `TRAY_COST` when the target has no
-/// tray yet. The weights are estimates, to be measured on the server.
+/// is not yet an assignee 1 for its link and placement plus the subtasks that placement reaches,
+/// plus `TRAY_COST` when the target has no tray yet. The weights are estimates, to be measured on the server.
 fn plan_escalation(host: &dyn Host, id: &str, now: &str) -> Result<Escalation, String> {
     let view = match host.get(id) {
         Ok(v) => v,
@@ -903,7 +903,8 @@ fn plan_escalation(host: &dyn Host, id: &str, now: &str) -> Result<Escalation, S
             Some(n) => n,
             None => *subtasks.insert(subtask_count(host, id, OVERSIZED)?),
         };
-        cost += n;
+        // the link and the task's own placement in the target's room, and the subtasks it reaches
+        cost += 1 + n;
         let has_tray = host.get(&target).is_ok_and(|v| part(&v, TRAY).is_some());
         if !has_tray {
             cost += TRAY_COST;

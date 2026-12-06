@@ -2364,7 +2364,7 @@ fn with_subtasks(k: &Kernel, id: &str, n: usize) {
 
 #[test]
 fn a_big_task_is_escalated_alone() {
-    // cost of `big`: 1 + 500 subtasks + 20 for a target without a tray
+    // cost of `big`: 1 + (1 + 500 subtasks) + 20 for a target without a tray
     let k = Kernel::with(vec![other("boss")]);
     with_subtasks(&k, "a-big", 500);
     with_subtasks(&k, "b-small", 0);
@@ -2403,4 +2403,22 @@ fn a_doubt_about_rooms_leaves_the_successor_pending() {
     let e = err(k.request("worker", "advance", &json!({ "series": "t1" })));
     assert_eq!(e["error_id"], "tasks.internal");
     assert!(k.occurrences("t1").is_empty());
+}
+
+#[test]
+fn each_new_target_counts_its_link_and_placement() {
+    // 1 + (1 + 0) + 20 = 22 per task: 18 tasks fit the budget of 400, the 19th waits
+    let k = Kernel::with(vec![other("boss")]);
+    for i in 0..19 {
+        with_subtasks(&k, &format!("t{i:02}"), 0);
+    }
+    let r = k.atomic(|| escalate(&k.who("system"))).unwrap();
+    assert_eq!(r["escalated"].as_array().unwrap().len(), 18);
+    // a target already assigned costs nothing more
+    let k = Kernel::with(vec![other("boss")]);
+    for i in 0..30 {
+        with_subtasks(&k, &format!("t{i:02}"), 0);
+        k.objects.borrow_mut().get_mut(&format!("t{i:02}")).unwrap()["references"]["assignees"] = json!(["boss"]);
+    }
+    assert_eq!(k.atomic(|| escalate(&k.who("system"))).unwrap()["escalated"].as_array().unwrap().len(), 30);
 }
