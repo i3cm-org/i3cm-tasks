@@ -31,8 +31,10 @@ const CARRIED: [(&str, &str); 4] = [
 /// Rule of the generator behind every series: it only looks whether the current occurrence is done.
 pub const GENERATOR_RULE: &str = "FREQ=HOURLY";
 
-/// Most tasks one run of `escalate` handles; the rest follows in the next run.
+/// Most tasks one run of `escalate` escalates; the rest follows in the next run.
 pub const ESCALATE_BUDGET: usize = 200;
+/// Most candidates one run of `escalate` looks at, skipped ones included.
+pub const ESCALATE_SCAN_LIMIT: usize = 2000;
 
 /// The module's room for tasks; the next occurrence of a series goes there when no other room fits.
 pub const TASKS_ROOM: &str = "tasks";
@@ -172,6 +174,11 @@ fn end_of(host: &dyn Host, view: &Value, id: &str, end: &str) -> Result<Vec<Stri
         return all_ends(host, id, end);
     }
     Ok(view["references"][end].as_array().map(|a| a.iter().filter_map(|x| x.as_str().map(String::from)).collect()).unwrap_or_default())
+}
+
+/// Whether the view shows the object frozen.
+fn is_frozen(view: &Value) -> bool {
+    view["frozen"] == json!(true)
 }
 
 fn first_end(view: &Value, end: &str) -> Option<String> {
@@ -579,54 +586,36 @@ pub const ESCALATE_DEADLINES: &str = "direction = 'against_us' and status != 'do
 /// Overdue tasks; those with a deadline facet are left to `ESCALATE_DEADLINES`.
 pub const ESCALATE_TASKS: &str = "due < now() and status != 'done' and escalatedAt.empty()";
 
-/// IDs of the tasks to escalate now, at most `ESCALATE_BUDGET`.
-fn escalation_candidates(host: &dyn Host) -> Result<Vec<String>, String> {
-    let mut out: Vec<String> = vec![];
-    for (t, wh, skip_deadlines) in [(DEADLINE, ESCALATE_DEADLINES, false), (TASK, ESCALATE_TASKS, true)] {
-        let mut after = Value::Null;
-        while out.len() < ESCALATE_BUDGET {
-            let page = host.query(t, &json!({ "where": wh, "after": after, "limit": 100 }))?;
-            for item in page["items"].as_array().into_iter().flatten() {
-                if skip_deadlines && part(item, DEADLINE).is_some() {
-                    continue;
-                }
-                if let Some(id) = item["id"].as_str().filter(|id| !out.iter().any(|o| o == id)) {
-                    out.push(id.to_string());
-                }
-            }
-            after = page["next"].clone();
-            if after.is_null() {
-                break;
-            }
-        }
-    }
-    out.truncate(ESCALATE_BUDGET);
-    Ok(out)
-}
-
-/// Why a task cannot be escalated now, as far as can be told before writing: frozen or locked by
-/// someone else (as far as the view shows it), or not writable for the handle's identity.
+/// Why a task cannot be escalated now, as far as can be told before writing: gone since the query,
+/// frozen, or not writable for the handle's identity. Locks are not shown in the view nor in `may`,
+/// so a lock held by someone else aborts the run.
 fn escalation_blocker(host: &dyn Host, view: &Value, id: &str) -> Result<Option<&'static str>, String> {
-    if view["frozen"] == json!(true) || view["_frozen"] == json!(true) {
+    if is_frozen(view) {
         return Ok(Some("frozen"));
     }
-    let foreign_lock = view["locks"].as_array().into_iter().flatten().any(|l| l["mine"] != json!(true) && l["mode"] != "delete");
-    if foreign_lock {
-        return Ok(Some("locked"));
+    match host.may(id, "write") {
+        Ok(true) => Ok(None),
+        Ok(false) => Ok(Some("not_writable")),
+        Err(e) if is_not_found(&e) => Ok(Some("gone")),
+        Err(e) => Err(e),
     }
-    if !host.may(id, "write")? {
-        return Ok(Some("not_writable"));
-    }
-    Ok(None)
 }
 
-/// A kernel error with `params.<key>` added; text that is no error object is left as it is.
+fn is_not_found(e: &str) -> bool {
+    e.contains("\"object.not_found\"")
+}
+
+/// A kernel error with `params.<key>` added; `params` that are no object are kept under
+/// `params.detail`; text that is no error object is left as it is.
 fn with_param(e: String, key: &str, value: &str) -> String {
     match serde_json::from_str::<Value>(&e) {
         Ok(Value::Object(mut m)) => {
-            let params = m.entry("params").or_insert_with(|| json!({}));
+            let params = m.entry("params").or_insert(Value::Null);
             if !params.is_object() {
-                *params = json!({});
+                *params = match params.take() {
+                    Value::Null => json!({}),
+                    old => json!({ "detail": old }),
+                };
             }
             params[key] = json!(value);
             Value::Object(m).to_string()
@@ -638,7 +627,11 @@ fn with_param(e: String, key: &str, value: &str) -> String {
 /// One task of `escalate`: `Ok(None)` when escalated or nothing to do, `Ok(Some(reason))` when
 /// skipped.
 fn escalate_one(host: &dyn Host, id: &str, now: &str, done: &mut Vec<String>) -> Result<Option<&'static str>, String> {
-    let view = host.get(id)?;
+    let view = match host.get(id) {
+        Ok(v) => v,
+        Err(e) if is_not_found(&e) => return Ok(Some("gone")),
+        Err(e) => return Err(e),
+    };
     let Some(task) = part(&view, TASK) else { return Ok(None) };
     if text(task, "escalatedAt").is_some() {
         return Ok(None);
@@ -660,25 +653,51 @@ fn escalate_one(host: &dyn Host, id: &str, now: &str, done: &mut Vec<String>) ->
 
 /// Schedule `escalate` (hourly, as the module's account `tasks:system`): marks the tasks found by
 /// `ESCALATE_DEADLINES` and `ESCALATE_TASKS` with `escalatedAt` and adds the targets of `escalateTo`
-/// to `assignees`. Each task is escalated once; emptying `escalatedAt` arms it again.
+/// to `assignees`. Each task is escalated once; emptying `escalatedAt` arms it again. At most
+/// `ESCALATE_BUDGET` tasks are escalated per run, and at most `ESCALATE_SCAN_LIMIT` candidates
+/// looked at; the rest follows in the next run (`truncated` when the scan limit stopped it).
 ///
 /// The run is one order, so a single refusal undoes all of it. What can be told beforehand is
-/// skipped instead: a frozen task, one locked by someone else (when the view shows locks) and one
-/// the identity may not write. Any other error ends the run with `params.task` added; nothing is
-/// escalated then and the next run tries again. Answers `{escalated: [id, …], skipped: [{id,
-/// reason}, …]}` with `reason` one of `frozen`, `locked`, `not_writable`.
+/// skipped instead: a task gone since the query, a frozen one and one the identity may not write.
+/// Any other error ends the run with `params.task` added; nothing is escalated then and the next
+/// run tries again. Answers `{escalated: [id, …], skipped: [{id, reason}, …], truncated}` with
+/// `reason` one of `gone`, `frozen`, `not_writable`.
 pub fn escalate(host: &dyn Host) -> Result<Value, String> {
     let now = stamp(host.now());
-    let mut done = vec![];
+    let mut done: Vec<String> = vec![];
     let mut skipped = vec![];
-    for id in escalation_candidates(host)? {
-        match escalate_one(host, &id, &now, &mut done) {
-            Ok(Some(reason)) => skipped.push(json!({ "id": id, "reason": reason })),
-            Ok(None) => {}
-            Err(e) => return Err(with_param(e, "task", &id)),
+    let mut seen: Vec<String> = vec![];
+    let mut truncated = false;
+    'scan: for (t, wh, skip_deadlines) in [(DEADLINE, ESCALATE_DEADLINES, false), (TASK, ESCALATE_TASKS, true)] {
+        let mut after = Value::Null;
+        loop {
+            let page = host.query(t, &json!({ "where": wh, "after": after, "limit": 100 }))?;
+            for item in page["items"].as_array().into_iter().flatten() {
+                if skip_deadlines && part(item, DEADLINE).is_some() {
+                    continue;
+                }
+                let Some(id) = item["id"].as_str().filter(|id| !seen.iter().any(|s| s == id)) else { continue };
+                if seen.len() >= ESCALATE_SCAN_LIMIT {
+                    truncated = true;
+                    break 'scan;
+                }
+                seen.push(id.to_string());
+                match escalate_one(host, id, &now, &mut done) {
+                    Ok(Some(reason)) => skipped.push(json!({ "id": id, "reason": reason })),
+                    Ok(None) => {}
+                    Err(e) => return Err(with_param(e, "task", id)),
+                }
+                if done.len() >= ESCALATE_BUDGET {
+                    break 'scan;
+                }
+            }
+            after = page["next"].clone();
+            if after.is_null() {
+                break;
+            }
         }
     }
-    Ok(json!({ "escalated": done, "skipped": skipped }))
+    Ok(json!({ "escalated": done, "skipped": skipped, "truncated": truncated }))
 }
 
 /// The type parts of the next occurrence: `subject` and `description` (not the rule, which stays on

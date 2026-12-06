@@ -88,8 +88,8 @@ struct Kernel {
     placements: RefCell<BTreeMap<String, Vec<(String, String)>>>,
     /// (object, holder, mode)
     locks: RefCell<Vec<(String, &'static str, &'static str)>>,
-    /// Whether the object view shows locks (an open question to the kernel; off by default).
-    locks_visible: bool,
+    /// Views a query still returns for objects deleted since.
+    ghosts: Vec<Value>,
 }
 
 struct As<'a> {
@@ -212,6 +212,11 @@ impl Kernel {
             *self.assignments.borrow_mut() = assignments;
         }
         out
+    }
+
+    /// Freezes an object for good.
+    fn freeze(&self, id: &str) {
+        self.objects.borrow_mut().get_mut(id).unwrap()["frozen"] = json!(true);
     }
 
     fn bump(o: &mut Value) {
@@ -624,9 +629,6 @@ impl Host for As<'_> {
                 }
             }
             o["rooms"] = json!(rooms);
-            if k.locks_visible {
-                o["locks"] = k.locks.borrow().iter().filter(|l| l.0 == id).map(|l| json!({ "mode": l.2, "mine": l.1 == self.who })).collect();
-            }
         }
         // like the kernel: references to objects the identity cannot read are not shown
         if let Some(refs) = o["references"].as_object_mut() {
@@ -645,9 +647,11 @@ impl Host for As<'_> {
         let limit = filter["limit"].as_u64().unwrap_or(100) as usize;
         let after = filter["after"].as_str().unwrap_or("").to_string();
         let ids: Vec<String> = self.k.objects.borrow().keys().filter(|id| id.as_str() > after.as_str()).cloned().collect();
-        let hits: Vec<Value> = ids
-            .iter()
-            .filter_map(|id| self.get(id).ok())
+        let mut views: Vec<Value> = ids.iter().filter_map(|id| self.get(id).ok()).collect();
+        views.extend(self.k.ghosts.iter().filter(|g| g["id"].as_str().unwrap() > after.as_str()).cloned());
+        views.sort_by(|a, b| a["id"].as_str().cmp(&b["id"].as_str()));
+        let hits: Vec<Value> = views
+            .into_iter()
             .filter(|o| {
                 let task = part(o, TASK).cloned().unwrap_or_default();
                 part(o, t).is_some()
@@ -1260,7 +1264,7 @@ fn escalation_marks_and_assigns_once() {
     ]);
     let system = k.who("system");
     let r = escalate(&system).unwrap();
-    assert_eq!(r, json!({ "escalated": ["b-deadline", "a-task"], "skipped": [] }));
+    assert_eq!(r, json!({ "escalated": ["b-deadline", "a-task"], "skipped": [], "truncated": false }));
     assert_eq!(k.attr("a-task", "escalatedAt"), "2026-11-27T15:00:00Z");
     assert_eq!(k.refs("a-task", "assignees"), json!(["p1", "boss"]));
     assert_eq!(k.refs("b-deadline", "assignees"), json!(["boss"]));
@@ -1268,7 +1272,7 @@ fn escalation_marks_and_assigns_once() {
     assert_eq!(k.attr("d-not-yet", "escalatedAt"), Value::Null);
     // a second run escalates nothing again
     let writes = k.writes();
-    assert_eq!(escalate(&system).unwrap(), json!({ "escalated": [], "skipped": [] }));
+    assert_eq!(escalate(&system).unwrap(), json!({ "escalated": [], "skipped": [], "truncated": false }));
     assert_eq!(k.writes(), writes);
 }
 
@@ -1298,46 +1302,36 @@ fn three_overdue() -> Kernel {
 
 #[test]
 fn escalation_skips_a_frozen_or_unwritable_task() {
-    // A18: the middle one frozen
+    // the middle one frozen
     let k = three_overdue();
-    k.objects.borrow_mut().get_mut("b").unwrap()["frozen"] = json!(true);
+    k.freeze("b");
     let r = k.atomic(|| escalate(&k.who("system"))).unwrap();
-    assert_eq!(r, json!({ "escalated": ["a", "c"], "skipped": [{ "id": "b", "reason": "frozen" }] }));
+    assert_eq!(r, json!({ "escalated": ["a", "c"], "skipped": [{ "id": "b", "reason": "frozen" }], "truncated": false }));
     assert_eq!(k.attr("b", "escalatedAt"), Value::Null);
     assert_eq!(k.refs("b", "assignees"), json!([]));
     assert_eq!(k.attr("c", "escalatedAt"), "2026-11-27T15:00:00Z");
 
-    // A18: the middle one not writable for the carrier
+    // the middle one not writable for the carrier
     let mut k = three_overdue();
     k.unwritable = ["b".to_string()].into();
     let r = k.atomic(|| escalate(&k.who("system"))).unwrap();
-    assert_eq!(r, json!({ "escalated": ["a", "c"], "skipped": [{ "id": "b", "reason": "not_writable" }] }));
+    assert_eq!(r, json!({ "escalated": ["a", "c"], "skipped": [{ "id": "b", "reason": "not_writable" }], "truncated": false }));
     assert_eq!(k.attr("b", "escalatedAt"), Value::Null);
 }
 
 #[test]
-fn escalation_skips_a_task_the_view_shows_locked_by_someone_else() {
-    let k = three_overdue();
-    k.objects.borrow_mut().get_mut("b").unwrap()["locks"] = json!([{ "mode": "write", "mine": false }]);
-    // a lock of the identity's own, or one in mode delete, does not hinder writing
-    k.objects.borrow_mut().get_mut("c").unwrap()["locks"] = json!([{ "mode": "write", "mine": true }, { "mode": "delete", "mine": false }]);
-    let r = k.atomic(|| escalate(&k.who("system"))).unwrap();
-    assert_eq!(r, json!({ "escalated": ["a", "c"], "skipped": [{ "id": "b", "reason": "locked" }] }));
-}
-
-#[test]
 fn a_frozen_overdue_deadline_is_skipped() {
-    // A33: found through ESCALATE_DEADLINES
+    // found through ESCALATE_DEADLINES
     let k = Kernel::with(vec![deadline_task("d1", "against_us", true, json!({ "escalateTo": ["boss"] })), other("boss")]);
-    k.objects.borrow_mut().get_mut("d1").unwrap()["frozen"] = json!(true);
+    k.freeze("d1");
     let r = k.atomic(|| escalate(&k.who("system"))).unwrap();
-    assert_eq!(r, json!({ "escalated": [], "skipped": [{ "id": "d1", "reason": "frozen" }] }));
+    assert_eq!(r, json!({ "escalated": [], "skipped": [{ "id": "d1", "reason": "frozen" }], "truncated": false }));
     assert_eq!(k.writes(), 0);
 }
 
 #[test]
 fn an_unforeseen_refusal_ends_the_run_with_the_task() {
-    // A19: the kernel refuses the middle one; the run is one order, so nothing stays escalated
+    // the kernel refuses the middle one; the run is one order, so nothing stays escalated
     for refusal in ["lock.held", "placement.denied"] {
         let mut k = three_overdue();
         k.refuse = [("b".to_string(), refusal)].into();
@@ -1384,7 +1378,6 @@ fn rename_op(task: &str, subject: &str) -> Value {
 
 #[test]
 fn assigning_places_the_task_in_the_holders_task_room() {
-    // A1
     let k = world();
     k.give_tray("h");
     k.add_task("t", "r1", json!({ "status": "open" }), json!({}));
@@ -1401,7 +1394,6 @@ fn assigning_places_the_task_in_the_holders_task_room() {
 
 #[test]
 fn unassigning_takes_the_placement_back() {
-    // A3
     let k = world();
     k.give_tray("h");
     k.add_task("t", "r1", json!({ "status": "open" }), json!({}));
@@ -1418,7 +1410,6 @@ fn unassigning_takes_the_placement_back() {
 
 #[test]
 fn a_holder_without_a_tray_is_passed_over() {
-    // A5
     let k = world();
     k.add_task("t", "r1", json!({ "status": "open" }), json!({}));
     k.who("worker").order(&assign_op("t", "h")).unwrap();
@@ -1429,7 +1420,6 @@ fn a_holder_without_a_tray_is_passed_over() {
 
 #[test]
 fn the_rights_of_the_whole_pass_to_its_parts() {
-    // A13 (rights only; where the part lies is left to the server test)
     let k = world();
     k.give_tray("h");
     k.add_task("p", "r1", json!({ "status": "open" }), json!({ "assignees": ["h"] }));
@@ -1444,7 +1434,7 @@ fn the_rights_of_the_whole_pass_to_its_parts() {
 
 #[test]
 fn the_tray_is_seen_only_by_the_carrier() {
-    // A27 (as far as the test kernel goes; the profiles themselves follow with the module file)
+    // as far as the test kernel goes; the profiles themselves follow with the module file
     let k = world();
     k.give_tray("h");
     k.give_tray("e");
@@ -1460,7 +1450,6 @@ fn the_tray_is_seen_only_by_the_carrier() {
 
 #[test]
 fn the_deadline_facet_comes_with_the_task() {
-    // A28
     let k = world();
     k.give_tray("h");
     k.add_task("t", "r1", json!({ "status": "open" }), json!({}));
@@ -1475,7 +1464,6 @@ fn the_deadline_facet_comes_with_the_task() {
 
 #[test]
 fn an_escalated_task_lies_in_both_rooms_of_the_target() {
-    // A29
     let k = world();
     k.give_tray("e");
     k.add_task("t", "r1", json!({ "status": "open", "eligible": true }), json!({ "escalateTo": ["e"] }));
@@ -1484,14 +1472,13 @@ fn an_escalated_task_lies_in_both_rooms_of_the_target() {
     assert!(!e.may("t", "write").unwrap());
     assert_eq!(err_id(e.order(&rename_op("t", "Not mine"))), "rights.denied");
     let r = k.request(CARRIER, "escalate", &json!({})).unwrap();
-    assert_eq!(r, json!({ "escalated": ["t"], "skipped": [] }));
+    assert_eq!(r, json!({ "escalated": ["t"], "skipped": [], "truncated": false }));
     assert_eq!(k.placements_of("t"), placed(&[("r1", ""), ("e-watch", "rule:tasks:watched"), ("e-tasks", "rule:tasks:assigned")]));
     assert!(e.may("t", "write").unwrap());
 }
 
 #[test]
 fn members_of_a_group_come_and_go_without_the_module() {
-    // A30
     let k = world();
     k.give_tray("g");
     k.join("m", "g");
@@ -1509,7 +1496,6 @@ fn members_of_a_group_come_and_go_without_the_module() {
 
 #[test]
 fn a_task_left_in_no_room_goes_to_the_fallback_room() {
-    // A39
     let k = world();
     k.give_tray("h");
     k.add_task("t", "r1", json!({ "status": "open" }), json!({ "assignees": ["h"] }));
@@ -1524,7 +1510,6 @@ fn a_task_left_in_no_room_goes_to_the_fallback_room() {
 
 #[test]
 fn only_operations_that_name_the_carrier_may_impersonate_it() {
-    // A41 (escalate); migrate and repairTrays follow with their operations
     let k = world();
     let e = err(k.handle(CARRIER, declared("escalate")).carrier("system").map(|_| json!({})));
     assert_eq!(e["error_id"], "module.impersonate_denied");
@@ -1548,7 +1533,7 @@ fn a_hook_only_operation_runs_only_as_a_hook() {
 
 #[test]
 fn place_needs_read() {
-    // the kernel's rule (A14), so that the test kernel does not let the module rely on less
+    // the kernel's rule, so that the test kernel does not let the module rely on less
     let k = world();
     k.assign("placer", "trays", ROOM_TRAYS);
     k.give_tray("h");
@@ -1563,21 +1548,19 @@ fn place_needs_read() {
 
 #[test]
 fn frozen_objects_and_locks_stop_writing() {
-    let mut k = world();
+    let k = world();
     k.add_task("t", "r1", json!({ "status": "open", "eligible": true }), json!({}));
     k.add_task("u", "r1", json!({ "status": "open", "eligible": true }), json!({}));
     k.locks.borrow_mut().push(("t".into(), "m", "write"));
     assert_eq!(err_id(k.who("worker").order(&rename_op("t", "x"))), "lock.held");
-    k.objects.borrow_mut().get_mut("u").unwrap()["frozen"] = json!(true);
+    k.freeze("u");
     assert_eq!(err_id(k.who("worker").order(&rename_op("u", "x"))), "object.frozen");
     // a frozen object may still be placed
     k.who(CARRIER).order(&json!([{ "op": "place", "id": "u", "room": "r2" }])).unwrap();
-    // the view does not show locks unless the kernel says so; then escalate skips the locked task
-    let r = k.request(CARRIER, "escalate", &json!({}));
-    assert_eq!(err(r)["params"]["task"], "t");
-    k.locks_visible = true;
-    let r = k.request(CARRIER, "escalate", &json!({})).unwrap();
-    assert_eq!(r["skipped"], json!([{ "id": "t", "reason": "locked" }, { "id": "u", "reason": "frozen" }]));
+    // escalate cannot see the lock beforehand: the run ends with the kernel's refusal
+    let e = err(k.request(CARRIER, "escalate", &json!({})));
+    assert_eq!(e["error_id"], "lock.held");
+    assert_eq!(e["params"]["task"], "t");
 }
 
 #[test]
@@ -1609,7 +1592,7 @@ fn series_in_rooms() -> Kernel {
 
 #[test]
 fn the_next_occurrence_is_created_in_the_ordinary_room() {
-    // A21: the completed occurrence lies in r1 and in h's tray room, which sorts first
+    // the completed occurrence lies in r1 and in h's tray room, which sorts first
     let k = series_in_rooms();
     assert_eq!(k.who("worker").get("t1").unwrap()["rooms"], json!(["r1", "h-tasks"]));
     let r = k.request("worker", "complete", &json!({ "id": "t1" })).unwrap();
@@ -1617,14 +1600,14 @@ fn the_next_occurrence_is_created_in_the_ordinary_room() {
     // created in r1; the rule adds the tray room
     assert_eq!(k.placements_of("new-1"), placed(&[("r1", ""), ("h-tasks", "rule:tasks:assigned")]));
     assert_eq!(*k.data_calls.borrow(), vec![("worker", TRAY_ROOMS_OP.to_string())]);
-    // A42: the carrier read, and nothing was written as the carrier
+    // the carrier read, and nothing was written as the carrier
     assert!(k.write_attempts.borrow().iter().all(|(who, _)| *who == "worker"));
     assert!(k.log.borrow().iter().all(|(who, _)| *who == "worker"));
 }
 
 #[test]
 fn advance_and_adopt_choose_the_room_the_same_way() {
-    // A21 and A42 through advance: h completes, the owner's generator follows
+    // through advance: h completes, the owner's generator follows
     let k = series_in_rooms();
     assert_eq!(k.request("h", "complete", &json!({ "id": "t1" })).unwrap()["pending"], true);
     assert_eq!(k.request("worker", "advance", &json!({ "series": "t1" })).unwrap()["next"], "new-1");
@@ -1662,7 +1645,7 @@ fn rooms_the_identity_may_not_create_in_are_not_asked_about() {
 
 #[test]
 fn a_view_with_one_room_keeps_it_and_asks_nothing() {
-    // A21 with a view that names only `room` (older kernels): no call of trayRooms
+    // a view that names only `room` (older kernels): no call of trayRooms
     let k = started();
     let r = complete(&k.who("owner"), &json!({ "id": "t1" })).unwrap();
     assert_eq!(k.obj(r["next"].as_str().unwrap())["room"], "r1");
@@ -1687,7 +1670,7 @@ fn tray_rooms_names_only_tray_rooms_from_its_input() {
 
 #[test]
 fn the_read_only_handle_never_reaches_the_kernel_with_a_write() {
-    // A42: the carrier handle wrapped as in trayRooms tries to write
+    // the carrier handle wrapped as in trayRooms tries to write
     let k = series_in_rooms();
     let outer = k.handle("worker", declared("trayRooms"));
     let carrier = outer.as_carrier("system").unwrap();
@@ -1709,4 +1692,43 @@ fn only_a_data_source_can_be_called_as_one() {
     let h = k.handle("worker", declared("complete"));
     assert_eq!(err_id(h.call_data("tasks:escalate", &json!({}))), "module.not_data_source");
     assert_eq!(err_id(h.call_data("tasks:onDone", &json!({}))), "module.hook_only");
+}
+
+#[test]
+fn skipped_tasks_do_not_use_up_the_budget() {
+    // 201 tasks the carrier may not write come first; the writable one after them is still reached
+    let mut tasks: Vec<Value> = (0..201).map(|i| task_view(&format!("a{i:03}"), json!({ "status": "open", "eligible": true }))).collect();
+    tasks.push(task_view("z", json!({ "status": "open", "eligible": true })));
+    let mut k = Kernel::with(tasks);
+    k.unwritable = (0..201).map(|i| format!("a{i:03}")).collect();
+    let r = k.atomic(|| escalate(&k.who("system"))).unwrap();
+    assert_eq!(r["escalated"], json!(["z"]));
+    assert_eq!(r["skipped"].as_array().unwrap().len(), 201);
+    assert_eq!(r["truncated"], false);
+}
+
+#[test]
+fn the_scan_limit_ends_a_run_of_skipped_tasks() {
+    let n = ESCALATE_SCAN_LIMIT + 1;
+    let tasks: Vec<Value> = (0..n).map(|i| task_view(&format!("a{i:04}"), json!({ "status": "open", "eligible": true }))).collect();
+    let mut k = Kernel::with(tasks);
+    k.unwritable = (0..n).map(|i| format!("a{i:04}")).collect();
+    let r = k.atomic(|| escalate(&k.who("system"))).unwrap();
+    assert_eq!(r["skipped"].as_array().unwrap().len(), ESCALATE_SCAN_LIMIT);
+    assert_eq!(r["truncated"], true);
+}
+
+#[test]
+fn a_task_gone_since_the_query_is_skipped() {
+    let mut k = three_overdue();
+    let b = k.objects.borrow_mut().remove("b").unwrap();
+    k.ghosts.push(b);
+    let r = k.atomic(|| escalate(&k.who("system"))).unwrap();
+    assert_eq!(r, json!({ "escalated": ["a", "c"], "skipped": [{ "id": "b", "reason": "gone" }], "truncated": false }));
+}
+
+#[test]
+fn params_that_are_no_object_are_kept() {
+    let e: Value = serde_json::from_str(&with_param(r#"{"error_id":"x","params":"why"}"#.into(), "task", "t1")).unwrap();
+    assert_eq!(e["params"], json!({ "detail": "why", "task": "t1" }));
 }
