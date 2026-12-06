@@ -4,9 +4,10 @@
 //! By default the kernel knows no rooms: a few sets decide what an identity may read, write and
 //! create. `world()` builds one with rooms instead: rooms as objects with a parent room, several
 //! placements per object with their origin, profiles assigned to holders (accounts and groups) at
-//! rooms and valid below them, parts that pass on the rights of their whole, trays attached to
-//! holders, the module's two placement rules re-evaluated after every order (also when a tray is
-//! attached) with the fallback room, `place` only with read, frozen objects and locks. Operations
+//! rooms and valid below them, parts that lie (origin `whole`) in the rooms of their wholes up to
+//! four levels and so get their rights, trays attached to holders (also by an `attach` order), the
+//! module's two placement rules evaluated once at the end of each order with the fallback room,
+//! `place` only with read, frozen objects and locks. Operations
 //! run as declared in the module: only those that name the carrier may impersonate it, a hook-only
 //! operation runs only as a hook, and a data source only reads.
 
@@ -22,6 +23,8 @@ const ROOM: &str = "base:Room";
 const HOLDER: &str = "base:Carrier";
 const GROUP: &str = "base:Group";
 const TRAY: &str = "tasks:Tray";
+/// Levels of wholes whose rights and rooms a part gets.
+const INHERIT_DEPTH: usize = 4;
 /// Holder every identity belongs to; it only reads accounts and groups.
 const EVERYONE: &str = "everyone";
 
@@ -146,6 +149,11 @@ impl Kernel {
         self.atomic(|| dispatch(&self.handle(who, ctx), op, params))
     }
 
+    /// An order of `who` through the API (`POST /v1/orders`).
+    fn order_as(&self, who: &'static str, ops: &Value) -> Result<Value, String> {
+        self.atomic(|| self.who(who).order(ops))
+    }
+
     /// A hook running `op` in the identity of the order.
     fn hook(&self, who: &'static str, op: &str, params: &Value) -> Result<Value, String> {
         let ctx = declared(op);
@@ -204,6 +212,10 @@ impl Kernel {
         let placements = self.placements.borrow().clone();
         let assignments = self.assignments.borrow().clone();
         let out = f();
+        if out.is_ok() && self.world {
+            // the kernel evaluates the placement rules once, at the end of the order
+            self.apply_rules();
+        }
         if out.is_err() {
             *self.objects.borrow_mut() = objects;
             *self.generators.borrow_mut() = generators;
@@ -262,19 +274,10 @@ impl Kernel {
         })
     }
 
-    /// The rooms whose rights count for an object: its own and those of its wholes (`parent`).
+    /// The rooms whose rights count for an object: those it lies in, which for a part include the
+    /// rooms of its wholes (origin `whole`, see `apply_rules`).
     fn rights_rooms(&self, id: &str) -> Vec<String> {
-        let mut out = vec![];
-        let mut cur = Some(id.to_string());
-        let mut seen = HashSet::new();
-        while let Some(c) = cur {
-            if !seen.insert(c.clone()) {
-                break;
-            }
-            out.extend(self.placements.borrow().get(&c).into_iter().flatten().map(|(r, _)| r.clone()));
-            cur = self.objects.borrow().get(&c).and_then(|o| first(o, "parent"));
-        }
-        out
+        self.rooms_of(id)
     }
 
     /// A room is readable for whoever holds an assignment at it or above it.
@@ -342,6 +345,34 @@ impl Kernel {
             }
             if list.is_empty() {
                 list.push((ROOM_TASKS.to_string(), "fallback".to_string()));
+            }
+        }
+        // parts lie in the rooms of their wholes, up to `INHERIT_DEPTH` levels above them
+        let own = |placements: &BTreeMap<String, Vec<(String, String)>>, id: &str| -> Vec<String> {
+            placements.get(id).into_iter().flatten().filter(|(_, o)| o != "whole").map(|(r, _)| r.clone()).collect()
+        };
+        let mut wholes: Vec<(String, Vec<(String, String)>)> = vec![];
+        for (id, o) in objects.iter().filter(|(_, o)| part(o, TASK).is_some()) {
+            let mut want: Vec<(String, String)> = vec![];
+            let mut cur = first(o, "parent");
+            for _ in 0..INHERIT_DEPTH {
+                let Some(w) = cur else { break };
+                for r in own(&placements, &w) {
+                    if !want.iter().any(|(x, _)| *x == r) {
+                        want.push((r, "whole".to_string()));
+                    }
+                }
+                cur = objects.get(&w).and_then(|o| first(o, "parent"));
+            }
+            wholes.push((id.clone(), want));
+        }
+        for (id, want) in wholes {
+            let list = placements.entry(id).or_default();
+            list.retain(|(r, origin)| origin != "whole" || want.contains(&(r.clone(), origin.clone())));
+            for w in want {
+                if !list.contains(&w) {
+                    list.push(w);
+                }
             }
         }
     }
@@ -487,6 +518,11 @@ impl<'a> As<'a> {
 
     /// Checks of a write on an existing object: read, frozen, write, a lock of someone else.
     fn check_write(&self, id: &str) -> Result<(), String> {
+        self.check_write_type(id, None)
+    }
+
+    /// As `check_write`, with write needed only on type `t` when given (an end of that type).
+    fn check_write_type(&self, id: &str, t: Option<&str>) -> Result<(), String> {
         let k = self.k;
         if !k.objects.borrow().contains_key(id) || !k.can(self.who, "read", id, None) {
             return Err(not_found());
@@ -494,7 +530,7 @@ impl<'a> As<'a> {
         if k.objects.borrow()[id]["frozen"] == json!(true) {
             return Err(json!({ "error_id": "object.frozen", "params": { "id": id } }).to_string());
         }
-        if k.world && !k.can(self.who, "write", id, None) {
+        if k.world && !k.can(self.who, "write", id, t) {
             return Err(json!({ "error_id": "rights.denied", "params": { "id": id } }).to_string());
         }
         if k.locks.borrow().iter().any(|(o, holder, mode)| o == id && *holder != self.who && *mode != "delete") {
@@ -551,7 +587,8 @@ impl<'a> As<'a> {
                     if !k.objects.borrow().contains_key(&to) || !k.can(self.who, "read", &to, None) {
                         return Err(kernel_error("rights.denied"));
                     }
-                    self.check_write(&from)?;
+                    let owner = op["reference"].as_str().unwrap().rsplit_once('.').map(|(t, _)| t.to_string());
+                    self.check_write_type(&from, owner.as_deref())?;
                     let mut objects = k.objects.borrow_mut();
                     let o = objects.get_mut(&from).ok_or_else(not_found)?;
                     o["references"].as_object_mut().unwrap().entry(end).or_insert(json!([])).as_array_mut().unwrap().push(json!(to));
@@ -599,7 +636,26 @@ impl<'a> As<'a> {
                     }
                     k.placements.borrow_mut().entry(id.into()).or_default().push((room, String::new()));
                 }
-                other => panic!("unexpected op {other}"),
+                "attach" => {
+                    // `{"op": "attach", "id", "type", "values"?}`: needs create on the type where the
+                    // host lies, no write on the host
+                    let id = op["id"].as_str().unwrap();
+                    let t = op["type"].as_str().unwrap();
+                    if !k.can(self.who, "read", id, None) {
+                        return Err(not_found());
+                    }
+                    if part(&k.obj(id), t).is_some() {
+                        return Err(json!({ "error_id": "type.already_attached", "status": 409, "params": { "id": id, "type": t } }).to_string());
+                    }
+                    if !k.granted(self.who, "create", t, &k.rooms_of(id)) {
+                        return Err(kernel_error("rights.denied"));
+                    }
+                    let mut objects = k.objects.borrow_mut();
+                    let o = objects.get_mut(id).unwrap();
+                    o["parts"].as_array_mut().unwrap().push(json!({ "type": t, "attributes": op.get("values").cloned().unwrap_or(json!({})) }));
+                    Kernel::bump(o);
+                }
+                other => return Err(json!({ "error_id": "order.bad_op", "params": { "op": other } }).to_string()),
             }
         }
         Ok(Value::Object(created))
@@ -703,13 +759,9 @@ impl Host for As<'_> {
         let objects = self.k.objects.borrow().clone();
         let placements = self.k.placements.borrow().clone();
         let out = self.apply(&ops);
-        match &out {
-            Err(_) => {
-                *self.k.objects.borrow_mut() = objects;
-                *self.k.placements.borrow_mut() = placements;
-            }
-            Ok(_) if self.k.world => self.k.apply_rules(),
-            Ok(_) => {}
+        if out.is_err() {
+            *self.k.objects.borrow_mut() = objects;
+            *self.k.placements.borrow_mut() = placements;
         }
         out
     }
@@ -1383,12 +1435,12 @@ fn assigning_places_the_task_in_the_holders_task_room() {
     k.add_task("t", "r1", json!({ "status": "open" }), json!({}));
     let h = k.who("h");
     assert_eq!(err_id(h.get("t")), "object.not_found");
-    k.who("worker").order(&assign_op("t", "h")).unwrap();
+    k.order_as("worker", &assign_op("t", "h")).unwrap();
     assert_eq!(k.placements_of("t"), placed(&[("r1", ""), ("h-tasks", "rule:tasks:assigned")]));
     // h reads and writes the task, and sees only the room it may read
     assert_eq!(h.get("t").unwrap()["rooms"], json!(["h-tasks"]));
     assert!(h.may("t", "write").unwrap());
-    h.order(&rename_op("t", "Mine now")).unwrap();
+    k.order_as("h", &rename_op("t", "Mine now")).unwrap();
     assert_eq!(k.attr("t", "subject"), "Mine now");
 }
 
@@ -1397,9 +1449,8 @@ fn unassigning_takes_the_placement_back() {
     let k = world();
     k.give_tray("h");
     k.add_task("t", "r1", json!({ "status": "open" }), json!({}));
-    let worker = k.who("worker");
-    worker.order(&assign_op("t", "h")).unwrap();
-    worker.order(&unassign_op("t", "h")).unwrap();
+    k.order_as("worker", &assign_op("t", "h")).unwrap();
+    k.order_as("worker", &unassign_op("t", "h")).unwrap();
     assert_eq!(k.placements_of("t"), placed(&[("r1", "")]));
     assert_eq!(err_id(k.who("h").get("t")), "object.not_found");
     assert!(!k.who("h").may("t", "write").unwrap());
@@ -1412,7 +1463,7 @@ fn unassigning_takes_the_placement_back() {
 fn a_holder_without_a_tray_is_passed_over() {
     let k = world();
     k.add_task("t", "r1", json!({ "status": "open" }), json!({}));
-    k.who("worker").order(&assign_op("t", "h")).unwrap();
+    k.order_as("worker", &assign_op("t", "h")).unwrap();
     assert_eq!(k.refs("t", "assignees"), json!(["h"]));
     assert_eq!(k.placements_of("t"), placed(&[("r1", "")]));
     assert_eq!(err_id(k.who("h").get("t")), "object.not_found");
@@ -1427,9 +1478,11 @@ fn the_rights_of_the_whole_pass_to_its_parts() {
     let h = k.who("h");
     assert!(h.get("u").is_ok());
     assert!(h.may("u", "write").unwrap());
-    h.order(&rename_op("u", "Part")).unwrap();
+    k.order_as("h", &rename_op("u", "Part")).unwrap();
     assert_eq!(k.attr("u", "subject"), "Part");
-    assert_eq!(k.placements_of("u"), placed(&[("r2", "")]));
+    // the part lies in the rooms of its whole as well
+    assert_eq!(k.placements_of("u"), placed(&[("r2", ""), ("r1", "whole"), ("h-tasks", "whole")]));
+    assert_eq!(k.who("h").get("u").unwrap()["rooms"], json!(["h-tasks"]));
 }
 
 #[test]
@@ -1454,11 +1507,11 @@ fn the_deadline_facet_comes_with_the_task() {
     k.give_tray("h");
     k.add_task("t", "r1", json!({ "status": "open" }), json!({}));
     k.objects.borrow_mut().get_mut("t").unwrap()["parts"].as_array_mut().unwrap().push(json!({ "type": DEADLINE, "attributes": { "direction": "against_us" } }));
-    k.who("worker").order(&assign_op("t", "h")).unwrap();
+    k.order_as("worker", &assign_op("t", "h")).unwrap();
     let h = k.who("h");
     assert!(part(&h.get("t").unwrap(), DEADLINE).is_some());
     assert!(h.may("t", "write@tasks:Deadline").unwrap());
-    h.order(&json!([{ "op": "update", "id": "t", "types": { DEADLINE: { "effect": "Penalty" } } }])).unwrap();
+    k.order_as("h", &json!([{ "op": "update", "id": "t", "types": { DEADLINE: { "effect": "Penalty" } } }])).unwrap();
     assert_eq!(part(&k.obj("t"), DEADLINE).unwrap()["effect"], "Penalty");
 }
 
@@ -1470,7 +1523,7 @@ fn an_escalated_task_lies_in_both_rooms_of_the_target() {
     let e = k.who("e");
     assert!(e.get("t").is_ok());
     assert!(!e.may("t", "write").unwrap());
-    assert_eq!(err_id(e.order(&rename_op("t", "Not mine"))), "rights.denied");
+    assert_eq!(err_id(k.order_as("e", &rename_op("t", "Not mine"))), "rights.denied");
     let r = k.request(CARRIER, "escalate", &json!({})).unwrap();
     assert_eq!(r, json!({ "escalated": ["t"], "skipped": [], "truncated": false }));
     assert_eq!(k.placements_of("t"), placed(&[("r1", ""), ("e-watch", "rule:tasks:watched"), ("e-tasks", "rule:tasks:assigned")]));
@@ -1489,7 +1542,7 @@ fn members_of_a_group_come_and_go_without_the_module() {
     k.join("n", "g");
     k.leave("m", "g");
     assert!(k.who("n").may("t", "write").unwrap());
-    k.who("n").order(&rename_op("t", "Ours")).unwrap();
+    k.order_as("n", &rename_op("t", "Ours")).unwrap();
     assert!(k.who("m").get("t").is_err());
     assert_eq!(k.writes(), writes + 1);
 }
@@ -1502,7 +1555,7 @@ fn a_task_left_in_no_room_goes_to_the_fallback_room() {
     // the ordinary placement has ended; only the rule's is left
     k.placements.borrow_mut().get_mut("t").unwrap().retain(|p| !p.1.is_empty());
     assert_eq!(k.placements_of("t"), placed(&[("h-tasks", "rule:tasks:assigned")]));
-    k.who("worker").order(&unassign_op("t", "h")).unwrap();
+    k.order_as("worker", &unassign_op("t", "h")).unwrap();
     assert_eq!(k.placements_of("t"), placed(&[(ROOM_TASKS, "fallback")]));
     assert!(k.who("h").get("t").is_err());
     assert!(k.who("reader").get("t").is_ok());
@@ -1539,10 +1592,10 @@ fn place_needs_read() {
     k.give_tray("h");
     k.add_task("t", "r1", json!({ "status": "open" }), json!({}));
     let place = json!([{ "op": "place", "id": "t", "room": "h-tasks" }]);
-    assert_eq!(err_id(k.who("placer").order(&place)), "object.not_found");
+    assert_eq!(err_id(k.order_as("placer", &place)), "object.not_found");
     assert_eq!(k.placements_of("t"), placed(&[("r1", "")]));
     // the carrier reads the task and may place it there
-    k.who(CARRIER).order(&place).unwrap();
+    k.order_as(CARRIER, &place).unwrap();
     assert_eq!(k.placements_of("t"), placed(&[("r1", ""), ("h-tasks", "")]));
 }
 
@@ -1552,11 +1605,11 @@ fn frozen_objects_and_locks_stop_writing() {
     k.add_task("t", "r1", json!({ "status": "open", "eligible": true }), json!({}));
     k.add_task("u", "r1", json!({ "status": "open", "eligible": true }), json!({}));
     k.locks.borrow_mut().push(("t".into(), "m", "write"));
-    assert_eq!(err_id(k.who("worker").order(&rename_op("t", "x"))), "lock.held");
+    assert_eq!(err_id(k.order_as("worker", &rename_op("t", "x"))), "lock.held");
     k.freeze("u");
-    assert_eq!(err_id(k.who("worker").order(&rename_op("u", "x"))), "object.frozen");
+    assert_eq!(err_id(k.order_as("worker", &rename_op("u", "x"))), "object.frozen");
     // a frozen object may still be placed
-    k.who(CARRIER).order(&json!([{ "op": "place", "id": "u", "room": "r2" }])).unwrap();
+    k.order_as(CARRIER, &json!([{ "op": "place", "id": "u", "room": "r2" }])).unwrap();
     // escalate cannot see the lock beforehand: the run ends with the kernel's refusal
     let e = err(k.request(CARRIER, "escalate", &json!({})));
     assert_eq!(e["error_id"], "lock.held");
@@ -1731,4 +1784,56 @@ fn a_task_gone_since_the_query_is_skipped() {
 fn params_that_are_no_object_are_kept() {
     let e: Value = serde_json::from_str(&with_param(r#"{"error_id":"x","params":"why"}"#.into(), "task", "t1")).unwrap();
     assert_eq!(e["params"], json!({ "detail": "why", "task": "t1" }));
+}
+
+#[test]
+fn rights_of_a_whole_reach_four_levels_down() {
+    let k = world();
+    k.give_tray("h");
+    k.add_task("l0", "r1", json!({ "status": "open" }), json!({ "assignees": ["h"] }));
+    for i in 1..=5 {
+        k.add_task(&format!("l{i}"), "r2", json!({ "status": "open" }), json!({ "parent": [format!("l{}", i - 1)] }));
+    }
+    let h = k.who("h");
+    for i in 1..=4 {
+        assert!(h.may(&format!("l{i}"), "write").unwrap(), "level {i}");
+    }
+    assert!(h.get("l5").is_err());
+    assert!(!k.rooms_of("l5").contains(&"h-tasks".to_string()));
+}
+
+#[test]
+fn rules_are_evaluated_once_at_the_end_of_the_order() {
+    let k = world();
+    k.give_tray("h");
+    k.add_task("t", "r1", json!({ "status": "open" }), json!({}));
+    let out = k.atomic(|| {
+        k.who("worker").order(&assign_op("t", "h"))?;
+        // within the order the rule has not placed the task yet
+        assert_eq!(k.placements_of("t"), placed(&[("r1", "")]));
+        Ok(json!({}))
+    });
+    out.unwrap();
+    assert_eq!(k.placements_of("t"), placed(&[("r1", ""), ("h-tasks", "rule:tasks:assigned")]));
+}
+
+#[test]
+fn attaching_a_tray_by_order_places_the_holders_tasks() {
+    let k = world();
+    k.add_task("t", "r1", json!({ "status": "open" }), json!({ "assignees": ["h"] }));
+    k.add_room("h-tasks", "tasks", Some(ROOM_TRAYS));
+    k.add_room("h-watch", "watch", Some(ROOM_TRAYS));
+    let attach = json!([
+        { "op": "attach", "id": "h", "type": TRAY },
+        { "op": "link", "reference": "tasks:Tray.taskRoom", "from": "h", "to": "h-tasks" },
+        { "op": "link", "reference": "tasks:Tray.watchRoom", "from": "h", "to": "h-watch" },
+    ]);
+    // a worker may not attach a tray; the carrier may, without write on the account
+    assert_eq!(err_id(k.order_as("worker", &attach)), "rights.denied");
+    k.order_as(CARRIER, &attach).unwrap();
+    assert_eq!(k.placements_of("t"), placed(&[("r1", ""), ("h-tasks", "rule:tasks:assigned")]));
+    let e = err(k.order_as(CARRIER, &json!([{ "op": "attach", "id": "h", "type": TRAY }])));
+    assert_eq!(e["error_id"], "type.already_attached");
+    assert_eq!(e["status"], 409);
+    assert_eq!(err_id(k.order_as(CARRIER, &json!([{ "op": "move", "id": "t", "room": "r2" }]))), "order.bad_op");
 }
