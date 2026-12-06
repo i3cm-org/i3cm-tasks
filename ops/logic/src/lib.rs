@@ -2147,8 +2147,8 @@ pub fn repair_trays(host: &dyn Host) -> Result<Value, String> {
 ///   above `OVERSIZED` is named in `oversized`, not tried; a holder that cannot be read or takes
 ///   no tray is named in `failed` and the run goes on. A failed order ends the run: the kernel
 ///   aborts the whole open order anyway.
-/// - With `teardown`, a holder `eligible` refuses loses its tray (detached; the rules take its
-///   placements back); its rooms, with the assignments that lie in them, go with the clean-up of a
+/// - With `teardown`, a holder `eligible` refuses loses its tray (both ends unlinked, then detached,
+///   in one order; the rules take its placements back; the three ops fit in `TRAY_COST`); its rooms, with the assignments that lie in them, go with the clean-up of a
 ///   later run. This path is tested only against the test kernel so far.
 /// - Only a run that created and took down nothing cleans up: it looks at up to `ROOMS_CHECKED`
 ///   rooms below `tasks-trays`, a window that moves on by its own size each day, and deletes those no
@@ -2208,8 +2208,14 @@ pub fn repair_trays_with(host: &dyn Host, policy: &Repair) -> Result<Value, Stri
                     truncated = true;
                     continue;
                 }
-                host.order(&json!([{ "op": "detach", "id": holder, "type": TRAY }]))
-                    .map_err(|e| with_param(e, "holder", holder))?;
+                // the kernel refuses to detach a type whose ends are still linked at the end of
+                // the order, so both ends are unlinked first; the rooms stay for the clean-up
+                host.order(&json!([
+                    { "op": "unlink", "id": holder, "end": "taskRoom" },
+                    { "op": "unlink", "id": holder, "end": "watchRoom" },
+                    { "op": "detach", "id": holder, "type": TRAY },
+                ]))
+                .map_err(|e| with_param(e, "holder", holder))?;
                 removed += 1;
                 spent += cost;
             }

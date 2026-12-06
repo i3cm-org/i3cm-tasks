@@ -953,6 +953,7 @@ impl<'a> As<'a> {
     fn apply(&self, ops: &Value) -> Result<Value, String> {
         let k = self.k;
         let mut created = Map::new();
+        let mut detached: Vec<(String, String)> = vec![];
         let resolve = |created: &Map<String, Value>, v: &Value| -> String {
             let s = v.as_str().unwrap();
             created
@@ -1072,7 +1073,9 @@ impl<'a> As<'a> {
                     // `{"op": "unlink", "id", "end", "target"?}`
                     let id = op["id"].as_str().unwrap();
                     let end = op["end"].as_str().unwrap();
-                    self.check_write(id)?;
+                    // an end a type declares needs write on that type only
+                    let owner = [TRAY].into_iter().find(|t| held_ends(t).contains(&end));
+                    self.check_write_type(id, owner)?;
                     let mut objects = k.objects.borrow_mut();
                     let o = objects.get_mut(id).ok_or_else(not_found)?;
                     if let Some(list) = o["references"].get_mut(end).and_then(Value::as_array_mut) {
@@ -1133,7 +1136,8 @@ impl<'a> As<'a> {
                     Kernel::bump(o);
                 }
                 "detach" => {
-                    // `{"op": "detach", "id", "type"}`: the part and the ends it declares go
+                    // `{"op": "detach", "id", "type"}`: the part goes; the ends it declares must
+                    // be unlinked by the end of the order (checked below)
                     let id = op["id"].as_str().unwrap();
                     let t = op["type"].as_str().unwrap();
                     self.check_write_type(id, Some(t))?;
@@ -1143,12 +1147,8 @@ impl<'a> As<'a> {
                         .as_array_mut()
                         .unwrap()
                         .retain(|p| p["type"] != t);
-                    if t == TRAY {
-                        for end in ["taskRoom", "watchRoom"] {
-                            o["references"].as_object_mut().unwrap().remove(end);
-                        }
-                    }
                     Kernel::bump(o);
+                    detached.push((id.to_string(), t.to_string()));
                     drop(objects);
                     // detaching re-evaluates the rules for the holder's tasks at once, as attaching does
                     if k.world {
@@ -1211,7 +1211,32 @@ impl<'a> As<'a> {
                 }
             }
         }
+        // like the kernel: a detached type may leave no live reference it holds behind
+        for (id, t) in &detached {
+            let Some(o) = k.objects.borrow().get(id).cloned() else {
+                continue;
+            };
+            if part(&o, t).is_some() {
+                continue;
+            }
+            let lost = held_ends(t).iter().any(|end| {
+                o["references"][*end]
+                    .as_array()
+                    .is_some_and(|a| !a.is_empty())
+            });
+            if lost {
+                return Err(json!({ "error_id": "integrity.violated", "status": 409, "params": { "reason": "reference.type_lost", "id": id, "type": t } }).to_string());
+            }
+        }
         Ok(Value::Object(created))
+    }
+}
+
+/// The ends a type declares as holder, as far as the test kernel knows them.
+fn held_ends(t: &str) -> &'static [&'static str] {
+    match t {
+        TRAY => &["taskRoom", "watchRoom"],
+        _ => &[],
     }
 }
 
@@ -4225,6 +4250,47 @@ fn repair_takes_down_the_trays_of_holders_no_longer_eligible() {
         0
     );
     assert!(part(&k.obj("h"), TRAY).is_some());
+}
+
+#[test]
+fn a_tray_is_detached_only_with_its_ends_unlinked_in_the_same_order() {
+    let k = hooked();
+    k.order_as("worker", &assign_op("t", "h")).unwrap();
+    let (task_room, watch_room) = k.trays_of("h");
+    // a bare detach leaves the ends behind: the kernel refuses the whole order
+    let e = err(k.order_as(
+        SYSTEM,
+        &json!([{ "op": "detach", "id": "h", "type": TRAY }]),
+    ));
+    assert_eq!(
+        (e["error_id"].clone(), e["params"]["reason"].clone()),
+        (json!("integrity.violated"), json!("reference.type_lost"))
+    );
+    assert!(part(&k.obj("h"), TRAY).is_some());
+    assert_eq!(first(&k.obj("h"), "taskRoom"), Some(task_room.clone()));
+    // unlinking both ends first lets the detach through
+    k.order_as(
+        SYSTEM,
+        &json!([
+            { "op": "unlink", "id": "h", "end": "taskRoom" },
+            { "op": "unlink", "id": "h", "end": "watchRoom" },
+            { "op": "detach", "id": "h", "type": TRAY },
+        ]),
+    )
+    .unwrap();
+    assert!(part(&k.obj("h"), TRAY).is_none());
+    // no tray names the rooms any more: they are orphans for the clean-up
+    let h = k.handle(SYSTEM, declared("repairTrays"));
+    assert!(
+        h.ends(&task_room, END_TASK_ROOM_OF, 0, 1)
+            .unwrap()
+            .is_empty()
+    );
+    assert!(
+        h.ends(&watch_room, END_WATCH_ROOM_OF, 0, 1)
+            .unwrap()
+            .is_empty()
+    );
 }
 
 #[test]
