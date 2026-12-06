@@ -107,7 +107,13 @@ pub trait Host {
 struct ReadOnly<'a>(&'a dyn Host);
 
 fn read_only_error(what: &str) -> String {
-    error_with("tasks.read_only", 400, "this handle only reads", "Write through the handle of an operation that may write.", json!({ "call": what }))
+    error_with(
+        "tasks.read_only",
+        400,
+        "this handle only reads",
+        "Write through the handle of an operation that may write.",
+        json!({ "call": what }),
+    )
 }
 
 impl Host for ReadOnly<'_> {
@@ -167,7 +173,9 @@ fn stamp(t: DateTime<Utc>) -> String {
 }
 
 fn time(v: Option<&Value>) -> Option<DateTime<Utc>> {
-    v.and_then(Value::as_str).and_then(|s| DateTime::parse_from_rfc3339(s).ok()).map(|t| t.with_timezone(&Utc))
+    v.and_then(Value::as_str)
+        .and_then(|s| DateTime::parse_from_rfc3339(s).ok())
+        .map(|t| t.with_timezone(&Utc))
 }
 
 /// Attributes of one type part of an object view.
@@ -176,7 +184,10 @@ fn part<'a>(view: &'a Value, t: &str) -> Option<&'a Map<String, Value>> {
 }
 
 fn text<'a>(attrs: &'a Map<String, Value>, key: &str) -> Option<&'a str> {
-    attrs.get(key).and_then(Value::as_str).filter(|s| !s.trim().is_empty())
+    attrs
+        .get(key)
+        .and_then(Value::as_str)
+        .filter(|s| !s.trim().is_empty())
 }
 
 /// All IDs at a reference end, page by page.
@@ -194,11 +205,20 @@ fn all_ends(host: &dyn Host, id: &str, end: &str) -> Result<Vec<String>, String>
 
 /// The IDs at one reference end of a viewed object, complete even when the view truncated them.
 fn end_of(host: &dyn Host, view: &Value, id: &str, end: &str) -> Result<Vec<String>, String> {
-    let truncated = view["referencesTruncated"].as_array().is_some_and(|a| a.iter().any(|e| e == end));
+    let truncated = view["referencesTruncated"]
+        .as_array()
+        .is_some_and(|a| a.iter().any(|e| e == end));
     if truncated {
         return all_ends(host, id, end);
     }
-    Ok(view["references"][end].as_array().map(|a| a.iter().filter_map(|x| x.as_str().map(String::from)).collect()).unwrap_or_default())
+    Ok(view["references"][end]
+        .as_array()
+        .map(|a| {
+            a.iter()
+                .filter_map(|x| x.as_str().map(String::from))
+                .collect()
+        })
+        .unwrap_or_default())
 }
 
 /// Whether the view shows the object frozen.
@@ -207,11 +227,23 @@ fn is_frozen(view: &Value) -> bool {
 }
 
 fn first_end(view: &Value, end: &str) -> Option<String> {
-    view["references"][end].as_array()?.first()?.as_str().map(String::from)
+    view["references"][end]
+        .as_array()?
+        .first()?
+        .as_str()
+        .map(String::from)
 }
 
 fn task_of<'a>(view: &'a Value, id: &str) -> Result<&'a Map<String, Value>, String> {
-    part(view, TASK).ok_or_else(|| error_with("tasks.not_a_task", 404, "the object is not a task", "Pass the ID of a tasks:Task.", json!({ "id": id })))
+    part(view, TASK).ok_or_else(|| {
+        error_with(
+            "tasks.not_a_task",
+            404,
+            "the object is not a task",
+            "Pass the ID of a tasks:Task.",
+            json!({ "id": id }),
+        )
+    })
 }
 
 fn rule_error(e: RuleError) -> String {
@@ -245,7 +277,12 @@ fn find_generator(host: &dyn Host, template: &str) -> Result<Option<(String, Str
         .into_iter()
         .flatten()
         .find(|g| g["name"] == name.as_str())
-        .and_then(|g| Some((g["id"].as_str()?.to_string(), g["identity"].as_str().unwrap_or_default().to_string()))))
+        .and_then(|g| {
+            Some((
+                g["id"].as_str()?.to_string(),
+                g["identity"].as_str().unwrap_or_default().to_string(),
+            ))
+        }))
 }
 
 fn remove_generator(host: &dyn Host, template: &str) -> Result<bool, String> {
@@ -265,12 +302,26 @@ fn create_generator(host: &dyn Host, template: &str) -> Result<String, String> {
         "target": { "op": "tasks:advance", "params": { "series": template } } });
     let out = host.generator(&request).map_err(|e| {
         if e.contains("generator.drone") {
-            error_with("tasks.series_needs_person", 422, "a drone account cannot run a series", "Let a person set the recurrence rule, or adopt the series with tasks:adoptSeries.", json!({ "series": template }))
+            error_with(
+                "tasks.series_needs_person",
+                422,
+                "a drone account cannot run a series",
+                "Let a person set the recurrence rule, or adopt the series with tasks:adoptSeries.",
+                json!({ "series": template }),
+            )
         } else {
             e
         }
     })?;
-    out["id"].as_str().map(String::from).ok_or_else(|| error_with("tasks.internal", 400, "the kernel returned no generator ID", "Report this to the operator.", json!({})))
+    out["id"].as_str().map(String::from).ok_or_else(|| {
+        error_with(
+            "tasks.internal",
+            400,
+            "the kernel returned no generator ID",
+            "Report this to the operator.",
+            json!({}),
+        )
+    })
 }
 
 /// The view of the template and of its current occurrence (the template itself while it has none).
@@ -284,11 +335,23 @@ struct Series {
 
 fn load_series(host: &dyn Host, template: &str) -> Result<Option<Series>, String> {
     let tview = host.get(template)?;
-    let Some(rule) = template_rule(&tview) else { return Ok(None) };
+    let Some(rule) = template_rule(&tview) else {
+        return Ok(None);
+    };
     let rule = Rule::parse(rule).map_err(rule_error)?;
     let current = first_end(&tview, "current").unwrap_or_else(|| template.to_string());
-    let cview = if current == template { tview.clone() } else { host.get(&current)? };
-    Ok(Some(Series { template: template.to_string(), tview, rule, current, cview }))
+    let cview = if current == template {
+        tview.clone()
+    } else {
+        host.get(&current)?
+    };
+    Ok(Some(Series {
+        template: template.to_string(),
+        tview,
+        rule,
+        current,
+        cview,
+    }))
 }
 
 /// The template of the series a task belongs to: its `series`, or itself if it is a template.
@@ -297,7 +360,8 @@ fn template_of(view: &Value, id: &str) -> Option<String> {
 }
 
 fn needs_next(view: &Value) -> bool {
-    part(view, TASK).is_some_and(|t| text(t, "status") == Some("done") && text(t, "advancedAt").is_none())
+    part(view, TASK)
+        .is_some_and(|t| text(t, "status") == Some("done") && text(t, "advancedAt").is_none())
 }
 
 /// Creates the next occurrence after the current one, in the handle's identity and in the room
@@ -308,7 +372,8 @@ fn needs_next(view: &Value) -> bool {
 fn create_next(host: &dyn Host, s: &Series) -> Result<Value, String> {
     let now = host.now();
     let task = task_of(&s.cview, &s.current)?;
-    let mark = json!({ "op": "update", "id": s.current, "types": { TASK: { "advancedAt": stamp(now) } } });
+    let mark =
+        json!({ "op": "update", "id": s.current, "types": { TASK: { "advancedAt": stamp(now) } } });
     let mut expect = Map::new();
     expect.insert(s.template.clone(), s.tview["_version"].clone());
     expect.insert(s.current.clone(), s.cview["_version"].clone());
@@ -327,14 +392,25 @@ fn create_next(host: &dyn Host, s: &Series) -> Result<Value, String> {
         }
     }
     let due = time(task.get("due"));
-    let Some(next_due) = s.rule.next_after(due.unwrap_or(now)) else { return ended(vec![mark]) };
+    let Some(next_due) = s.rule.next_after(due.unwrap_or(now)) else {
+        return ended(vec![mark]);
+    };
     let mut create = json!({ "op": "create", "ref": "next", "types": next_occurrence(task, part(&s.cview, DEADLINE), due, next_due) });
     // a doubt about the room is marked, so that completing a task can leave the successor pending
-    let room = next_room(host, &s.cview).map_err(|e| if e.contains("\"tasks.internal\"") { with_param(e, "stage", "room") } else { e })?;
+    let room = next_room(host, &s.cview).map_err(|e| {
+        if e.contains("\"tasks.internal\"") {
+            with_param(e, "stage", "room")
+        } else {
+            e
+        }
+    })?;
     if let Some(room) = room {
         create["room"] = json!(room);
     }
-    let mut ops = vec![create, json!({ "op": "link", "reference": "tasks:Task.series", "from": "next", "to": s.template })];
+    let mut ops = vec![
+        create,
+        json!({ "op": "link", "reference": "tasks:Task.series", "from": "next", "to": s.template }),
+    ];
     // the kernel shows the identity only what it may read, so that is what is carried over
     for (end, reference) in CARRIED {
         for t in end_of(host, &s.cview, &s.current, end)? {
@@ -347,7 +423,15 @@ fn create_next(host: &dyn Host, s: &Series) -> Result<Value, String> {
     ops.push(json!({ "op": "link", "reference": "tasks:Task.current", "from": s.template, "to": "next" }));
     ops.push(mark);
     let created = host.order(&json!({ "ops": ops, "expectVersions": expect }))?;
-    let next = created["next"].as_str().ok_or_else(|| error_with("tasks.internal", 400, "the kernel returned no ID for the new occurrence", "Report this to the operator.", json!({})))?;
+    let next = created["next"].as_str().ok_or_else(|| {
+        error_with(
+            "tasks.internal",
+            400,
+            "the kernel returned no ID for the new occurrence",
+            "Report this to the operator.",
+            json!({}),
+        )
+    })?;
     Ok(json!({ "next": next, "due": stamp(next_due) }))
 }
 
@@ -355,7 +439,13 @@ fn create_next(host: &dyn Host, s: &Series) -> Result<Value, String> {
 /// lists them at all; older kernels name a single `room` instead.
 fn view_rooms(view: &Value) -> Option<Vec<String>> {
     let rooms = view["rooms"].as_array()?;
-    Some(rooms.iter().filter_map(|r| r.as_str().or_else(|| r["id"].as_str())).map(String::from).collect())
+    Some(
+        rooms
+            .iter()
+            .filter_map(|r| r.as_str().or_else(|| r["id"].as_str()))
+            .map(String::from)
+            .collect(),
+    )
 }
 
 /// The parent room of a room's view: from 0.12 of the kernel a room lies in its parent, so its
@@ -376,7 +466,13 @@ fn room_parent(view: &Value) -> Result<Option<String>, String> {
 }
 
 fn internal(description: &str) -> String {
-    error_with("tasks.internal", 400, description, "Report this to the operator.", json!({}))
+    error_with(
+        "tasks.internal",
+        400,
+        description,
+        "Report this to the operator.",
+        json!({}),
+    )
 }
 
 fn no_room() -> String {
@@ -400,15 +496,23 @@ fn next_room(host: &dyn Host, view: &Value) -> Result<Option<String>, String> {
     let Some(rooms) = view_rooms(view) else {
         return Ok(view["room"].as_str().map(String::from));
     };
-    let mut candidates: Vec<String> = rooms.into_iter().filter(|r| host.may_create(r, TASK)).collect();
+    let mut candidates: Vec<String> = rooms
+        .into_iter()
+        .filter(|r| host.may_create(r, TASK))
+        .collect();
     candidates.sort();
     candidates.dedup();
     for chunk in candidates.chunks(TRAY_ROOMS_MAX) {
         let out = host.call_data(TRAY_ROOMS_OP, &json!({ "rooms": chunk }))?;
-        let list = out["trayRooms"].as_array().ok_or_else(|| internal("trayRooms gave no list"))?;
+        let list = out["trayRooms"]
+            .as_array()
+            .ok_or_else(|| internal("trayRooms gave no list"))?;
         let mut trays: Vec<&str> = vec![];
         for t in list {
-            let t = t.as_str().filter(|t| chunk.iter().any(|c| c == t)).ok_or_else(|| internal("trayRooms named a room it was not asked about"))?;
+            let t = t
+                .as_str()
+                .filter(|t| chunk.iter().any(|c| c == t))
+                .ok_or_else(|| internal("trayRooms named a room it was not asked about"))?;
             trays.push(t);
         }
         if let Some(room) = chunk.iter().find(|r| !trays.contains(&r.as_str())) {
@@ -467,7 +571,10 @@ pub fn tray_ops(holder: &str, now: DateTime<Utc>) -> Value {
         json!({ "op": "link", "reference": "tasks:Tray.taskRoom", "from": holder, "to": "taskRoom" }),
         json!({ "op": "link", "reference": "tasks:Tray.watchRoom", "from": holder, "to": "watchRoom" }),
     ];
-    for (local, room, profile) in [("assignTasks", "taskRoom", "tasks:assignee"), ("assignWatch", "watchRoom", "tasks:escalation")] {
+    for (local, room, profile) in [
+        ("assignTasks", "taskRoom", "tasks:assignee"),
+        ("assignWatch", "watchRoom", "tasks:escalation"),
+    ] {
         ops.push(json!({ "op": "create", "ref": local, "room": room, "types": { "base:Assignment": { "profileRooms": false } } }));
         ops.push(json!({ "op": "link", "reference": "base:Assignment.profile", "from": local, "to": profile }));
         ops.push(json!({ "op": "link", "reference": "base:Assignment.holder", "from": local, "to": holder }));
@@ -517,7 +624,10 @@ fn try_tray_seen(carrier: &dyn Host, holder: &str) -> Result<(TrayOutcome, bool)
     if !eligible(&view) {
         return Ok((TrayOutcome::None, false));
     }
-    if !carrier.may(holder, &format!("create@{TRAY}")).map_err(TrayFailure::Before)? {
+    if !carrier
+        .may(holder, &format!("create@{TRAY}"))
+        .map_err(TrayFailure::Before)?
+    {
         return Err(TrayFailure::Before(error_with(
             "tasks.not_a_holder",
             422,
@@ -528,7 +638,12 @@ fn try_tray_seen(carrier: &dyn Host, holder: &str) -> Result<(TrayOutcome, bool)
     }
     match carrier.order(&tray_ops(holder, carrier.now())) {
         Ok(_) => Ok((TrayOutcome::Created, false)),
-        Err(e) if e.contains("\"type.already_attached\"") && carrier.get(holder).is_ok_and(|v| part(&v, TRAY).is_some()) => Ok((TrayOutcome::Exists, true)),
+        Err(e)
+            if e.contains("\"type.already_attached\"")
+                && carrier.get(holder).is_ok_and(|v| part(&v, TRAY).is_some()) =>
+        {
+            Ok((TrayOutcome::Exists, true))
+        }
         Err(e) => Err(TrayFailure::Order(e)),
     }
 }
@@ -537,7 +652,13 @@ fn try_tray_seen(carrier: &dyn Host, holder: &str) -> Result<(TrayOutcome, bool)
 /// `tasks.tray_conflict` (409), since the assignment has to be repeated.
 pub fn ensure_tray(carrier: &dyn Host, holder: &str) -> Result<TrayOutcome, String> {
     match try_tray_seen(carrier, holder) {
-        Ok((_, true)) => Err(error_with("tasks.tray_conflict", 409, "the holder got its tray from another order at the same time", "Repeat the assignment.", json!({ "holder": holder }))),
+        Ok((_, true)) => Err(error_with(
+            "tasks.tray_conflict",
+            409,
+            "the holder got its tray from another order at the same time",
+            "Repeat the assignment.",
+            json!({ "holder": holder }),
+        )),
         Ok((o, false)) => Ok(o),
         Err(f) => Err(f.error()),
     }
@@ -555,7 +676,14 @@ pub fn ensure_tray_hook(host: &dyn Host, params: &Value) -> Result<Value, String
         Some(END_ASSIGNED | END_ESCALATIONS) => params["id"].as_str(),
         _ => None,
     };
-    let holder = holder.ok_or_else(|| error("tasks.bad_params", "the hook got no holder", "ensureTray runs as a hook on links of assignees and escalateTo.", json!({ "end": params["end"] })))?;
+    let holder = holder.ok_or_else(|| {
+        error(
+            "tasks.bad_params",
+            "the hook got no holder",
+            "ensureTray runs as a hook on links of assignees and escalateTo.",
+            json!({ "end": params["end"] }),
+        )
+    })?;
     let carrier = host.as_carrier("system")?;
     // acting as the carrier for a user: kernel errors reach the user without what the carrier read
     let outcome = ensure_tray(&*carrier, holder).map_err(|e| {
@@ -578,12 +706,25 @@ const TRAY_DEPTH: usize = 32;
 /// others. Answers `{trayRooms: [id, …]}` with IDs from the input only. Whatever goes wrong on the
 /// carrier's side is reported as `tasks.internal`, without details.
 pub fn tray_rooms(host: &dyn Host, params: &Value) -> Result<Value, String> {
-    let bad = |reason: &str| error("tasks.bad_params", reason, "Call trayRooms with {\"rooms\": [\"<room>\", …]}, at most 50 IDs.", json!({ "max": TRAY_ROOMS_MAX }));
-    let rooms = params["rooms"].as_array().ok_or_else(|| bad("parameter rooms (a list of room IDs) is required"))?;
+    let bad = |reason: &str| {
+        error(
+            "tasks.bad_params",
+            reason,
+            "Call trayRooms with {\"rooms\": [\"<room>\", …]}, at most 50 IDs.",
+            json!({ "max": TRAY_ROOMS_MAX }),
+        )
+    };
+    let rooms = params["rooms"]
+        .as_array()
+        .ok_or_else(|| bad("parameter rooms (a list of room IDs) is required"))?;
     if rooms.len() > TRAY_ROOMS_MAX {
         return Err(bad("too many rooms"));
     }
-    let ids: Vec<&str> = rooms.iter().map(Value::as_str).collect::<Option<_>>().ok_or_else(|| bad("rooms must be IDs"))?;
+    let ids: Vec<&str> = rooms
+        .iter()
+        .map(Value::as_str)
+        .collect::<Option<_>>()
+        .ok_or_else(|| bad("rooms must be IDs"))?;
     let mut readable: Vec<&str> = vec![];
     for id in ids {
         if !readable.contains(&id) && host.may(id, "read")? {
@@ -593,7 +734,9 @@ pub fn tray_rooms(host: &dyn Host, params: &Value) -> Result<Value, String> {
     if readable.is_empty() {
         return Ok(json!({ "trayRooms": [] }));
     }
-    let carrier = host.as_carrier("system").map_err(|_| internal("the tray rooms could not be determined"))?;
+    let carrier = host
+        .as_carrier("system")
+        .map_err(|_| internal("the tray rooms could not be determined"))?;
     let carrier = ReadOnly(&*carrier);
     let tree = TrayTree::read(&carrier)?;
     let mut out: Vec<&str> = vec![];
@@ -627,9 +770,13 @@ struct TrayTree {
 impl TrayTree {
     fn read(carrier: &dyn Host) -> Result<TrayTree, String> {
         let failed = |_| internal("the tray rooms could not be determined");
-        let trays = carrier.module_rooms().map_err(failed)?[TRAYS_ROOM].as_str().map(String::from).ok_or_else(|| internal("the module has no room tasks-trays"))?;
+        let trays = carrier.module_rooms().map_err(failed)?[TRAYS_ROOM]
+            .as_str()
+            .map(String::from)
+            .ok_or_else(|| internal("the module has no room tasks-trays"))?;
         // the module's room hangs directly below root; that tells which room is the top of the tree
-        let root = room_parent(&carrier.get(&trays).map_err(failed)?)?.ok_or_else(|| internal("the module's room shows no parent room"))?;
+        let root = room_parent(&carrier.get(&trays).map_err(failed)?)?
+            .ok_or_else(|| internal("the module's room shows no parent room"))?;
         Ok(TrayTree { trays, root })
     }
 
@@ -646,7 +793,11 @@ impl TrayTree {
                 Some(p) if p == self.trays => return Ok(RoomKind::Tray),
                 Some(p) if p == self.root => return Ok(RoomKind::Ordinary),
                 Some(p) => view = carrier.get(&p).map_err(failed)?,
-                None => return Err(internal("a room other than the top of the tree shows no parent room")),
+                None => {
+                    return Err(internal(
+                        "a room other than the top of the tree shows no parent room",
+                    ));
+                }
             }
         }
         Ok(RoomKind::Unknown)
@@ -659,7 +810,13 @@ pub const PARENT_CHAIN_MAX: usize = 64;
 pub const DEEPEST_READ_MAX: usize = 300;
 
 fn not_permitted() -> String {
-    error_with("tasks.not_permitted", 404, "the task cannot be placed under that parent", "You need write and delete on the task, write on its old and new parent, and the right to create tasks in every room of the new parent.", json!({}))
+    error_with(
+        "tasks.not_permitted",
+        404,
+        "the task cannot be placed under that parent",
+        "You need write and delete on the task, write on its old and new parent, and the right to create tasks in every room of the new parent.",
+        json!({}),
+    )
 }
 
 /// The wholes above a task, nearest first, read as the carrier; at most `PARENT_CHAIN_MAX`, and
@@ -733,8 +890,17 @@ fn parent_failed(e: &str, id: &str, parent: Option<&str>) -> String {
 /// `DEEPEST_READ_MAX`), and `rightsInherited` false when that is deeper than `SUBTASK_DEPTH` or
 /// unknown: rights held only on the topmost task then miss the deepest subtasks.
 pub fn set_parent(host: &dyn Host, params: &Value) -> Result<Value, String> {
-    let bad = |reason: &str| error("tasks.bad_params", reason, "Call setParent with {\"id\": \"<task>\", \"parent\": \"<task>\" | null}.", json!({}));
-    let id = params["id"].as_str().ok_or_else(|| bad("parameter id (the task) is required"))?;
+    let bad = |reason: &str| {
+        error(
+            "tasks.bad_params",
+            reason,
+            "Call setParent with {\"id\": \"<task>\", \"parent\": \"<task>\" | null}.",
+            json!({}),
+        )
+    };
+    let id = params["id"]
+        .as_str()
+        .ok_or_else(|| bad("parameter id (the task) is required"))?;
     let parent = match params.get("parent") {
         Some(Value::Null) => None,
         Some(Value::String(p)) => Some(p.as_str()),
@@ -795,7 +961,13 @@ pub fn set_parent(host: &dyn Host, params: &Value) -> Result<Value, String> {
         let (wholes, cut) = parent_chain(carrier, p).map_err(failed)?;
         chain = wholes;
         if p == id || chain.iter().any(|c| c == id) {
-            return Err(error_with("tasks.parent_cycle", 422, "a task cannot be placed below itself", "Choose a parent that is not the task or one of its subtasks.", json!({ "id": id, "parent": p })));
+            return Err(error_with(
+                "tasks.parent_cycle",
+                422,
+                "a task cannot be placed below itself",
+                "Choose a parent that is not the task or one of its subtasks.",
+                json!({ "id": id, "parent": p }),
+            ));
         }
         if cut {
             return Err(error_with(
@@ -812,13 +984,27 @@ pub fn set_parent(host: &dyn Host, params: &Value) -> Result<Value, String> {
         Some(a) => carrier.get(a).map_err(failed)?,
         None => Value::Null,
     };
-    for (x, v) in [(Some(id), &view), (old.as_deref(), &old_view), (parent, &pview)] {
+    for (x, v) in [
+        (Some(id), &view),
+        (old.as_deref(), &old_view),
+        (parent, &pview),
+    ] {
         if let Some(x) = x
             && is_frozen(v)
         {
             // the caller writes all three, so it reads them; the check is only a safeguard
-            let shown = if host.may(x, "read")? { json!({ "id": x }) } else { json!({}) };
-            return Err(error_with("tasks.frozen", 409, "a frozen task cannot be moved, nor can a frozen whole take or give up parts", "Choose tasks that are not frozen.", shown));
+            let shown = if host.may(x, "read")? {
+                json!({ "id": x })
+            } else {
+                json!({})
+            };
+            return Err(error_with(
+                "tasks.frozen",
+                409,
+                "a frozen task cannot be moved, nor can a frozen whole take or give up parts",
+                "Choose tasks that are not frozen.",
+                shown,
+            ));
         }
     }
     let mut ops = vec![];
@@ -832,8 +1018,12 @@ pub fn set_parent(host: &dyn Host, params: &Value) -> Result<Value, String> {
         carrier.order(&Value::Array(ops)).map_err(failed)?;
     }
     let level = if parent.is_some() { chain.len() + 1 } else { 0 };
-    let deepest = levels_below(carrier, id).map_err(failed)?.map(|below| level + below);
-    Ok(json!({ "id": id, "parent": parent, "level": level, "deepest": deepest, "rightsInherited": deepest.is_some_and(|d| d <= SUBTASK_DEPTH) }))
+    let deepest = levels_below(carrier, id)
+        .map_err(failed)?
+        .map(|below| level + below);
+    Ok(
+        json!({ "id": id, "parent": parent, "level": level, "deepest": deepest, "rightsInherited": deepest.is_some_and(|d| d <= SUBTASK_DEPTH) }),
+    )
 }
 
 /// May the identity create the next occurrence of the series at once? A deadline facet is created
@@ -848,8 +1038,12 @@ fn may_create_next(host: &dyn Host, s: &Series) -> bool {
 /// generator gets the next occurrence at once if they may create it, since they see what the
 /// generator would see; for everyone else the generator follows (`pending`).
 fn after_done(host: &dyn Host, view: &Value, id: &str) -> Result<Value, String> {
-    let Some(template) = template_of(view, id) else { return Ok(json!({ "next": null })) };
-    let Some(s) = load_series(host, &template)? else { return Ok(json!({ "next": null })) };
+    let Some(template) = template_of(view, id) else {
+        return Ok(json!({ "next": null }));
+    };
+    let Some(s) = load_series(host, &template)? else {
+        return Ok(json!({ "next": null }));
+    };
     let Some((_, owner)) = find_generator(host, &template)? else {
         return Ok(json!({ "next": null, "seriesNeedsAdoption": true, "series": template }));
     };
@@ -866,21 +1060,37 @@ fn after_done(host: &dyn Host, view: &Value, id: &str) -> Result<Value, String> 
 /// generator's run reports it, completing or adopting goes on (`pending`).
 fn or_pending(next: Result<Value, String>) -> Result<Value, String> {
     match next {
-        Err(e) if e.contains("\"tasks.no_room\"") || (e.contains("\"tasks.internal\"") && e.contains("\"stage\":\"room\"")) => Ok(json!({ "next": null, "pending": true })),
+        Err(e)
+            if e.contains("\"tasks.no_room\"")
+                || (e.contains("\"tasks.internal\"") && e.contains("\"stage\":\"room\"")) =>
+        {
+            Ok(json!({ "next": null, "pending": true }))
+        }
         other => other,
     }
 }
 
 fn needs_create(template: &str) -> String {
-    error_with("tasks.series_needs_create", 422, "running a series needs the right to create tasks", "Let someone who may create tasks here set the rule or adopt the series.", json!({ "series": template }))
+    error_with(
+        "tasks.series_needs_create",
+        422,
+        "running a series needs the right to create tasks",
+        "Let someone who may create tasks here set the rule or adopt the series.",
+        json!({ "series": template }),
+    )
 }
 
 /// Commit hook `checkRule` (create and update of a task): a rule that is set must be one this
 /// module can run, also when it is changed on a running series. Refuses the whole order otherwise.
 pub fn check_rule(host: &dyn Host, params: &Value) -> Result<Value, String> {
-    let Some(id) = params["id"].as_str() else { return Ok(json!({ "ok": true })) };
+    let Some(id) = params["id"].as_str() else {
+        return Ok(json!({ "ok": true }));
+    };
     let view = host.get(id)?;
-    match part(&view, TASK).and_then(|t| t.get("recurrence")).and_then(Value::as_str) {
+    match part(&view, TASK)
+        .and_then(|t| t.get("recurrence"))
+        .and_then(Value::as_str)
+    {
         Some(rule) => {
             Rule::parse(rule.trim()).map_err(rule_error)?;
             Ok(json!({ "ok": true }))
@@ -901,9 +1111,26 @@ fn merge(mut a: Value, b: Value) -> Value {
 /// `{id, changed}` and, when it changed the task, what `after_done` answers (`next`, with `due`,
 /// `pending`, `seriesEnded` or `seriesNeedsAdoption` and `series`).
 pub fn complete(host: &dyn Host, params: &Value) -> Result<Value, String> {
-    let id = params["id"].as_str().ok_or_else(|| error("tasks.bad_params", "parameter id (the task) is required", "Call complete with {\"id\": \"<task>\"}.", json!({})))?;
-    if let Some(key) = params.as_object().into_iter().flat_map(|m| m.keys()).find(|k| *k != "id") {
-        return Err(error("tasks.bad_params", "complete takes only id", "The next occurrence takes its references from the task; change them on the task.", json!({ "param": key })));
+    let id = params["id"].as_str().ok_or_else(|| {
+        error(
+            "tasks.bad_params",
+            "parameter id (the task) is required",
+            "Call complete with {\"id\": \"<task>\"}.",
+            json!({}),
+        )
+    })?;
+    if let Some(key) = params
+        .as_object()
+        .into_iter()
+        .flat_map(|m| m.keys())
+        .find(|k| *k != "id")
+    {
+        return Err(error(
+            "tasks.bad_params",
+            "complete takes only id",
+            "The next occurrence takes its references from the task; change them on the task.",
+            json!({ "param": key }),
+        ));
     }
     let view = host.get(id)?;
     let task = task_of(&view, id)?;
@@ -917,16 +1144,23 @@ pub fn complete(host: &dyn Host, params: &Value) -> Result<Value, String> {
     // status and doneAt together: the hook onDone then finds doneAt set and leaves the rest to us
     host.order(&json!([{ "op": "update", "id": id, "types": { TASK: { "status": "done", "doneAt": stamp(host.now()) } } }]))?;
     let view = host.get(id)?;
-    Ok(merge(json!({ "id": id, "changed": true }), after_done(host, &view, id)?))
+    Ok(merge(
+        json!({ "id": id, "changed": true }),
+        after_done(host, &view, id)?,
+    ))
 }
 
 /// Hook `onDone` (after update of a task): a done task without `doneAt` gets it, and the series
 /// goes on as after `complete`; a task set back from done loses `doneAt`. Its own updates find
 /// nothing left to do, which ends the chain of hooks.
 pub fn on_done(host: &dyn Host, params: &Value) -> Result<Value, String> {
-    let Some(id) = params["id"].as_str() else { return Ok(json!({ "changed": false })) };
+    let Some(id) = params["id"].as_str() else {
+        return Ok(json!({ "changed": false }));
+    };
     let view = host.get(id)?;
-    let Some(task) = part(&view, TASK) else { return Ok(json!({ "changed": false })) };
+    let Some(task) = part(&view, TASK) else {
+        return Ok(json!({ "changed": false }));
+    };
     let done = text(task, "status") == Some("done");
     let has_done_at = text(task, "doneAt").is_some();
     if !done && has_done_at {
@@ -936,12 +1170,16 @@ pub fn on_done(host: &dyn Host, params: &Value) -> Result<Value, String> {
     if !done || has_done_at {
         return Ok(json!({ "id": id, "changed": false }));
     }
-    host.order(&json!([{ "op": "update", "id": id, "types": { TASK: { "doneAt": stamp(host.now()) } } }]))?;
+    host.order(
+        &json!([{ "op": "update", "id": id, "types": { TASK: { "doneAt": stamp(host.now()) } } }]),
+    )?;
     let view = host.get(id)?;
     // an unusable rule must not block completing the task; complete reports it instead
     match after_done(host, &view, id) {
         Ok(more) => Ok(merge(json!({ "id": id, "changed": true }), more)),
-        Err(e) if e.contains("\"tasks.unsupported_rrule\"") => Ok(json!({ "id": id, "changed": true, "skipped": "tasks.unsupported_rrule" })),
+        Err(e) if e.contains("\"tasks.unsupported_rrule\"") => {
+            Ok(json!({ "id": id, "changed": true, "skipped": "tasks.unsupported_rrule" }))
+        }
         Err(e) => Err(e),
     }
 }
@@ -950,9 +1188,13 @@ pub fn on_done(host: &dyn Host, params: &Value) -> Result<Value, String> {
 /// identity of the order, which needs the right to create tasks there
 /// (`tasks.series_needs_create`). Occurrences (with `series`) are no templates and are left alone.
 pub fn on_series_start(host: &dyn Host, params: &Value) -> Result<Value, String> {
-    let Some(id) = params["id"].as_str() else { return Ok(json!({ "changed": false })) };
+    let Some(id) = params["id"].as_str() else {
+        return Ok(json!({ "changed": false }));
+    };
     let view = host.get(id)?;
-    let Some(rule) = template_rule(&view) else { return Ok(json!({ "changed": false })) };
+    let Some(rule) = template_rule(&view) else {
+        return Ok(json!({ "changed": false }));
+    };
     Rule::parse(rule).map_err(rule_error)?;
     if find_generator(host, id)?.is_some() {
         return Ok(json!({ "changed": false }));
@@ -967,14 +1209,23 @@ pub fn on_series_start(host: &dyn Host, params: &Value) -> Result<Value, String>
 /// Filter hook `onSeriesEnd` (a task left `@seriesRoot`: rule emptied or task deleted): its
 /// generator, if it has one, is removed. Found by name, so it works without reading the task.
 pub fn on_series_end(host: &dyn Host, params: &Value) -> Result<Value, String> {
-    let Some(id) = params["id"].as_str() else { return Ok(json!({ "changed": false })) };
+    let Some(id) = params["id"].as_str() else {
+        return Ok(json!({ "changed": false }));
+    };
     Ok(json!({ "changed": remove_generator(host, id)? }))
 }
 
 /// `advance {series}`, run hourly by the series generator in its owner's identity: creates the next
 /// occurrence once the current one is done. Running it again changes nothing.
 pub fn advance(host: &dyn Host, params: &Value) -> Result<Value, String> {
-    let template = params["series"].as_str().ok_or_else(|| error("tasks.bad_params", "parameter series (the template) is required", "Call advance with {\"series\": \"<template task>\"}.", json!({})))?;
+    let template = params["series"].as_str().ok_or_else(|| {
+        error(
+            "tasks.bad_params",
+            "parameter series (the template) is required",
+            "Call advance with {\"series\": \"<template task>\"}.",
+            json!({}),
+        )
+    })?;
     let Some(s) = load_series(host, template)? else {
         // no template any more: the series is over
         remove_generator(host, template)?;
@@ -983,7 +1234,10 @@ pub fn advance(host: &dyn Host, params: &Value) -> Result<Value, String> {
     if !needs_next(&s.cview) {
         return Ok(json!({ "series": template, "changed": false }));
     }
-    Ok(merge(json!({ "series": template, "changed": true }), create_next(host, &s)?))
+    Ok(merge(
+        json!({ "series": template, "changed": true }),
+        create_next(host, &s)?,
+    ))
 }
 
 /// `adoptSeries {id}`: the caller takes over the series of the template `id`. Its generator is
@@ -993,7 +1247,14 @@ pub fn advance(host: &dyn Host, params: &Value) -> Result<Value, String> {
 /// generator follows). Answers `{series, generator, replaced, current}` and, with a successor,
 /// what `create_next` answers.
 pub fn adopt_series(host: &dyn Host, params: &Value) -> Result<Value, String> {
-    let id = params["id"].as_str().ok_or_else(|| error("tasks.bad_params", "parameter id (the template) is required", "Call adoptSeries with {\"id\": \"<template task>\"}.", json!({})))?;
+    let id = params["id"].as_str().ok_or_else(|| {
+        error(
+            "tasks.bad_params",
+            "parameter id (the template) is required",
+            "Call adoptSeries with {\"id\": \"<template task>\"}.",
+            json!({}),
+        )
+    })?;
     let view = host.get(id)?;
     task_of(&view, id)?;
     let Some(rule) = template_rule(&view) else {
@@ -1001,11 +1262,23 @@ pub fn adopt_series(host: &dyn Host, params: &Value) -> Result<Value, String> {
             Some(_) => "This task is an occurrence; adopt the task its series points to.",
             None => "Set a recurrence rule on the task first.",
         };
-        return Err(error_with("tasks.not_a_template", 422, "the task is not the template of a series", hint, json!({ "id": id, "series": first_end(&view, "series") })));
+        return Err(error_with(
+            "tasks.not_a_template",
+            422,
+            "the task is not the template of a series",
+            hint,
+            json!({ "id": id, "series": first_end(&view, "series") }),
+        ));
     };
     Rule::parse(rule).map_err(rule_error)?;
     if !host.may(id, "write")? {
-        return Err(error_with("tasks.adopt_needs_write", 404, "adopting a series needs write on its template", "Ask someone who may change the template to adopt the series.", json!({ "id": id })));
+        return Err(error_with(
+            "tasks.adopt_needs_write",
+            404,
+            "adopting a series needs write on its template",
+            "Ask someone who may change the template to adopt the series.",
+            json!({ "id": id }),
+        ));
     }
     if !host.may_create(id, TASK) {
         return Err(needs_create(id));
@@ -1051,7 +1324,11 @@ pub const ESCALATE_TASKS: &str = "due < now() and status != 'done' and escalated
 /// Why a task cannot be escalated now, as far as can be told before writing: gone since the query,
 /// frozen, or not writable for the handle's identity. Locks are not shown in the view nor in `may`,
 /// so a lock held by someone else aborts the run.
-fn escalation_blocker(host: &dyn Host, view: &Value, id: &str) -> Result<Option<&'static str>, String> {
+fn escalation_blocker(
+    host: &dyn Host,
+    view: &Value,
+    id: &str,
+) -> Result<Option<&'static str>, String> {
     if is_frozen(view) {
         return Ok(Some("frozen"));
     }
@@ -1092,7 +1369,10 @@ enum Escalation {
     Skip(&'static str),
     /// More than the rest of the budget allows: left to a later run, nothing of it written.
     TooCostly,
-    Write { ops: Vec<Value>, cost: usize },
+    Write {
+        ops: Vec<Value>,
+        cost: usize,
+    },
 }
 
 /// The search end from a task to its subtasks.
@@ -1108,7 +1388,12 @@ pub const END_WATCH_ROOM_OF: &str = "watchRoomOf";
 
 /// Reads an end page by page (500 at a time) and hands each ID to `each`; stops after the page on
 /// which `each` answered `false`.
-fn each_end(host: &dyn Host, id: &str, end: &str, mut each: impl FnMut(String) -> Result<bool, String>) -> Result<(), String> {
+fn each_end(
+    host: &dyn Host,
+    id: &str,
+    end: &str,
+    mut each: impl FnMut(String) -> Result<bool, String>,
+) -> Result<(), String> {
     let mut offset = 0;
     loop {
         let page = host.ends(id, end, offset, 500)?;
@@ -1176,13 +1461,21 @@ fn tray_placements(host: &dyn Host, holder: &str, limit: usize) -> Result<usize,
 /// migration). Counting stops just above `limit`; only the first write of a run counts up to
 /// `OVERSIZED` and so can tell an oversized task. The weights are estimates, to be measured on
 /// the server.
-fn plan_escalation(host: &dyn Host, id: &str, now: &str, limit: usize, first: bool) -> Result<Escalation, String> {
+fn plan_escalation(
+    host: &dyn Host,
+    id: &str,
+    now: &str,
+    limit: usize,
+    first: bool,
+) -> Result<Escalation, String> {
     let view = match host.get(id) {
         Ok(v) => v,
         Err(e) if is_not_found(&e) => return Ok(Escalation::Skip("gone")),
         Err(e) => return Err(e),
     };
-    let Some(task) = part(&view, TASK) else { return Ok(Escalation::Nothing) };
+    let Some(task) = part(&view, TASK) else {
+        return Ok(Escalation::Nothing);
+    };
     if text(task, "escalatedAt").is_some() {
         return Ok(Escalation::Nothing);
     }
@@ -1190,14 +1483,17 @@ fn plan_escalation(host: &dyn Host, id: &str, now: &str, limit: usize, first: bo
         return Ok(Escalation::Skip(reason));
     }
     let assignees = end_of(host, &view, id, "assignees")?;
-    let mut ops = vec![json!({ "op": "update", "id": id, "types": { TASK: { "escalatedAt": now } } })];
+    let mut ops =
+        vec![json!({ "op": "update", "id": id, "types": { TASK: { "escalatedAt": now } } })];
     let mut cost = 1;
     let mut subtasks: Option<usize> = None;
     for target in end_of(host, &view, id, "escalateTo")? {
         if assignees.contains(&target) {
             continue;
         }
-        ops.push(json!({ "op": "link", "reference": "tasks:Task.assignees", "from": id, "to": target }));
+        ops.push(
+            json!({ "op": "link", "reference": "tasks:Task.assignees", "from": id, "to": target }),
+        );
         let n = match subtasks {
             Some(n) => n,
             None => *subtasks.insert(subtask_count(host, id, limit)?),
@@ -1210,7 +1506,11 @@ fn plan_escalation(host: &dyn Host, id: &str, now: &str, limit: usize, first: bo
         }
         if cost > limit {
             // the order is not complete: never write it
-            return Ok(if first { Escalation::Skip("oversized") } else { Escalation::TooCostly });
+            return Ok(if first {
+                Escalation::Skip("oversized")
+            } else {
+                Escalation::TooCostly
+            });
         }
     }
     Ok(Escalation::Write { ops, cost })
@@ -1237,7 +1537,10 @@ pub fn escalate(host: &dyn Host) -> Result<Value, String> {
     let mut seen: Vec<String> = vec![];
     let mut spent = 0;
     let mut truncated = false;
-    'scan: for (t, wh, skip_deadlines) in [(DEADLINE, ESCALATE_DEADLINES, false), (TASK, ESCALATE_TASKS, true)] {
+    'scan: for (t, wh, skip_deadlines) in [
+        (DEADLINE, ESCALATE_DEADLINES, false),
+        (TASK, ESCALATE_TASKS, true),
+    ] {
         let mut after = Value::Null;
         loop {
             let page = host.query(t, &json!({ "where": wh, "after": after, "limit": 100 }))?;
@@ -1245,7 +1548,12 @@ pub fn escalate(host: &dyn Host) -> Result<Value, String> {
                 if skip_deadlines && part(item, DEADLINE).is_some() {
                     continue;
                 }
-                let Some(id) = item["id"].as_str().filter(|id| !seen.iter().any(|s| s == id)) else { continue };
+                let Some(id) = item["id"]
+                    .as_str()
+                    .filter(|id| !seen.iter().any(|s| s == id))
+                else {
+                    continue;
+                };
                 if seen.len() >= ESCALATE_SCAN_LIMIT {
                     truncated = true;
                     break 'scan;
@@ -1253,7 +1561,9 @@ pub fn escalate(host: &dyn Host) -> Result<Value, String> {
                 seen.push(id.to_string());
                 let first = done.is_empty();
                 let limit = if first { OVERSIZED } else { CHUNK_COST - spent };
-                let (ops, cost) = match plan_escalation(host, id, &now, limit, first).map_err(|e| with_param(e, "task", id))? {
+                let (ops, cost) = match plan_escalation(host, id, &now, limit, first)
+                    .map_err(|e| with_param(e, "task", id))?
+                {
                     Escalation::Nothing => continue,
                     Escalation::Skip(reason) => {
                         skipped.push(json!({ "id": id, "reason": reason }));
@@ -1268,7 +1578,8 @@ pub fn escalate(host: &dyn Host) -> Result<Value, String> {
                     // the budget is used up; this task comes first in a later run
                     break 'scan;
                 }
-                host.order(&Value::Array(ops)).map_err(|e| with_param(e, "task", id))?;
+                host.order(&Value::Array(ops))
+                    .map_err(|e| with_param(e, "task", id))?;
                 done.push(id.to_string());
                 spent += cost;
                 if alone {
@@ -1288,7 +1599,12 @@ pub fn escalate(host: &dyn Host) -> Result<Value, String> {
 /// the template), status `open`, the new `due`, `plannedAt`, `deferredTo` and a deadline's
 /// `reminderAt` shifted by the same distance (dropped when the completed task had no `due`), and
 /// the deadline facet if the completed task carried one.
-pub fn next_occurrence(task: &Map<String, Value>, deadline: Option<&Map<String, Value>>, due: Option<DateTime<Utc>>, next_due: DateTime<Utc>) -> Value {
+pub fn next_occurrence(
+    task: &Map<String, Value>,
+    deadline: Option<&Map<String, Value>>,
+    due: Option<DateTime<Utc>>,
+    next_due: DateTime<Utc>,
+) -> Value {
     let shift: Option<Duration> = due.map(|d| next_due - d);
     let mut t = Map::new();
     for k in ["subject", "description"] {
@@ -1351,7 +1667,12 @@ fn state_after(params: &Value) -> Option<String> {
 
 /// The child rooms an answer of `room_children` names.
 fn child_rooms(children: &Value) -> Vec<String> {
-    children["rooms"].as_array().into_iter().flatten().filter_map(|r| r["id"].as_str().map(String::from)).collect()
+    children["rooms"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|r| r["id"].as_str().map(String::from))
+        .collect()
 }
 
 /// Whether an answer of `room_children` shows nothing in the room.
@@ -1473,7 +1794,12 @@ struct Sweep<'a> {
 }
 
 impl<'a> Sweep<'a> {
-    fn new(eligible: &'a dyn Fn(&Value) -> bool, cap: usize, budget: usize, too_big: TooBig) -> Self {
+    fn new(
+        eligible: &'a dyn Fn(&Value) -> bool,
+        cap: usize,
+        budget: usize,
+        too_big: TooBig,
+    ) -> Self {
         Sweep {
             eligible,
             cap,
@@ -1502,7 +1828,12 @@ impl<'a> Sweep<'a> {
         };
         match request(self.all_tasks) {
             // a kernel that does not take the named filter in a query: go over all tasks
-            Err(e) if !self.all_tasks && FILTER_REFUSALS.iter().any(|id| error_id(&e).as_deref() == Some(id)) => {
+            Err(e)
+                if !self.all_tasks
+                    && FILTER_REFUSALS
+                        .iter()
+                        .any(|id| error_id(&e).as_deref() == Some(id)) =>
+            {
                 self.all_tasks = true;
                 request(true)
             }
@@ -1512,15 +1843,28 @@ impl<'a> Sweep<'a> {
 
     /// Reads tasks after `after` (and, with `until`, only those before it) until the filter, a read
     /// limit or the budget ends the pass.
-    fn run(&mut self, host: &dyn Host, after: Option<String>, until: Option<&str>) -> Result<(), String> {
+    fn run(
+        &mut self,
+        host: &dyn Host,
+        after: Option<String>,
+        until: Option<&str>,
+    ) -> Result<(), String> {
         let reads = std::cell::Cell::new(self.reads.get());
-        let counted = Counted { inner: host, reads: &reads };
+        let counted = Counted {
+            inner: host,
+            reads: &reads,
+        };
         let out = self.run_counted(&counted, after, until);
         self.reads.set(reads.get());
         out
     }
 
-    fn run_counted(&mut self, host: &Counted, after: Option<String>, until: Option<&str>) -> Result<(), String> {
+    fn run_counted(
+        &mut self,
+        host: &Counted,
+        after: Option<String>,
+        until: Option<&str>,
+    ) -> Result<(), String> {
         let mut after = after.map(Value::String).unwrap_or(Value::Null);
         loop {
             if self.read >= self.cap {
@@ -1529,7 +1873,9 @@ impl<'a> Sweep<'a> {
             }
             let page = self.page(host, &after, (self.cap - self.read).min(100))?;
             for item in page["items"].as_array().into_iter().flatten() {
-                let Some(id) = item["id"].as_str() else { continue };
+                let Some(id) = item["id"].as_str() else {
+                    continue;
+                };
                 if until.is_some_and(|u| id >= u) {
                     self.stop = Stop::Exhausted;
                     return Ok(());
@@ -1537,7 +1883,10 @@ impl<'a> Sweep<'a> {
                 // with the named filter every hit names a holder, so it must show its references; going
                 // over all tasks, a hit without them is taken as a task without references (an
                 // assumption for the server test)
-                if !self.all_tasks && item.get("references").is_none() && item.get("referencesTruncated").is_none() {
+                if !self.all_tasks
+                    && item.get("references").is_none()
+                    && item.get("referencesTruncated").is_none()
+                {
                     return Err(internal("the query gave tasks without their references"));
                 }
                 if host.reads.get() >= READ_BUDGET {
@@ -1577,7 +1926,8 @@ impl<'a> Sweep<'a> {
             let view = match host.get(&holder) {
                 Ok(v) => v,
                 Err(e) if self.too_big == TooBig::Report => {
-                    self.failed.push(json!({ "holder": holder, "error": error_id(&e) }));
+                    self.failed
+                        .push(json!({ "holder": holder, "error": error_id(&e) }));
                     self.seen.push(holder);
                     continue;
                 }
@@ -1588,11 +1938,20 @@ impl<'a> Sweep<'a> {
                 continue;
             }
             let first = self.planned.is_empty();
-            let limit = if first { OVERSIZED } else { self.budget.saturating_sub(self.cost + TRAY_COST) };
-            let placements = tray_placements(host, &holder, limit).map_err(|e| with_param(e, "holder", &holder))?;
+            let limit = if first {
+                OVERSIZED
+            } else {
+                self.budget.saturating_sub(self.cost + TRAY_COST)
+            };
+            let placements = tray_placements(host, &holder, limit)
+                .map_err(|e| with_param(e, "holder", &holder))?;
             if first && TRAY_COST + placements > OVERSIZED {
                 match self.too_big {
-                    TooBig::Fail => return Err(migrate_incomplete(json!({ "holder": holder, "placements": placements, "reason": "oversized" }))),
+                    TooBig::Fail => {
+                        return Err(migrate_incomplete(
+                            json!({ "holder": holder, "placements": placements, "reason": "oversized" }),
+                        ));
+                    }
                     TooBig::Report => {
                         self.oversized.push((holder.clone(), placements));
                         self.seen.push(holder);
@@ -1643,8 +2002,13 @@ impl<'a> Sweep<'a> {
                 Ok(_) => {}
                 Err(TrayFailure::Before(e)) if keep_going => {
                     let id = error_id(&e);
-                    let error = if id.as_deref() == Some("tasks.not_a_holder") { json!("refused") } else { json!(id) };
-                    self.failed.push(json!({ "holder": holder, "error": error }));
+                    let error = if id.as_deref() == Some("tasks.not_a_holder") {
+                        json!("refused")
+                    } else {
+                        json!(id)
+                    };
+                    self.failed
+                        .push(json!({ "holder": holder, "error": error }));
                 }
                 Err(f) => return Err(with_param(f.error(), "holder", &holder)),
             }
@@ -1655,7 +2019,9 @@ impl<'a> Sweep<'a> {
 
 /// The `error_id` of a kernel or module error, whatever its layout.
 fn error_id(e: &str) -> Option<String> {
-    serde_json::from_str::<Value>(e).ok()?["error_id"].as_str().map(String::from)
+    serde_json::from_str::<Value>(e).ok()?["error_id"]
+        .as_str()
+        .map(String::from)
 }
 
 fn migrate_incomplete(params: Value) -> String {
@@ -1670,8 +2036,14 @@ fn migrate_incomplete(params: Value) -> String {
 
 /// Whether `from` is a readable version (`MAJOR.MINOR.PATCH`) of 0.6.0 or later.
 fn is_current(from: &Value) -> bool {
-    let Some(text) = from.as_str() else { return false };
-    let parts: Vec<u64> = match text.split('.').map(|p| p.parse::<u64>()).collect::<Result<Vec<_>, _>>() {
+    let Some(text) = from.as_str() else {
+        return false;
+    };
+    let parts: Vec<u64> = match text
+        .split('.')
+        .map(|p| p.parse::<u64>())
+        .collect::<Result<Vec<_>, _>>()
+    {
         Ok(p) if p.len() == 3 => p,
         _ => return false,
     };
@@ -1714,7 +2086,8 @@ pub fn migrate(host: &dyn Host, params: &Value) -> Result<Value, String> {
             let fits = sweep.stop == Stop::Exhausted && sweep.cost <= CHUNK_COST;
             if !fits {
                 // the holder that did not fit counts too, unless one alone used up the budget
-                let missing = sweep.planned.len() + usize::from(sweep.stop == Stop::Budget && sweep.cost <= CHUNK_COST);
+                let missing = sweep.planned.len()
+                    + usize::from(sweep.stop == Stop::Budget && sweep.cost <= CHUNK_COST);
                 return Err(migrate_incomplete(json!({
                     "holders": missing, "placements": sweep.placements(), "reason": sweep.stop.reason(),
                     "scanned": sweep.read, "truncated": matches!(sweep.stop, Stop::Cap | Stop::Reads),
@@ -1723,7 +2096,12 @@ pub fn migrate(host: &dyn Host, params: &Value) -> Result<Value, String> {
             let trays = sweep.write(host, false)?;
             Ok(json!({ "trays": trays, "tasks": sweep.read }))
         }
-        _ => Err(error("tasks.bad_params", "migrate runs as the hook upgrade or activate", "Let the kernel run it.", json!({ "on": params["on"] }))),
+        _ => Err(error(
+            "tasks.bad_params",
+            "migrate runs as the hook upgrade or activate",
+            "Let the kernel run it.",
+            json!({ "on": params["on"] }),
+        )),
     }
 }
 
@@ -1738,7 +2116,10 @@ pub struct Repair<'a> {
 /// The first ID of the window `repairTrays` starts at on the handle's day: one of 256 points, two
 /// hex digits from the days since a fixed date.
 fn repair_start(now: DateTime<Utc>) -> String {
-    format!("{:02x}000000-0000-0000-0000-000000000000", repair_day(now) % 256)
+    format!(
+        "{:02x}000000-0000-0000-0000-000000000000",
+        repair_day(now) % 256
+    )
 }
 
 /// Days since the fixed date `repairTrays` counts from.
@@ -1750,7 +2131,13 @@ fn repair_day(now: DateTime<Utc>) -> usize {
 
 /// Schedule `repairTrays` (daily, as the carrier); see `repair_trays_with`.
 pub fn repair_trays(host: &dyn Host) -> Result<Value, String> {
-    repair_trays_with(host, &Repair { eligible: &eligible, teardown: false })
+    repair_trays_with(
+        host,
+        &Repair {
+            eligible: &eligible,
+            teardown: false,
+        },
+    )
 }
 
 /// `repairTrays` with its policy: only as the carrier (else `tasks.not_permitted`).
@@ -1778,7 +2165,13 @@ pub fn repair_trays_with(host: &dyn Host, policy: &Repair) -> Result<Value, Stri
         None => false,
     };
     let Some(trays_room) = trays_room.filter(|_| carrier) else {
-        return Err(error_with("tasks.not_permitted", 404, "repairTrays runs only as the module's account", "It runs daily on its own; nothing to call.", json!({})));
+        return Err(error_with(
+            "tasks.not_permitted",
+            404,
+            "repairTrays runs only as the module's account",
+            "It runs daily on its own; nothing to call.",
+            json!({}),
+        ));
     };
     let start = repair_start(host.now());
     let mut sweep = Sweep::new(policy.eligible, SCAN_CAP, CHUNK_COST, TooBig::Report);
@@ -1798,11 +2191,14 @@ pub fn repair_trays_with(host: &dyn Host, policy: &Repair) -> Result<Value, Stri
             // a query of the attached type lists the holders carrying it
             let page = host.query(TRAY, &json!({ "after": after, "limit": 100 }))?;
             for item in page["items"].as_array().into_iter().flatten() {
-                let Some(holder) = item["id"].as_str() else { continue };
+                let Some(holder) = item["id"].as_str() else {
+                    continue;
+                };
                 if (policy.eligible)(item) {
                     continue;
                 }
-                let placements = tray_placements(host, holder, OVERSIZED).map_err(|e| with_param(e, "holder", holder))?;
+                let placements = tray_placements(host, holder, OVERSIZED)
+                    .map_err(|e| with_param(e, "holder", holder))?;
                 let cost = TRAY_COST + placements;
                 if cost > OVERSIZED {
                     torn_oversized.push(holder.to_string());
@@ -1812,7 +2208,8 @@ pub fn repair_trays_with(host: &dyn Host, policy: &Repair) -> Result<Value, Stri
                     truncated = true;
                     continue;
                 }
-                host.order(&json!([{ "op": "detach", "id": holder, "type": TRAY }])).map_err(|e| with_param(e, "holder", holder))?;
+                host.order(&json!([{ "op": "detach", "id": holder, "type": TRAY }]))
+                    .map_err(|e| with_param(e, "holder", holder))?;
                 removed += 1;
                 spent += cost;
             }
@@ -1832,15 +2229,26 @@ pub fn repair_trays_with(host: &dyn Host, policy: &Repair) -> Result<Value, Stri
         let mut all = child_rooms(&children);
         all.sort();
         // the window of rooms moves on by its own size each day over the rooms listed
-        let from = if all.is_empty() { 0 } else { (repair_day(host.now()) * ROOMS_CHECKED) % all.len() };
-        let window: Vec<String> = all.iter().cycle().skip(from).take(all.len().min(ROOMS_CHECKED)).cloned().collect();
+        let from = if all.is_empty() {
+            0
+        } else {
+            (repair_day(host.now()) * ROOMS_CHECKED) % all.len()
+        };
+        let window: Vec<String> = all
+            .iter()
+            .cycle()
+            .skip(from)
+            .take(all.len().min(ROOMS_CHECKED))
+            .cloned()
+            .collect();
         truncated |= all.len() > ROOMS_CHECKED;
         for r in &window {
             if rooms >= ORPHAN_ROOMS_MAX || spent + ROOM_PAIR_COST / 2 > CHUNK_COST {
                 truncated = true;
                 break;
             }
-            let owned = !host.ends(r, END_TASK_ROOM_OF, 0, 1)?.is_empty() || !host.ends(r, END_WATCH_ROOM_OF, 0, 1)?.is_empty();
+            let owned = !host.ends(r, END_TASK_ROOM_OF, 0, 1)?.is_empty()
+                || !host.ends(r, END_WATCH_ROOM_OF, 0, 1)?.is_empty();
             if owned {
                 continue;
             }

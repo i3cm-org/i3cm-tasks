@@ -39,7 +39,13 @@ impl Host for Kernel<'_> {
 
     fn ends(&self, id: &str, end: &str, offset: u32, limit: u32) -> Result<Vec<String>, String> {
         let v = parse(self.conn().ends(id, end, offset, limit))?;
-        Ok(v.as_array().map(|a| a.iter().filter_map(|x| x.as_str().map(String::from)).collect()).unwrap_or_default())
+        Ok(v.as_array()
+            .map(|a| {
+                a.iter()
+                    .filter_map(|x| x.as_str().map(String::from))
+                    .collect()
+            })
+            .unwrap_or_default())
     }
 
     fn order(&self, ops: &Value) -> Result<Value, String> {
@@ -56,7 +62,9 @@ impl Host for Kernel<'_> {
 
     /// A right under a condition, or an error, counts as no: the series generator follows.
     fn may_create(&self, target: &str, t: &str) -> bool {
-        self.conn().may(target, &format!("create@{t}")).unwrap_or(false)
+        self.conn()
+            .may(target, &format!("create@{t}"))
+            .unwrap_or(false)
     }
 
     fn me(&self) -> String {
@@ -64,7 +72,9 @@ impl Host for Kernel<'_> {
     }
 
     fn now(&self) -> DateTime<Utc> {
-        let since = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default();
+        let since = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default();
         DateTime::from_timestamp(since.as_secs() as i64, 0).unwrap_or_default()
     }
 
@@ -103,7 +113,13 @@ impl Guest for Tasks {
             "migrate" => tasks_logic::migrate(&host, &params),
             "repairTrays" => tasks_logic::repair_trays(&host),
             "setParent" => tasks_logic::set_parent(&host, &params),
-            other => Err(tasks_logic::error_with("tasks.unknown_operation", 404, "no such operation", "See the operations in the module's README.", json!({ "op": other }))),
+            other => Err(tasks_logic::error_with(
+                "tasks.unknown_operation",
+                404,
+                "no such operation",
+                "See the operations in the module's README.",
+                json!({ "op": other }),
+            )),
         };
         out.map(|v| v.to_string())
     }
