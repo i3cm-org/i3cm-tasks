@@ -1,0 +1,204 @@
+# Operations, hooks and schedule
+
+Declared in `i3cm/module.ts`; dispatched by name in `ops/component/src/lib.rs` to functions of
+`ops/logic/src/lib.rs` (recurrence rules in `ops/logic/src/rrule.rs`). How the kernel runs module
+code is in the kernel's
+[module guide](https://github.com/i3cm-org/i3cm-base/blob/main/docs/developer/modules.md#module-code-webassembly).
+
+| Operation | Run by | Function |
+|---|---|---|
+| `complete` | callers (REST, "Done" button) | `complete` |
+| `adoptSeries` | callers | `adopt_series` |
+| `advance` | the generator of each series, hourly | `advance` |
+| `escalate` | the schedule, hourly, as `tasks:system` | `escalate` |
+| `onDone` | hook: `tasks:Task`, `update`, phase `after` | `on_done` |
+| `checkRule` | hook: `tasks:Task`, `create` and `update`, phase `commit` | `check_rule` |
+| `onSeriesStart` | filter hook: `@seriesRoot`, `enter` | `on_series_start` |
+| `onSeriesEnd` | filter hook: `@seriesRoot`, `leave` | `on_series_end` |
+
+Every operation runs as one order in the identity of whoever runs it (caller, order of the hook,
+generator owner, or the carrier for the schedule). Calling an operation needs no right of its own;
+each read and write inside is checked against that identity. None is marked `hookOnly` or
+`impersonates` on `main`, so the hook and schedule handlers can also be called directly
+(`POST /v1/modules/tasks/ops/{op}`); they then do in the caller's identity what the hook would do.
+
+Answers and errors are JSON. Errors of the module carry `error_id`, `status`, `description`,
+`hint` and `params`; errors of the kernel (such as `version.changed`, `object.not_found`,
+`rights.denied`) are passed on unchanged and abort the whole order.
+
+## `complete`
+
+`POST /v1/modules/tasks/ops/complete` with `{"id": "<task>"}`.
+
+- **Parameters:** `id` only. A missing `id` or any other key fails with `tasks.bad_params`; the
+  next occurrence takes its references from the task, not from parameters.
+- **Rights:** read and write on the task.
+- **Effect:** a task already `done` stays unchanged. Otherwise one update sets `status: "done"`
+  and `doneAt` (now, UTC, seconds). If the task belongs to a series whose rule cannot be parsed,
+  `tasks.unsupported_rrule` is returned before anything is written. Then the series step runs
+  (below).
+- **Answer:** `{"id", "changed"}`; when `changed` is true, plus the series step's answer:
+
+| Answer keys | Meaning |
+|---|---|
+| `"next": null` | no series, or the task is not the current occurrence, or it was advanced already |
+| `"next": "<id>", "due": "<date>"` | the next occurrence was created at once |
+| `"next": null, "pending": true` | the generator creates it at its next hourly run |
+| `"next": null, "seriesEnded": true` | `COUNT` or `UNTIL` is used up; the generator was removed |
+| `"next": null, "seriesNeedsAdoption": true, "series": "<template>"` | the series has no generator; someone must adopt it |
+
+**Series step** (shared with `onDone`): for the template of the task's series (its `series`, or
+the task itself if it carries a rule), if the task is the current occurrence, is done and has no
+`advancedAt`, the next occurrence is created at once only when the identity owns the series
+generator, may create a `tasks:Task` there without a condition (`may create@tasks:Task`), and the
+task has no deadline facet. Whether a new object may carry `tasks:Deadline` cannot be asked before
+it exists, and a failed write would abort the completion too, so such occurrences are left to the
+generator.
+
+## `onDone` (hook)
+
+After every update of a task, in the identity of the order. Parameters from the kernel (`id`).
+
+- done without `doneAt`: sets `doneAt`, then runs the series step; an unusable rule does not block
+  the status change (`"skipped": "tasks.unsupported_rrule"` in the answer);
+- not done but with `doneAt`: clears `doneAt` (`"reopened": true`);
+- otherwise nothing. Its own writes trigger the hook again and find nothing to do.
+
+So setting `status` to `done` by form, view, `PATCH` or file has the same effect as `complete`.
+A task created as `done` runs no update hook and gets neither `doneAt` nor a next occurrence.
+
+## `checkRule` (commit hook)
+
+Once at the end of every order that creates or updates a task, on the end state. If the task has
+a `recurrence`, it must parse (blank counts as invalid); otherwise the whole order is refused
+with `tasks.unsupported_rrule` (`params`: `part`, `reason`). Answer `{"ok": true}`.
+
+## Series
+
+### `onSeriesStart` (filter hook)
+
+When a task enters `@seriesRoot` (a rule was set). An occurrence (it has `series`) is ignored, as
+is a template that already has its generator. Otherwise:
+
+- the rule must parse (`tasks.unsupported_rrule`);
+- the identity must be allowed to create tasks without a condition (`tasks.series_needs_create`);
+- the kernel creates a generator `{"name": "series:<template>", "rrule": "FREQ=HOURLY",
+  "target": {"op": "tasks:advance", "params": {"series": "<template>"}}}` in the identity of the
+  order, who becomes the series owner; a drone account cannot own one
+  (`tasks.series_needs_person`).
+
+Answer `{"changed": true, "series", "generator"}` or `{"changed": false}`. An error refuses the
+order that set the rule.
+
+### `onSeriesEnd` (filter hook)
+
+When a task leaves `@seriesRoot` (rule emptied, or task deleted): removes the generator found by
+its name. Answer `{"changed": true | false}`.
+
+### `advance`
+
+Run hourly by the series generator in the owner's identity, with `{"series": "<template>"}`
+(`tasks.bad_params` without it).
+
+- The template no longer carries a rule (or has become an occurrence): the generator is removed,
+  answer `{"series", "changed": false, "seriesEnded": true}`. A template the owner can no longer
+  read fails with the kernel's error; a deleted template has lost its generator already
+  (`onSeriesEnd`).
+- The current occurrence is not done, or already advanced: `{"series", "changed": false}`.
+- Otherwise the next occurrence is created: `{"series", "changed": true, "next", "due"}`, or
+  `"next": null, "seriesEnded": true` at the end of the rule.
+
+Running it again changes nothing.
+
+### `adoptSeries`
+
+`POST /v1/modules/tasks/ops/adoptSeries` with `{"id": "<template>"}`: the caller becomes the
+series owner.
+
+| Check | Error |
+|---|---|
+| `id` given | `tasks.bad_params` (400) |
+| the object is a task | `tasks.not_a_task` (404) |
+| it is a template (has a rule, no `series`) | `tasks.not_a_template` (422; `params`: `id`, `series`; on an occurrence the hint says to adopt its template, whose id is in `series`) |
+| the rule parses | `tasks.unsupported_rrule` (422) |
+| caller may write the template | `tasks.adopt_needs_write` (404) |
+| caller may create tasks without a condition | `tasks.series_needs_create` (422) |
+| caller is not a drone account | `tasks.series_needs_person` (422) |
+
+Effect: a template without `current` (series from before `current` existed) gets it set to the
+occurrence with the latest `due`; the existing generator, if any, is removed and a new one created
+in the caller's identity; a current occurrence already done gets its successor at once (unless it
+carries a deadline). Answer `{"series", "generator", "replaced", "current"}`, plus `next` and
+`due` (or `seriesEnded`) when a successor was created.
+
+### Creating the next occurrence
+
+One order, in the identity of whoever creates it, with `expectVersions` on the template and the
+current occurrence (a concurrent change fails with `version.changed`; the next run retries):
+
+1. `create` in the room of the completed task:
+   - `tasks:Task` with `subject`, `description`, `status: "open"`, the new `due`; `plannedAt`
+     and `deferredTo` moved by the same distance as `due` (dropped if the completed task had no
+     `due`); nothing else is copied;
+   - if the completed task had a deadline facet: `tasks:Deadline` with `direction`, `effect`,
+     `basis` and `reminderAt` moved like `due`.
+2. `link` `series` to the template.
+3. `link` the same `assignees`, `concerns`, `parent` and `escalateTo` as the completed task, as
+   far as the creator can read them.
+4. Move the template's `current` to the new occurrence.
+5. Set `advancedAt` on the completed task.
+
+The new `due` is the first date of the rule strictly after the day of the completed task's `due`
+(or of now, without `due`), at the same time of day. If there is none (`UNTIL` passed, or nothing
+within 1,000 periods), or `COUNT` is reached (template plus occurrences), only `advancedAt` is
+written and the generator removed.
+
+### Supported rules
+
+| Part | Accepted |
+|---|---|
+| `FREQ` | `DAILY`, `WEEKLY`, `MONTHLY`, `YEARLY` (required) |
+| `INTERVAL` | positive integer, default 1 |
+| `BYDAY` | `MO`…`SU`, comma-separated; with an ordinal (`1MO`, `-1FR`, 1..5 or -5..-1) only for `MONTHLY` |
+| `BYMONTHDAY` | 1..31 or -31..-1 (from the end of the month) |
+| `UNTIL` | `YYYYMMDD` (end of that day) or `YYYYMMDDTHHMMSSZ` |
+| `COUNT` | positive integer; counts the template and its occurrences |
+| `WKST` | only `MO` |
+| `RRULE:` prefix | accepted |
+
+`BYDAY` and `BYMONTHDAY` together must both match. `YEARLY` takes neither. Dates that do not
+exist (day 31 in a short month, 29 February) are skipped, as RFC 5545 requires. Computation is in
+UTC. Any other part is refused with `tasks.unsupported_rrule`.
+
+## `escalate`
+
+Schedule, `FREQ=HOURLY`, as the module's carrier `tasks:system` (no parameters). Candidates, in
+this order, at most 200 per run (`ESCALATE_BUDGET`):
+
+1. `tasks:Deadline` where `direction = 'against_us' and status != 'done' and escalatedAt.empty()
+   and (reminderAt <= now() or (reminderAt.empty() and due < now()))`;
+2. `tasks:Task` where `due < now() and status != 'done' and escalatedAt.empty()`, skipping tasks
+   with a deadline facet (deadlines for us are therefore never escalated).
+
+For each candidate, one order sets `escalatedAt` and links every `escalateTo` carrier that is not
+yet an assignee to `assignees`. A task without targets is only marked. Answer
+`{"escalated": [ids]}`. The rest of the candidates follow in the next run. Emptying `escalatedAt`
+arms a task again.
+
+The carrier needs read and write on tasks (from `worker`) and read on `base:Carrier` (to link
+assignees). Called directly, `escalate` runs in the caller's identity and escalates only what the
+caller may read and write.
+
+## Errors
+
+| `error_id` | Status | When |
+|---|---|---|
+| `tasks.bad_params` | 400 | a required parameter is missing, or `complete` got more than `id` |
+| `tasks.not_a_task` | 404 | the object is not a task |
+| `tasks.unsupported_rrule` | 422 | the rule has parts the module does not support (`params`: `part`, `reason`) |
+| `tasks.series_needs_create` | 422 | starting or adopting a series without the unconditional right to create tasks (`params`: `series`) |
+| `tasks.series_needs_person` | 422 | a drone account starts or adopts a series (`params`: `series`) |
+| `tasks.not_a_template` | 422 | `adoptSeries` on a task without a rule, or on an occurrence |
+| `tasks.adopt_needs_write` | 404 | `adoptSeries` without write on the template |
+| `tasks.unknown_operation` | 404 | no operation of that name (`params`: `op`) |
+| `tasks.internal` | 400 | the kernel answered without an expected id |

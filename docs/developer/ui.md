@@ -1,0 +1,128 @@
+# UI: views, templates, calendar
+
+The module's UI is declarative except for one component: views in `i3cm/aspects/tasks.ts`,
+snippet templates and the calendar page in `i3cm/ui/tasks.html`, texts in `i3cm/i18n/`, and the
+browser code of `<tasks-calendar>` in `i3cm/ui/*.ts`. How the frame uses these is in the kernel's
+[browser UI guide](https://github.com/i3cm-org/i3cm-base/blob/main/docs/developer/ui.md) and
+[views](https://github.com/i3cm-org/i3cm-base/blob/main/docs/developer/types.md#aspects-views).
+
+## Views
+
+Each view (aspect) has an entry type, a filter (`where`) and a grouping (`groupBy`). "Open" means
+`status != 'done'`. Groups by day use `due.toString().substring(0, 10)` (the date part of the stored
+timestamp), by month `substring(0, 7)`.
+
+| Aspect | Entry type | Shows | Grouped by |
+|---|---|---|---|
+| `mine` | `tasks:Task` | open tasks with `assignees = %me` (the account or one of its groups) | status |
+| `due` | `tasks:Task` | open tasks with a due date | due day |
+| `upcoming` | `tasks:Task` | open tasks due from now to seven days from today | due day |
+| `overdue` | `tasks:Task` | open tasks with `due < now()` | due day |
+| `deadlines` | `tasks:Deadline` | open weighted deadlines (the deadline book) | month of `due` |
+| `deadlineReminders` | `tasks:Deadline` | open deadlines with `reminderAt <= now()` | reminder day |
+| `resubmissions` | `tasks:Task` | open tasks with `deferredTo` | `deferredTo` day |
+| `followUps` | `tasks:Task` | tasks with status `waiting` and `followUpAt` | `followUpAt` day |
+| `projects` | `tasks:Task` | top-level tasks with subtasks (any status) | status |
+| `escalated` | `tasks:Task` | open tasks with `escalatedAt` | escalation day |
+| `escalatedToMe` | `tasks:Task` | open tasks with `escalateTo = %me` (before and after escalation) | due day |
+
+Every view shows only what the caller may read; the filter narrows, it grants nothing.
+
+**Nodes.** Task views share one node definition (`taskNode`): attributes `subject`, `status`,
+`due`, `deferredTo`, `followUpAt`, `plannedAt`, `waitingFor`, `escalatedAt` and `subtaskCount`
+(`subtasks.count()`); sub-nodes `subtasks` as a folder that accepts dropped tasks
+(`dropType: "tasks:Task"`); tabs `subtasks` (columns subject, status, due), `assignees`,
+`concerns` and `escalateTo`. The deadline views use `deadlineNode`: attributes `subject`, `due`,
+`direction`, `reminderAt`, `status`, `basis`, `escalatedAt`; tabs `assignees`, `concerns`,
+`escalateTo`; no sub-nodes.
+
+## Snippet templates
+
+`i3cm/ui/tasks.html` holds one `<template data-aspect="…" data-type="…">` per view and entry type,
+shown above the tabs of a node. They contain no code:
+
+- task views (`mine`, `due`, `upcoming`, `overdue`, `resubmissions`, `followUps`, `projects`):
+  status, due date, number of subtasks; `escalated` adds the escalation date;
+- deadline views (`deadlines`, `deadlineReminders`): due date, direction, reminder date;
+- every snippet ends with `<base-action op="tasks/complete" params='{"id": "{id}"}'>`, the "Done"
+  button, which calls [`complete`](operations.md#complete).
+
+`escalatedToMe` has no snippet template on `main`; its nodes show the frame's default details.
+
+## Calendar
+
+The page template `<template data-page="tasks" data-title="Calendar">` gives the frame a header
+button "Calendar" (address `#p=tasks`) and contains the styles and one `<tasks-calendar>`.
+
+| File | Role |
+|---|---|
+| `i3cm/ui/tasks.ts` | Entry the frame imports (`modules/tasks/tasks.js`): defines `tasks-calendar` |
+| `i3cm/ui/calendar.ts` | `CalendarElement` (extends `I3cmElement` of `@i3cm/ui`): toolbar, legend, grid; `objectAddress(id)` |
+| `i3cm/ui/calendar-model.ts` | Data without DOM: date ranges, loading, grouping by day |
+
+**What it shows.** A month (whole weeks) or a week, Monday to Sunday, in the browser's time zone.
+`view="week"` on the element starts with the week. Kinds of entries:
+
+| Kind | Source | Notes |
+|---|---|---|
+| `deadline` | `tasks:Task.due` of a task with the deadline facet | coloured by direction |
+| `reminder` | `tasks:Deadline.reminderAt` | coloured by direction |
+| `due` | `tasks:Task.due` of other tasks | |
+| `planned` | `tasks:Task.plannedAt` | appointment |
+| `resubmission` | `tasks:Task.deferredTo` | |
+| `followUp` | `tasks:Task.followUpAt` | |
+
+Each kind can be hidden in the legend; done tasks are hidden unless "Show done tasks" is ticked.
+An entry shows its local time (unless midnight) and its subject, and links to the object in the
+built-in view `_id` (`#a=_id&n=o:<id>`).
+
+**How it reads.** Only through the frame's `api`, with the caller's token, so it shows what the
+caller may read:
+
+1. per source one list request
+   `GET /v1/types/{type}/objects?attr=<attr>&from=<start>&to=<end>&limit=1000`, range in UTC,
+   continued with `after` up to 5 pages (`PAGE`, `MAX_PAGES`); more sets a note that the range is
+   incomplete;
+2. subject, status and facets of all found ids with `POST /v1/objects/batch`, 200 ids per request
+   (`BATCH`); objects that cannot be read are left out;
+3. entries sorted by time, kind, subject. A newer refresh wins over an older one still running.
+   Errors are shown with the server's `hint`.
+
+## Texts
+
+`i3cm/i18n/en.ftl` and `de.ftl` carry the same keys (keep them so):
+
+| Keys | For |
+|---|---|
+| `tasks-Task-name`, `tasks-Task-description`, `tasks-Deadline-name`, `tasks-Deadline-description` | types |
+| `tasks-Task-status-<value>`, `tasks-Deadline-direction-<value>` | enum values |
+| `tasks-<aspect>--label-_name` | name of a view |
+| `tasks-<aspect>--label-<key>` | labels of node attributes, tabs, folders and the `data-label` keys of the snippets (`doneAction`), per view |
+| `tasks-<aspect>--label-_none` | group of nodes without a value |
+| `tasks-calendar-*` | the calendar: toolbar, loading and truncation notes, `tasks-calendar-kind-<kind>` |
+
+Labels are per view, so every view repeats the full set of keys its node uses; a new attribute,
+tab or `data-label` in a node needs its key in every view that uses that node, in both files. The
+page title `Calendar` comes from `data-title` and is not translated.
+
+## Tests
+
+`test/ui/` tests the browser code with Node's test runner, without a browser:
+
+| File | Tests |
+|---|---|
+| `calendar.test.mjs` | `calendar-model.ts`: ranges across months and daylight saving time, list and batch requests, deadline detection, local day of late UTC dates, hiding done tasks, paging and truncation, grouping, stamps |
+| `calendar-element.test.mjs` | `<tasks-calendar>` with the frame's minimal DOM (`installDom`, `settle` from the frame's `lib/testing.js`) and a fake `api`: month grid and links, error with hint, object address |
+| `frame-hook.mjs`, `frame-resolve.mjs` | resolve `@i3cm/ui` to the frame's `lib/i3cm-ui.js` from `I3CM_FRAME_UI` |
+
+Run from the repository with Node.js 22; `I3CM_FRAME_UI` points to the frame's `ui/` directory of
+a kernel checkout (without it the component tests are skipped). The tests expect the time zone
+`Europe/Berlin`:
+
+```sh
+I3CM_FRAME_UI=$KERNEL/ui TZ=Europe/Berlin \
+  node --experimental-strip-types --import ./test/ui/frame-hook.mjs --test test/ui/*.test.mjs
+```
+
+Types, views, texts and templates are checked by the kernel's `typecat check` (see the
+[README](../../README.md#checking)).

@@ -1,0 +1,154 @@
+# Architecture
+
+The module has two parts: a **declarative part** in `i3cm/` that the kernel reads (types, views,
+profiles, texts, templates, browser code) and **module code** in `ops/`, a WebAssembly component
+the kernel runs for operations, hooks and schedules. Both are packed into one signed package
+(`tasks-<version>.tar.gz`). How modules work in general is in the kernel's
+[architecture](https://github.com/i3cm-org/i3cm-base/blob/main/docs/architecture.md) and
+[module guide](https://github.com/i3cm-org/i3cm-base/blob/main/docs/developer/modules.md).
+
+```mermaid
+flowchart TB
+  subgraph Decl["i3cm/ (read by the kernel)"]
+    M["module.ts<br/>profiles, carrier, filter,<br/>operations, hooks, schedule"]
+    T["types/tasks.ts<br/>Task, Deadline"]
+    A["aspects/tasks.ts<br/>11 views"]
+    I["i18n/de.ftl, en.ftl"]
+    U["ui/tasks.html + ui/*.ts<br/>templates, calendar page"]
+  end
+  subgraph Ops["ops/ (WebAssembly component)"]
+    C["component/<br/>WIT world i3cm:module"]
+    L["logic/<br/>operations, recurrence rules"]
+  end
+  K["Kernel<br/>orders, rights, hooks,<br/>generators, scheduler"]
+  B["Browser frame"]
+  M --> K
+  T --> K
+  A --> K
+  I --> K
+  U --> B
+  B -->|public API| K
+  K -->|run op, params| C
+  C --> L
+  C -->|connection: get, query, ends,<br/>order, generator, may| K
+```
+
+## Declarative part (`i3cm/`)
+
+| File | Content |
+|---|---|
+| `module.ts` | Name `tasks`, `requires: ["base"]`, `mandatory: true`; the room `tasks`; five profiles; the carrier `system`; the named filter `seriesRoot`; eight operations, five hooks, one schedule |
+| `types/tasks.ts` | `tasks:Task` and the facet `tasks:Deadline` ([types](developer/types.md)) |
+| `index.ts` | Re-exports the types, so other modules import them from `@i3cm/tasks` |
+| `aspects/tasks.ts` | Eleven views ([ui](developer/ui.md#views)) |
+| `i18n/{de,en}.ftl` | Display texts of types, enum values, view labels and the calendar |
+| `ui/tasks.html` | Snippet templates per view and type, and the page `tasks` (calendar) |
+| `ui/tasks.ts`, `calendar.ts`, `calendar-model.ts` | Browser code: the component `<tasks-calendar>` |
+
+## Module code (`ops/`)
+
+A Cargo workspace with two crates:
+
+| Crate | Path | Role |
+|---|---|---|
+| `tasks-logic` | `ops/logic` | All behaviour, written against a small `Host` trait (`get`, `query`, `ends`, `order`, `generator`, `may`, `may_create`, `me`, `now`). Plain Rust, tested on the host without the kernel (`src/tests.rs` with a fake host). `src/rrule.rs` is the recurrence rule subset. |
+| `tasks-ops` | `ops/component` | The component (`cdylib`, target `wasm32-wasip2`) for the WIT world `i3cm:module`: implements `Host` on the kernel's `connection` and dispatches `run(op, params)` by name to `tasks-logic`. |
+
+`ops/wit/module.wit` is a copy of the kernel's WIT file (`i3cm:module@0.6.6`). The component uses
+no `impersonate`, `call`, `rooms`, `content`, `text` or uploads.
+
+## How the module meets the kernel
+
+| Mechanism | Declared in `module.ts` | What it does |
+|---|---|---|
+| Operations | `complete`, `adoptSeries` (for callers); `advance` (for the series generators); `escalate` (for the schedule); `onDone`, `checkRule`, `onSeriesStart`, `onSeriesEnd` (for the hooks) | Run in the caller's identity as one order: `POST /v1/modules/tasks/ops/{op}` |
+| Hooks | `onDone` after every update of a task; `checkRule` at commit of every create and update of a task; `onSeriesStart` / `onSeriesEnd` when a task enters or leaves `@seriesRoot` | Run in the identity of the order that triggered them |
+| Schedule | `escalate`, `FREQ=HOURLY` | Runs per tenant as the module's carrier `tasks:system` |
+| Generators | none declared; created at run time by `onSeriesStart` and `adoptSeries`, one per series, named `series:<template id>` | Run `advance` hourly in the identity of the series owner |
+| Named filter | `seriesRoot`: `recurrence.exists()` on `tasks:Task` | Drives the filter hooks |
+| Profiles | `reader`, `worker`, `assignee`, `escalation`, `system` | Assigned by tenant administrators (`system` only to the carrier) |
+| Carrier | `system` with profile `tasks:system` | The account the schedule runs as |
+| Room | `tasks` | The module's room under `root`; tasks may lie in any room |
+
+Every read and write of the module code is checked against the rights of the identity it runs
+in; the module has no back door. Details per operation: [operations](developer/operations.md).
+
+### Profiles
+
+| Profile | Rights (all in `root`, so in every room) |
+|---|---|
+| `tasks:reader` | read `tasks:Task`, `tasks:Deadline` |
+| `tasks:worker` | includes `reader`; write, create, delete, place, remove on both types |
+| `tasks:assignee` | read and write both types **when** `assignees = %me` (the account or one of its groups is assigned) |
+| `tasks:escalation` | read both types **when** `escalateTo = %me` |
+| `tasks:system` | includes `worker`; read `base:Carrier` (only for the module's carrier) |
+
+`assignee` may write `assignees` and so hand a task on (and lose access to it); this is intended
+and declared with `selfService`. Assigning reads the carrier at the other end, so workers also need
+read on `base:Carrier` (for example `base:reader`). Who may start a series: anyone who may create
+tasks without a condition (in practice `worker`), see [operations](developer/operations.md#series).
+
+## Data flow of the main cases
+
+**Create and assign.** A plain order (`POST /v1/objects` or `/v1/orders`) creates a `tasks:Task`
+and links `assignees` (carriers: persons, groups, agent accounts). No module code is needed for
+this except the commit hook `checkRule`, which accepts the order when the task has no rule. The
+assignee then sees the task in the view `mine` and, with `tasks:assignee`, may read and write it.
+
+**Complete.** Either `complete {id}` (button "Done" in every snippet) or any write that sets
+`status` to `done`. `complete` writes `status` and `doneAt` in one update; otherwise the after
+hook `onDone` adds `doneAt`. Setting a done task back clears `doneAt` (also `onDone`). Both paths
+then look at the series the task belongs to.
+
+**Series, next occurrence.**
+
+1. A rule is written into `recurrence`; at commit `checkRule` refuses rules the module cannot run.
+2. The task enters `@seriesRoot`; `onSeriesStart` creates a generator `series:<id>` in the
+   identity of the order (the series owner), rule `FREQ=HOURLY`, target `tasks:advance`.
+3. When the current occurrence is done, the next one is created by the owner's `complete` or
+   status change at once (if the task carries no deadline), otherwise by the generator's next
+   `advance` run, with the owner's rights.
+4. One order creates the occurrence, links `series`, copies assignees, concerns, parent and
+   escalation targets, moves the template's `current` to it and stamps `advancedAt` on the done
+   task; it carries `expectVersions`, so it happens once.
+5. Emptying the rule or deleting the template leaves `@seriesRoot`; `onSeriesEnd` removes the
+   generator. `UNTIL` and `COUNT` end the series the same way.
+
+**Escalation.** Every hour `escalate` runs as `tasks:system`. It finds open, not yet escalated
+deadlines against us whose reminder date has come (or, without one, whose due date has passed)
+and overdue tasks without a deadline facet, at most 200 per run. Each gets `escalatedAt`, and its
+`escalateTo` carriers are added to `assignees`, so the task shows in their `mine` view.
+
+**Deadlines.** A deadline is not an object of its own: `tasks:Deadline` is attached to a task
+(`@requires(Task)`). Its date is the task's `due`. The views `deadlines` and `deadlineReminders`
+list it, the calendar marks it by direction, escalation treats it by direction, and a series
+carries it over to the next occurrence.
+
+## Limits
+
+| Limit | Value | Source |
+|---|---|---|
+| Tasks escalated per run | 200 (the rest in the next run) | `ESCALATE_BUDGET` in `ops/logic/src/lib.rs` |
+| Delay of a pending next occurrence | up to one hour (generator rule `FREQ=HOURLY`) | `GENERATOR_RULE` |
+| Search for the next date of a rule | 1,000 periods; none found ends the series | `Rule::next_after` |
+| Dates per attribute and range in the calendar | 5,000 (5 pages of 1,000) | `PAGE`, `MAX_PAGES` in `calendar-model.ts` |
+| Recurrence rules | a subset of RFC 5545, computed in UTC | [operations](developer/operations.md#supported-rules) |
+
+Rights are rights of the identity: a next occurrence carries over only the references its creator
+can see, and escalation reads carriers with the carrier's `base:Carrier` read right.
+
+## Planned (in progress): kernel 0.12
+
+Kernel 0.12 refuses rights with conditions and introduces rooms with placements. The module is
+being adapted on a separate branch; none of this is on `main` yet:
+
+- `tasks:assignee` and `tasks:escalation` lose their conditions. Instead each rights holder gets,
+  on first assignment, two rooms of its own (a tray for assigned tasks and one for watched tasks)
+  recorded in a new attached type, and placement rules put each task into the trays of its
+  assignees and escalation targets.
+- New operations: setting up trays (hook on linking `assignees` and `escalateTo`), a migration on
+  upgrade, a daily repair schedule, and `setParent` to move a task under another.
+- `tasks:worker` loses `place` and `remove`; the next occurrence of a series follows the rooms of
+  the completed task.
+
+Types, views, the calendar, series and escalation rules stay as described here.

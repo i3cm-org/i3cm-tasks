@@ -1,0 +1,158 @@
+# Operator guide: the `tasks` module
+
+This page covers what an operator of an i3cm instance needs to know about the `tasks` module. Everything
+that applies to every module (installing packages, trusted keys, module sync across several containers,
+backups) is described once in the kernel's
+[operator guide](https://github.com/i3cm-org/i3cm-base/blob/main/docs/operator/) and only referred to
+here. Setting the module up inside a tenant is described in [../tenant-admin/](../tenant-admin/README.md);
+how the module is built is in [../architecture.md](../architecture.md).
+
+| Topic | Section |
+|---|---|
+| package, versions, kernel version | [Package and versions](#package-and-versions) |
+| installing a newer version, upgrades | [Installing and upgrading](#installing-and-upgrading) |
+| the module's own account | [The module's account](#the-modules-account-taskssystem) |
+| what runs on its own, and its load | [Schedules and generators](#schedules-and-generators) |
+| settings | [Configuration](#configuration) |
+| errors and notices | [What an operator sees](#what-an-operator-sees) |
+| backups | [Backups](#backups) |
+| kernel 0.12 | [Planned](#planned-in-progress) |
+
+## Package and versions
+
+- **Mandatory module.** `tasks` is delivered with the kernel image and is active in every tenant from
+  the tenant's creation (`init-tenant`); tenants cannot deactivate it, and other modules may depend on
+  it. An operator normally installs nothing for it.
+- **Package.** A release is a package `tasks-<version>.tar.gz` with its signature `tasks-<version>.tar.gz.sig`.
+  It holds the catalog part (types, views, profiles), the texts, the UI template and browser code, and
+  the module code as a WebAssembly component (`module.wasm`). Packages are built from a tag
+  `v<x.y.z>` and signed in the release pipeline with the key of i3cm-org, which every instance trusts
+  without configuration. A package built by hand loads only when it is signed with a key the instance trusts, or on a
+  development instance.
+- **Kernel version.** The module requires the module `base` (the kernel). It is built and checked
+  against the kernel 0.11 line (the CI builds against the kernel tag `v0.11.3`). Use the version of
+  `tasks` that the kernel image of your release bundles, or a newer `tasks` release made for the same
+  kernel line.
+- **Versions.** The latest release is 0.5.0. i3cm is not stable before 1.0: pin exact versions of the
+  kernel and of the module, and read the release notes before an upgrade.
+
+## Installing and upgrading
+
+**The bundled version.** At start the server copies the mandatory modules from the image into the
+modules directory when they are missing or came from an older image. A new kernel image therefore
+brings a new `tasks` without any step of yours.
+
+**A newer version than the bundled one.** Install the signed package like any module (details in the
+kernel's [tenants-and-modules.md](https://github.com/i3cm-org/i3cm-base/blob/main/docs/operator/tenants-and-modules.md#installing-modules)):
+
+```sh
+i3cm-server module install tasks-<version>.tar.gz          # reads tasks-<version>.tar.gz.sig
+i3cm-server module install tasks@<version> --registry <url or file>
+```
+
+The package is in force after the next start of the main containers. Note that a version you installed
+yourself is kept on later starts: from then on a new kernel image no longer updates `tasks` for you, so
+install the matching `tasks` release with every kernel upgrade. To roll back, install the earlier
+package again.
+
+**What an upgrade changes in the tenants.** After the start the kernel's module sync brings every
+tenant to the installed version: the module's profiles get the rights of the new version, a missing
+module room or carrier is created, and the carrier keeps its profile. The current versions declare no
+lifecycle hooks (`activate`, `upgrade`): an upgrade migrates no data, and all tasks, deadlines and
+series stay as they are. The series generators of existing series (see below) keep running.
+
+## The module's account: `tasks:system`
+
+The module brings one carrier (agent account), `tasks:system`, created in every tenant. It holds the
+profile `tasks:system`: everything `tasks:worker` may on tasks and deadlines, and read on `base:Carrier`.
+It is used only by the schedule `escalate`. It never acts as a guardian and grants no rights.
+
+- Do not deactivate it: the escalation stops (its generator rests) until it is active again.
+- Do not delete it: purging refuses carriers of modules (`purge.carrier_in_use`).
+- It needs no token. Nobody signs in as it.
+
+Series are **not** written by this account: each series runs in the identity of the person who started
+it (see below), so it carries over only what that person may see.
+
+## Schedules and generators
+
+The kernel runs both kinds below as generators, per tenant, exactly once per occurrence even with
+several main containers. Each run is an order of module code with the kernel's limit of 10 s.
+
+| Generator | Runs as | Rule | What a run does |
+|---|---|---|---|
+| `schedule:escalate` | `tasks:system` | hourly | escalates open overdue tasks and due deadlines against us |
+| `series:<template id>`, one per series | the owner of the series | hourly | creates the next occurrence once the current one is done |
+
+**Load of `escalate`.** Two paged queries per tenant and hour (100 hits per page) on indexed attributes
+(`due`, `reminderAt`, `status`, `escalatedAt`); then, per task found, one read and one order. A run
+handles at most 200 tasks; the rest follow in the next run. A task is escalated once, so the work per
+run is the number of tasks that became overdue since the last run, not the number of open tasks.
+
+**Load of the series generators.** One generator per series template, so their number grows with the
+number of series in a tenant. A run reads the template and its current occurrence and writes nothing
+unless that occurrence is done; most runs are such reads. Usually the next occurrence is created at
+once when the owner completes a task, and the generator finds nothing to do. Module generators do not
+count against `I3CM_GENERATORS_PER_TENANT`. Ending a series (emptying the rule or deleting the template)
+removes its generator.
+
+**Load of the calendar page.** The calendar runs in the browser and reads through the public API with
+the user's token: per shown month or week, one list request per date attribute (at most 1,000 dates per
+page, at most five pages), then the tasks in batches of 200. It writes nothing.
+
+## Configuration
+
+The module has no settings of its own. Kernel settings that matter for it
+([configuration.md](https://github.com/i3cm-org/i3cm-base/blob/main/docs/operator/configuration.md)):
+
+- **Time zone.** Views such as "due within 7 days" use `today()`, the calendar day in the tenant's time
+  zone (set by the tenant administrator; otherwise `I3CM_TIMEZONE`, otherwise UTC). The module code
+  computes series dates in UTC; the calendar shows dates in the browser's time zone.
+
+## What an operator sees
+
+**Errors of the module** carry an `error_id` beginning with `tasks.`, a description, a hint naming the
+next step, parameters and an HTTP status. They are answered to the caller of an operation (or of the
+order a hook of the module runs in) and are listed under
+[errors](../developer/operations.md#errors). Kernel errors, such as `version.changed`, are passed on unchanged.
+
+**Failed generator runs** are logged with the generator (`GET /v1/generators/{id}`: the last runs with
+result and error). For module generators the kernel keeps a notice for the tenant administrators
+(`GET /v1/generators/notices`); after three failures in a row the generator rests until it is resumed
+(`POST /v1/generators/{id}/resume`). Typical causes:
+
+- `version.changed` in a series run: the template or task changed during the run; the next run tries
+  again. Nothing to do.
+- A series generator rests because its owner was deactivated, deleted or lost the right to create
+  tasks: resuming does not help. Someone with the right to write the template takes the series over
+  with the operation `adoptSeries`, which replaces the generator by one in their identity (see
+  [../tenant-admin/](../tenant-admin/README.md#series)).
+- `schedule:escalate` rests: check that `tasks:system` is active, then resume it.
+
+The module writes no log lines of its own. Answers of runs (for example the ids a run of `escalate`
+escalated) appear in the generator's run log.
+
+## Backups
+
+The module keeps no state outside the kernel. Tasks, deadlines, their versions and the series
+generators live in the kernel's database; the package lives in the modules directory. A complete backup
+of the instance as described in the kernel's
+[tokens-backup-fuse.md](https://github.com/i3cm-org/i3cm-base/blob/main/docs/operator/tokens-backup-fuse.md#backups)
+covers the module. After a restore, missed hourly runs are not made up; the next run of `escalate` and
+of each series generator catches up on what is due.
+
+## Planned (in progress)
+
+The following is being prepared for the kernel 0.12 line and is **not** part of the current releases:
+
+- Access for assignees and escalation targets through rooms the module keeps per account or group
+  (a module room `tasks-trays`), instead of rights with conditions, which the kernel 0.12 no longer
+  accepts in packages. See decision [0010](../decisions/0010-assignee-access-through-trays.md).
+- A data migration in a lifecycle hook (`upgrade`) that places existing assigned tasks in those rooms,
+  in bounded steps.
+- A daily repair schedule run as `tasks:system` that removes empty rooms of accounts and groups that no
+  longer exist.
+- An operation to move a task below another one (`setParent`), since workers lose the right to place
+  and remove tasks.
+
+That version will require the kernel 0.12 and will be described here when it is released.

@@ -1,0 +1,24 @@
+# Design decisions
+
+Decisions that shape the `tasks` module, in the format of MADR (Markdown Architectural Decision
+Records). Each record states its context, the decision, the alternatives considered and the
+consequences. A record is never rewritten in substance: a later decision supersedes it and the old
+record points to its successor. Decisions of the kernel that the module follows (rights from profiles,
+generators, signed packages and others) are recorded in the kernel's
+[decisions](https://github.com/i3cm-org/i3cm-base/blob/main/docs/decisions/README.md) and not repeated
+here.
+
+New records start from [the template](0000-template.md).
+
+| Record | Decision | Status |
+|---|---|---|
+| [0001](0001-one-task-type.md) | To-dos and tasks are one type; projects, checklists and series are structure | accepted |
+| [0002](0002-deadlines-as-a-facet.md) | Weighted deadlines are a facet of the task, with the task's due date | accepted |
+| [0003](0003-overdue-is-derived.md) | Dates are separate attributes, and "overdue" is derived, not a status | accepted |
+| [0004](0004-completion-on-every-path.md) | Completing works on every path, through an operation and a hook | accepted |
+| [0005](0005-series-advance-on-completion.md) | A series advances when its current task is done, by a rule only on its template | accepted |
+| [0006](0006-series-run-as-their-owner.md) | Each series runs as a generator in the identity of its owner | accepted |
+| [0007](0007-escalation-model.md) | Escalation marks a task once and adds its targets to the assignees | accepted |
+| [0008](0008-access-from-data-conditions.md) | Assignees and escalation targets reach their tasks through conditions on the task | accepted |
+| [0009](0009-calendar-through-the-public-api.md) | The calendar is browser code that reads through the public API with the caller's token | accepted |
+| [0010](0010-assignee-access-through-trays.md) | Assignee access through rooms per account or group instead of conditions | proposed (planned, in progress) |
