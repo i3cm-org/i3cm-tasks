@@ -72,15 +72,8 @@ impl Host for Kernel<'_> {
         Ok(Box::new(Kernel::Carrier(self.conn().impersonate(name)?)))
     }
 
-    /// `call-data` comes with version 0.7 of the kernel's interface; this build is against 0.6.6.
-    fn call_data(&self, op: &str, _params: &Value) -> Result<Value, String> {
-        Err(tasks_logic::error_with(
-            "tasks.call_data_unsupported",
-            400,
-            "calling a data source is not supported by this kernel",
-            "Use a build of the module for a kernel that offers call-data.",
-            json!({ "op": op }),
-        ))
+    fn call_data(&self, op: &str, params: &Value) -> Result<Value, String> {
+        parse(self.conn().call_data(op, &params.to_string()))
     }
 
     fn module_rooms(&self) -> Result<Value, String> {
