@@ -145,14 +145,20 @@ of each series generator catches up on what is due.
 
 The following is being prepared for the kernel 0.12 line and is **not** part of the current releases:
 
-- Access for assignees and escalation targets through rooms the module keeps per account or group
-  (a module room `tasks-trays`), instead of rights with conditions, which the kernel 0.12 no longer
-  accepts in packages. See decision [0010](../decisions/0010-assignee-access-through-trays.md).
-- A data migration in a lifecycle hook (`upgrade`) that places existing assigned tasks in those rooms,
-  in bounded steps.
-- A daily repair schedule run as `tasks:system` that removes empty rooms of accounts and groups that no
-  longer exist.
-- An operation to move a task below another one (`setParent`), since workers lose the right to place
-  and remove tasks.
+- Proposed: access for assignees and escalation targets through rooms the module keeps per account or
+  group (proposed module room `tasks-trays`), instead of rights with conditions, which the kernel 0.12
+  no longer accepts in packages. Who may grant access by assigning is still open. See decision
+  [0010](../decisions/0010-assignee-access-through-trays.md) and its
+  [open questions](../decisions/0010-assignee-access-through-trays.md#open-questions).
+- Proposed: a data migration in a lifecycle hook that places existing assigned tasks in those rooms, in
+  bounded steps; the hook and the step size are still being measured.
+- Proposed: a daily repair schedule run as `tasks:system` that removes empty rooms of accounts and
+  groups that no longer exist.
+- Proposed: an operation to move a task below another one (`setParent`), since workers would lose the
+  right to place and remove tasks. Whether editors also need a move operation is open.
+- Escalation and series change: a cost budget per run with skipped and truncated results, and a room
+  choice for the next occurrence ([0011](../decisions/0011-escalation-and-series-under-rooms.md)).
+- Caveat: whether the kernel lets an account or group that holds trays be deleted without extra rights
+  is not decided. Until it is, deleting such an account or group may be blocked.
 
 That version will require the kernel 0.12 and will be described here when it is released.

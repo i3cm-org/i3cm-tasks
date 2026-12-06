@@ -142,13 +142,22 @@ can see, and escalation reads carriers with the carrier's `base:Carrier` read ri
 Kernel 0.12 refuses rights with conditions and introduces rooms with placements. The module is
 being adapted on a separate branch; none of this is on `main` yet:
 
-- `tasks:assignee` and `tasks:escalation` lose their conditions. Instead each rights holder gets,
+- `tasks:assignee` and `tasks:escalation` lose their conditions. Proposed design: each rights holder gets,
   on first assignment, two rooms of its own (a tray for assigned tasks and one for watched tasks)
   recorded in a new attached type, and placement rules put each task into the trays of its
   assignees and escalation targets.
-- New operations: setting up trays (hook on linking `assignees` and `escalateTo`), a migration on
-  upgrade, a daily repair schedule, and `setParent` to move a task under another.
-- `tasks:worker` loses `place` and `remove`; the next occurrence of a series follows the rooms of
-  the completed task.
+- New operations (proposed): setting up trays (a hook on linking `assignees` and `escalateTo`), a
+  migration on upgrade, a daily repair schedule, and `setParent` to move a task under another.
+- `tasks:worker` loses `place` and `remove`.
+- Proposed changes to escalation and series
+  ([0011](decisions/0011-escalation-and-series-under-rooms.md)): escalation counts a cost budget per
+  run instead of a fixed number, with provisional limits, skips tasks it may not write or that are
+  frozen and reports them as `skipped` or `truncated`. The next occurrence of a series excludes tray
+  rooms and goes to the first remaining room of the completed task, otherwise to the module room
+  `tasks` if the acting identity may create there; otherwise `complete`, `onDone` and `adoptSeries`
+  leave it pending and `advance` answers with an error.
 
-Types, views, the calendar, series and escalation rules stay as described here.
+Several points are open, among them who may grant access by assigning, frozen tasks and the room of
+the next occurrence; see the
+[open questions of 0010](decisions/0010-assignee-access-through-trays.md#open-questions). Types, views
+and the calendar stay as described here.

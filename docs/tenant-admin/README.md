@@ -145,9 +145,11 @@ What the screens look like and how module authors extend them is in [../develope
 ## Planned (in progress)
 
 For the kernel 0.12 line the profiles `tasks:assignee` and `tasks:escalation` lose their conditions,
-which the kernel then no longer accepts. Instead the module keeps two rooms per account or group that
-receives tasks or is named as escalation target, assigns these profiles there by itself and lets the
-kernel place assigned tasks in those rooms. For tenant administrators this means: you no longer assign
-`tasks:assignee` and `tasks:escalation` yourself, and workers no longer move tasks between rooms by hand.
-This is not part of the current releases; see decision
-[0010](../decisions/0010-assignee-access-through-trays.md).
+which the kernel then no longer accepts. The proposed design: the module keeps two rooms per account or
+group that receives tasks or is named as escalation target (in a proposed module room `tasks-trays`),
+assigns these profiles there by itself and lets the kernel place assigned tasks in those rooms. For
+tenant administrators this would mean: you would no longer assign `tasks:assignee` and
+`tasks:escalation` yourself, and workers would no longer move tasks between rooms by hand. Who may
+then grant access by assigning, and whether editors need a move operation, are open. This is not part
+of the current releases; see decision [0010](../decisions/0010-assignee-access-through-trays.md) and
+its [open questions](../decisions/0010-assignee-access-through-trays.md#open-questions).
