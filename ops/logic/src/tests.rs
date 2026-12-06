@@ -3171,6 +3171,7 @@ fn a_worker_hangs_a_task_under_another() {
     let r = set_parent_as(&k, "worker", "t", json!("p")).unwrap();
     assert_eq!(r, json!({ "id": "t", "parent": "p", "level": 1, "deepest": 1, "rightsInherited": true }));
     assert_eq!(k.refs("t", "parent"), json!(["p"]));
+    // the placement with origin `whole` is the test kernel's model, to be confirmed on the server
     assert!(k.placements_of("t").contains(&("r1".to_string(), "whole".to_string())));
     // written by the carrier
     assert_eq!(carrier_orders(&k).len(), 1);
@@ -3192,6 +3193,8 @@ fn set_parent_needs_the_task_readable() {
     let e = err(set_parent_as(&k, "h", "t", json!("p")));
     assert_eq!((e["error_id"].clone(), e["status"].clone()), (json!("tasks.not_permitted"), json!(404)));
     assert!(carrier_orders(&k).is_empty());
+    // the same answer as for an ID that does not exist: nothing is revealed
+    assert_eq!(e, err(set_parent_as(&k, "h", "no-such-task", json!("p"))));
 }
 
 #[test]
@@ -3282,7 +3285,8 @@ fn set_parent_tells_how_deep_the_moved_tasks_reach() {
     k.apply_rules();
     let r = set_parent_as(&k, "worker", "u4", json!("u3")).unwrap();
     assert_eq!(r, json!({ "id": "u4", "parent": "u3", "level": 4, "deepest": 5, "rightsInherited": false }));
-    // h, assigned only to p, reads the fourth level, not the fifth
+    // h, assigned only to p, reads the fourth level, not the fifth (the test kernel's limit of four
+    // levels, to be confirmed on the server)
     assert!(k.who("h").get("u4").is_ok());
     assert!(k.who("h").get("u5").is_err());
 
@@ -3306,9 +3310,52 @@ fn only_who_may_delete_the_task_passes_that_on() {
     // h writes t and p but may not delete t
     assert_eq!(err_id(set_parent_as(&k, "h", "t", json!("p"))), "tasks.not_permitted");
     assert_eq!(k.refs("t", "parent"), json!([]));
-    // a worker may; afterwards whoever may delete p may delete t
+    // a worker may; afterwards whoever may delete p may delete t (rights over the whole as the test
+    // kernel models them, to be confirmed on the server)
     k.assign("w5", "worker", "r2");
     assert!(!k.who("w5").may("t", "delete").unwrap());
     set_parent_as(&k, "worker", "t", json!("p")).unwrap();
     assert!(k.who("w5").may("t", "delete").unwrap());
+}
+
+#[test]
+fn a_room_of_the_parent_whose_place_is_unknown_refuses() {
+    let k = world();
+    let mut parent = "r1".to_string();
+    for i in 1..=33 {
+        let id = format!("d{i:02}");
+        k.add_room(&id, "deep", Some(&parent));
+        parent = id;
+    }
+    put_task(&k, "p", "d33", json!({}));
+    put_task(&k, "t", "r1", json!({}));
+    k.apply_rules();
+    assert_eq!(err_id(set_parent_as(&k, "worker", "t", json!("p"))), "tasks.not_permitted");
+    assert_eq!(k.refs("t", "parent"), json!([]));
+}
+
+#[test]
+fn a_parent_too_deep_to_check_is_refused() {
+    let k = world();
+    put_task(&k, "c00", "r1", json!({}));
+    for i in 1..70 {
+        put_task(&k, &format!("c{i:02}"), "r1", json!({ "parent": [format!("c{:02}", i - 1)] }));
+    }
+    put_task(&k, "t", "r1", json!({}));
+    k.apply_rules();
+    let e = err(set_parent_as(&k, "worker", "t", json!("c69")));
+    assert_eq!((e["error_id"].clone(), e["status"].clone()), (json!("tasks.parent_too_deep"), json!(422)));
+    assert_eq!(k.refs("t", "parent"), json!([]));
+}
+
+#[test]
+fn a_refused_carrier_order_keeps_only_the_kernels_error_id() {
+    let mut k = world();
+    put_task(&k, "p", "r1", json!({}));
+    put_task(&k, "t", "r1", json!({}));
+    k.apply_rules();
+    k.refuse = [("t".to_string(), "placement.denied")].into();
+    let e = err(set_parent_as(&k, "worker", "t", json!("p")));
+    assert_eq!(e["error_id"], "tasks.parent_failed");
+    assert_eq!(e["params"], json!({ "id": "t", "parent": "p", "error": "placement.denied" }));
 }
