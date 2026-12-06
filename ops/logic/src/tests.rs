@@ -868,6 +868,8 @@ impl Host for As<'_> {
     fn ends(&self, id: &str, end: &str, offset: u32, limit: u32) -> Result<Vec<String>, String> {
         let all: Vec<String> = if end == "occurrences" {
             self.k.occurrences(id)
+        } else if end == "subtasks" {
+            self.k.objects.borrow().iter().filter(|(_, o)| o["references"]["parent"] == json!([id])).map(|(i, _)| i.clone()).collect()
         } else {
             let o = self.get(id)?;
             let full = &o["allReferences"][end];
@@ -1452,8 +1454,8 @@ fn escalation_marks_and_assigns_once() {
 }
 
 #[test]
-fn escalation_pages_and_stops_at_the_budget() {
-    let tasks: Vec<Value> = (0..250).map(|i| task_view(&format!("t{i:03}"), json!({ "status": "open", "eligible": true }))).collect();
+fn many_small_tasks_fill_the_budget() {
+    let tasks: Vec<Value> = (0..450).map(|i| task_view(&format!("t{i:03}"), json!({ "status": "open", "eligible": true }))).collect();
     let k = Kernel::with(tasks);
     let system = k.who("system");
     let mut runs = vec![];
@@ -1464,9 +1466,8 @@ fn escalation_pages_and_stops_at_the_budget() {
             break;
         }
     }
-    assert_eq!(runs.iter().sum::<usize>(), 250);
-    assert_eq!(runs[0], ESCALATE_BUDGET);
-    assert!(runs.iter().all(|n| *n <= ESCALATE_BUDGET));
+    // each costs 1: the budget takes 400, the next run the rest
+    assert_eq!(runs, vec![CHUNK_COST, 50, 0]);
 }
 
 /// Three overdue tasks `a`, `b`, `c`, each escalating to `boss`.
@@ -2301,17 +2302,18 @@ fn a_failed_order_fails_the_operation_even_when_swallowed() {
 }
 
 #[test]
-fn tray_rooms_fails_closed_on_rooms_it_cannot_place() {
+fn tray_rooms_gives_up_on_deep_rooms_and_fails_on_a_bad_module_room() {
     let k = series_in_rooms();
-    // deeper than trayRooms follows
+    // a room deeper than trayRooms follows counts as a tray room, so it is never chosen; the
+    // others are still decided
     let mut parent = "r1".to_string();
-    for i in 1..=9 {
-        let id = format!("d{i}");
+    for i in 1..=33 {
+        let id = format!("d{i:02}");
         k.add_room(&id, "deep", Some(&parent));
         parent = id;
     }
-    assert_eq!(err_id(k.request("worker", "trayRooms", &json!({ "rooms": ["d9"] }))), "tasks.internal");
-    assert_eq!(k.request("worker", "trayRooms", &json!({ "rooms": ["d7"] })).unwrap(), json!({ "trayRooms": [] }));
+    let r = k.request("worker", "trayRooms", &json!({ "rooms": ["d33", "d07", "h-tasks"] })).unwrap();
+    assert_eq!(r, json!({ "trayRooms": ["d33", "h-tasks"] }));
     // the module's room shows no parent
     k.objects.borrow_mut().get_mut(ROOM_TRAYS).unwrap()["references"] = json!({});
     let e = err(k.request("worker", "trayRooms", &json!({ "rooms": ["r1"] })));
@@ -2345,5 +2347,60 @@ fn without_a_room_the_hook_on_done_completes_and_leaves_the_successor_pending() 
     let r = k.hook("w5", "onDone", &json!({ "id": "t1" })).unwrap();
     assert_eq!(r, json!({ "id": "t1", "changed": true, "next": null, "pending": true }));
     assert_eq!(k.attr("t1", "doneAt"), "2026-11-27T15:00:00Z");
+    assert!(k.occurrences("t1").is_empty());
+}
+
+/// A task `id` escalating to `boss` (without a tray) with `n` subtasks.
+fn with_subtasks(k: &Kernel, id: &str, n: usize) {
+    let mut t = task_view(id, json!({ "status": "open", "eligible": true }));
+    t["references"] = json!({ "escalateTo": ["boss"] });
+    k.objects.borrow_mut().insert(id.into(), t);
+    for i in 0..n {
+        let mut sub = task_view(&format!("{id}-sub{i:04}"), json!({ "status": "open" }));
+        sub["references"] = json!({ "parent": [id] });
+        k.objects.borrow_mut().insert(sub["id"].as_str().unwrap().into(), sub);
+    }
+}
+
+#[test]
+fn a_big_task_is_escalated_alone() {
+    // cost of `big`: 1 + 500 subtasks + 20 for a target without a tray
+    let k = Kernel::with(vec![other("boss")]);
+    with_subtasks(&k, "a-big", 500);
+    with_subtasks(&k, "b-small", 0);
+    let run = || k.atomic(|| escalate(&k.who("system"))).unwrap()["escalated"].clone();
+    assert_eq!(run(), json!(["a-big"]));
+    assert_eq!(run(), json!(["b-small"]));
+
+    // behind a small one it waits for the next run, where it comes first
+    let k = Kernel::with(vec![other("boss")]);
+    with_subtasks(&k, "a-small", 0);
+    with_subtasks(&k, "b-big", 500);
+    let run = || k.atomic(|| escalate(&k.who("system"))).unwrap()["escalated"].clone();
+    assert_eq!(run(), json!(["a-small"]));
+    assert_eq!(run(), json!(["b-big"]));
+}
+
+#[test]
+fn an_oversized_task_is_skipped() {
+    let k = Kernel::with(vec![other("boss")]);
+    with_subtasks(&k, "a-huge", OVERSIZED);
+    with_subtasks(&k, "b-small", 0);
+    let r = k.atomic(|| escalate(&k.who("system"))).unwrap();
+    assert_eq!(r, json!({ "escalated": ["b-small"], "skipped": [{ "id": "a-huge", "reason": "oversized" }], "truncated": false }));
+    assert_eq!(k.attr("a-huge", "escalatedAt"), Value::Null);
+}
+
+#[test]
+fn a_doubt_about_rooms_leaves_the_successor_pending() {
+    let k = series_in_rooms();
+    // the module's room shows no parent: trayRooms fails, completing still succeeds
+    k.objects.borrow_mut().get_mut(ROOM_TRAYS).unwrap()["references"] = json!({});
+    let r = k.request("worker", "complete", &json!({ "id": "t1" })).unwrap();
+    assert_eq!(r, json!({ "id": "t1", "changed": true, "next": null, "pending": true }));
+    assert_eq!(k.attr("t1", "status"), "done");
+    // the generator's run names the error
+    let e = err(k.request("worker", "advance", &json!({ "series": "t1" })));
+    assert_eq!(e["error_id"], "tasks.internal");
     assert!(k.occurrences("t1").is_empty());
 }

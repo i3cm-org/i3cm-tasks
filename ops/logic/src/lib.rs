@@ -31,10 +31,16 @@ const CARRIED: [(&str, &str); 4] = [
 /// Rule of the generator behind every series: it only looks whether the current occurrence is done.
 pub const GENERATOR_RULE: &str = "FREQ=HOURLY";
 
-/// Most tasks one run of `escalate` escalates; the rest follows in the next runs. A run is one
-/// order with a deadline of 10 s, and each escalation writes the task, links its targets, may set
-/// up a tray and places the task: the number is a cautious estimate, to be measured on the server.
-pub const ESCALATE_BUDGET: usize = 30;
+/// Cost budget of one order written by the module in a run (`escalate`, and the migration): about
+/// the number of objects one order may write and place within the kernel's deadline of 10 s.
+pub const CHUNK_COST: usize = 400;
+/// Above this cost a task is not escalated at all (`oversized`); between `CHUNK_COST` and this it
+/// is escalated alone, as the only write of a run.
+pub const OVERSIZED: usize = 2000;
+/// Cost of a target that has no tray yet: the hook sets one up in the same order.
+pub const TRAY_COST: usize = 20;
+/// Levels of subtasks that a placement of their whole reaches.
+pub const SUBTASK_DEPTH: usize = 4;
 /// Most candidates one run of `escalate` looks at, skipped ones included.
 pub const ESCALATE_SCAN_LIMIT: usize = 2000;
 
@@ -314,7 +320,9 @@ fn create_next(host: &dyn Host, s: &Series) -> Result<Value, String> {
     let due = time(task.get("due"));
     let Some(next_due) = s.rule.next_after(due.unwrap_or(now)) else { return ended(vec![mark]) };
     let mut create = json!({ "op": "create", "ref": "next", "types": next_occurrence(task, part(&s.cview, DEADLINE), due, next_due) });
-    if let Some(room) = next_room(host, &s.cview)? {
+    // a doubt about the room is marked, so that completing a task can leave the successor pending
+    let room = next_room(host, &s.cview).map_err(|e| if e.contains("\"tasks.internal\"") { with_param(e, "stage", "room") } else { e })?;
+    if let Some(room) = room {
         create["room"] = json!(room);
     }
     let mut ops = vec![create, json!({ "op": "link", "reference": "tasks:Task.series", "from": "next", "to": s.template })];
@@ -524,8 +532,9 @@ pub fn ensure_tray_hook(host: &dyn Host, params: &Value) -> Result<Value, String
     Ok(json!({ "tray": ensure_tray(&*carrier, holder)?.as_str() }))
 }
 
-/// Levels of parent rooms `trayRooms` follows to find `tasks-trays`.
-const TRAY_DEPTH: usize = 8;
+/// Levels of parent rooms `trayRooms` follows to find `tasks-trays`; a room deeper than that is
+/// counted as a tray room, so it is never chosen.
+const TRAY_DEPTH: usize = 32;
 
 /// Data source `trayRooms {rooms}` (acting as the carrier, read only): which of the given rooms
 /// (at most `TRAY_ROOMS_MAX`) are tray rooms, that is lie in the module's room `tasks-trays` or in a
@@ -579,7 +588,7 @@ pub fn tray_rooms(host: &dyn Host, params: &Value) -> Result<Value, String> {
             }
         }
         if !decided {
-            return Err(internal("the room lies deeper than trayRooms follows"));
+            out.push(id);
         }
     }
     Ok(json!({ "trayRooms": out }))
@@ -611,11 +620,11 @@ fn after_done(host: &dyn Host, view: &Value, id: &str) -> Result<Value, String> 
     Ok(json!({ "next": null, "pending": true }))
 }
 
-/// Creating the next occurrence at once found no room: the generator's run reports it, completing
-/// or adopting goes on (`pending`).
+/// Creating the next occurrence at once found no room, or could not tell the rooms apart: the
+/// generator's run reports it, completing or adopting goes on (`pending`).
 fn or_pending(next: Result<Value, String>) -> Result<Value, String> {
     match next {
-        Err(e) if e.contains("\"tasks.no_room\"") => Ok(json!({ "next": null, "pending": true })),
+        Err(e) if e.contains("\"tasks.no_room\"") || (e.contains("\"tasks.internal\"") && e.contains("\"stage\":\"room\"")) => Ok(json!({ "next": null, "pending": true })),
         other => other,
     }
 }
@@ -835,49 +844,97 @@ fn with_param(e: String, key: &str, value: &str) -> String {
     }
 }
 
-/// One task of `escalate`: `Ok(None)` when escalated or nothing to do, `Ok(Some(reason))` when
-/// skipped.
-fn escalate_one(host: &dyn Host, id: &str, now: &str, done: &mut Vec<String>) -> Result<Option<&'static str>, String> {
+/// What `escalate` does with one candidate.
+enum Escalation {
+    Nothing,
+    Skip(&'static str),
+    Write { ops: Vec<Value>, cost: usize },
+}
+
+/// Subtasks of a task down to `SUBTASK_DEPTH` levels, counted only up to just above `limit`.
+fn subtask_count(host: &dyn Host, id: &str, limit: usize) -> Result<usize, String> {
+    let mut n = 0;
+    let mut level = vec![id.to_string()];
+    for _ in 0..SUBTASK_DEPTH {
+        let mut next = vec![];
+        for t in &level {
+            for sub in all_ends(host, t, "subtasks")? {
+                n += 1;
+                if n > limit {
+                    return Ok(n);
+                }
+                next.push(sub);
+            }
+        }
+        if next.is_empty() {
+            break;
+        }
+        level = next;
+    }
+    Ok(n)
+}
+
+/// The order that escalates one task and its estimated cost: 1 for the task, and per target that
+/// is not yet an assignee the subtasks its placement reaches, plus `TRAY_COST` when the target has no
+/// tray yet. The weights are estimates, to be measured on the server.
+fn plan_escalation(host: &dyn Host, id: &str, now: &str) -> Result<Escalation, String> {
     let view = match host.get(id) {
         Ok(v) => v,
-        Err(e) if is_not_found(&e) => return Ok(Some("gone")),
+        Err(e) if is_not_found(&e) => return Ok(Escalation::Skip("gone")),
         Err(e) => return Err(e),
     };
-    let Some(task) = part(&view, TASK) else { return Ok(None) };
+    let Some(task) = part(&view, TASK) else { return Ok(Escalation::Nothing) };
     if text(task, "escalatedAt").is_some() {
-        return Ok(None);
+        return Ok(Escalation::Nothing);
     }
     if let Some(reason) = escalation_blocker(host, &view, id)? {
-        return Ok(Some(reason));
+        return Ok(Escalation::Skip(reason));
     }
     let assignees = end_of(host, &view, id, "assignees")?;
     let mut ops = vec![json!({ "op": "update", "id": id, "types": { TASK: { "escalatedAt": now } } })];
+    let mut cost = 1;
+    let mut subtasks: Option<usize> = None;
     for target in end_of(host, &view, id, "escalateTo")? {
-        if !assignees.contains(&target) {
-            ops.push(json!({ "op": "link", "reference": "tasks:Task.assignees", "from": id, "to": target }));
+        if assignees.contains(&target) {
+            continue;
+        }
+        ops.push(json!({ "op": "link", "reference": "tasks:Task.assignees", "from": id, "to": target }));
+        let n = match subtasks {
+            Some(n) => n,
+            None => *subtasks.insert(subtask_count(host, id, OVERSIZED)?),
+        };
+        cost += n;
+        let has_tray = host.get(&target).is_ok_and(|v| part(&v, TRAY).is_some());
+        if !has_tray {
+            cost += TRAY_COST;
+        }
+        if cost > OVERSIZED {
+            return Ok(Escalation::Skip("oversized"));
         }
     }
-    host.order(&Value::Array(ops))?;
-    done.push(id.to_string());
-    Ok(None)
+    Ok(Escalation::Write { ops, cost })
 }
 
 /// Schedule `escalate` (hourly, as the module's account `tasks:system`): marks the tasks found by
 /// `ESCALATE_DEADLINES` and `ESCALATE_TASKS` with `escalatedAt` and adds the targets of `escalateTo`
-/// to `assignees`. Each task is escalated once; emptying `escalatedAt` arms it again. At most
-/// `ESCALATE_BUDGET` tasks are escalated per run, and at most `ESCALATE_SCAN_LIMIT` candidates
-/// looked at; the rest follows in the next run (`truncated` when the scan limit stopped it).
+/// to `assignees`. Each task is escalated once; emptying `escalatedAt` arms it again.
+///
+/// A run writes tasks up to a cost of `CHUNK_COST` (see `plan_escalation`) and looks at no more than
+/// `ESCALATE_SCAN_LIMIT` candidates; the rest follows in the next runs (`truncated` when the scan
+/// limit stopped it). A task that alone costs more than the budget is escalated only as the single
+/// write of a run, one above `OVERSIZED` not at all (`oversized`).
 ///
 /// The run is one order, so a single refusal undoes all of it. What can be told beforehand is
 /// skipped instead: a task gone since the query, a frozen one and one the identity may not write.
 /// Any other error ends the run with `params.task` added; nothing is escalated then and the next
 /// run tries again. Answers `{escalated: [id, …], skipped: [{id, reason}, …], truncated}` with
-/// `reason` one of `gone`, `frozen`, `not_writable`.
+/// `reason` one of `gone`, `frozen`, `not_writable`, `oversized`.
 pub fn escalate(host: &dyn Host) -> Result<Value, String> {
     let now = stamp(host.now());
     let mut done: Vec<String> = vec![];
     let mut skipped = vec![];
     let mut seen: Vec<String> = vec![];
+    let mut spent = 0;
     let mut truncated = false;
     'scan: for (t, wh, skip_deadlines) in [(DEADLINE, ESCALATE_DEADLINES, false), (TASK, ESCALATE_TASKS, true)] {
         let mut after = Value::Null;
@@ -893,12 +950,23 @@ pub fn escalate(host: &dyn Host) -> Result<Value, String> {
                     break 'scan;
                 }
                 seen.push(id.to_string());
-                match escalate_one(host, id, &now, &mut done) {
-                    Ok(Some(reason)) => skipped.push(json!({ "id": id, "reason": reason })),
-                    Ok(None) => {}
-                    Err(e) => return Err(with_param(e, "task", id)),
+                let (ops, cost) = match plan_escalation(host, id, &now).map_err(|e| with_param(e, "task", id))? {
+                    Escalation::Nothing => continue,
+                    Escalation::Skip(reason) => {
+                        skipped.push(json!({ "id": id, "reason": reason }));
+                        continue;
+                    }
+                    Escalation::Write { ops, cost } => (ops, cost),
+                };
+                let alone = cost > CHUNK_COST;
+                if spent + cost > CHUNK_COST && !(alone && done.is_empty()) {
+                    // the budget is used up; this task comes first in a later run
+                    break 'scan;
                 }
-                if done.len() >= ESCALATE_BUDGET {
+                host.order(&Value::Array(ops)).map_err(|e| with_param(e, "task", id))?;
+                done.push(id.to_string());
+                spent += cost;
+                if alone {
                     break 'scan;
                 }
             }
