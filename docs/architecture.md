@@ -37,7 +37,7 @@ flowchart TB
 
 | File | Content |
 |---|---|
-| `module.ts` | Name `tasks`, `requires: ["base"]`, `mandatory: true`, `version: "0.6.0"`; the rooms `tasks` and `tasks-trays`; the module colour (`color`, starting at entry 1 of the colour set the modules share); five profiles; the carrier `system`; the named filter `seriesRoot`; eight operations (`onDone` for hooks only), five hooks, one schedule |
+| `module.ts` | Name `tasks`, `requires: ["base"]`, `mandatory: true`, `version: "0.6.0"`; the rooms `tasks` and `tasks-trays`; the module colour (`color`, starting at entry 1 of the colour set the modules share; declared for the kernel to come, the current kernel ignores it); five profiles; the carrier `system`; the named filter `seriesRoot`; eight operations (`onDone` for hooks only), five hooks, one schedule |
 | `types/tasks.ts` | `tasks:Task` and the facet `tasks:Deadline` ([types](developer/types.md)) |
 | `index.ts` | Re-exports the types, so other modules import them from `@i3cm/tasks` |
 | `aspects/tasks.ts` | Eleven views ([ui](developer/ui.md#views)) |
@@ -175,10 +175,11 @@ workers without `place` and `remove`, but not these operations and hooks, so non
   counts a cost budget per run instead of a fixed number, with provisional limits, skips tasks it may
   not write or that are frozen and reports them as `skipped` or `truncated`. A series whose template
   or parent is frozen ends and reports this. The template stays the first real task of the series. The
-  next occurrence of a series excludes tray rooms and goes to the first remaining room of the
-  completed task, otherwise to the module room `tasks` if the acting identity may create there;
-  otherwise `complete`, `onDone` and `adoptSeries` leave it pending and `advance` answers with an
-  error.
+  next occurrence is planned to be created by the kernel "in the same rooms" and "under the same
+  parent" as the completed one, checked with the rights of the acting identity, without the module
+  reading or naming rooms; where that is refused, `complete`, `onDone` and `adoptSeries` leave it
+  pending and `advance` answers with an error. Until the kernel offers this, 0.6.0 chooses one room
+  from what the acting identity sees ([operations](developer/operations.md#the-room-of-the-next-occurrence)).
 - Deleting an account or group that holds trays ends its tray links; the daily repair removes tray
   rooms left empty.
 

@@ -18,8 +18,8 @@ code is in the kernel's
 
 Every operation runs as one order in the identity of whoever runs it (caller, order of the hook,
 generator owner, or the carrier for the schedule). Calling an operation needs no right of its own;
-each read and write inside is checked against that identity. No operation acts as the module's
-account (none is marked `impersonates`).
+each read and write inside is checked against that identity. No operation is marked
+`impersonates` and none is a data source (`dataSource`).
 
 - `onDone` is marked `hookOnly`: only its hook runs it. A request, a schedule or a call from module
   code is refused by the kernel with `module.hook_only` (400) before it runs, and `GET /v1/modules`
@@ -145,7 +145,7 @@ carries a deadline). Answer `{"series", "generator", "replaced", "current"}`, pl
 One order, in the identity of whoever creates it, with `expectVersions` on the template and the
 current occurrence (a concurrent change fails with `version.changed`; the next run retries):
 
-1. `create` in the room of the completed task:
+1. `create` in the room chosen [below](#the-room-of-the-next-occurrence):
    - `tasks:Task` with `subject`, `description`, `status: "open"`, the new `due`; `plannedAt`
      and `deferredTo` moved by the same distance as `due` (dropped if the completed task had no
      `due`); nothing else is copied;
@@ -161,6 +161,38 @@ The new `due` is the first date of the rule strictly after the day of the comple
 (or of now, without `due`), at the same time of day. If there is none (`UNTIL` passed, or nothing
 within 1,000 periods), or `COUNT` is reached (template plus occurrences), only `advancedAt` is
 written and the generator removed.
+
+### The room of the next occurrence
+
+Chosen in the identity that creates the occurrence, only from what it sees itself; the module reads
+no room on its own account and calls no data source.
+
+1. The rooms the view of the completed occurrence lists in `rooms` (on the kernel 0.12: the rooms the
+   identity may read as rooms), without the module room `tasks-trays`: the first by id where the
+   identity may create a task (`may(<room>, "create@tasks:Task")`).
+2. Otherwise the view's `room` (the kernel's first placement of the occurrence), unless it is
+   `tasks-trays` or was already refused under 1: if the identity may create a task there, or, asked
+   beside the occurrence, `may(<occurrence>, "create@tasks:Task")` says yes. The kernel answers the
+   first question only for rooms the identity may read as rooms; an ordinary worker with rights in
+   the root room reads none and is asked the second.
+3. Otherwise the module room `tasks`, if the identity may create a task there.
+4. Otherwise `tasks.no_room` (422): `complete`, `onDone` and `adoptSeries` succeed and leave the next
+   occurrence pending (`"next": null, "pending": true`); `advance` answers with the error, which the
+   generator's run log shows.
+
+Known gaps until the kernel can create an object "in the same rooms" and "under the same parent" as
+another (planned):
+
+- An occurrence that lies in several rooms gets a successor in one of them only; for an identity
+  that reads no rooms, the room with the smallest id.
+- For a subtask, `room` may be a room the occurrence has only through its parent; the successor then
+  gets its own placement there, not in the occurrence's own room.
+- Step 2 can choose `room` although the identity may create only in another room of the occurrence;
+  the kernel then refuses the order with `rights.denied` and completing fails with it. This affects
+  only identities that may create tasks in single rooms rather than in the root room.
+- `tasks` is offered only to identities that read that room as a room.
+- The parent is carried over only as far as the identity can read it (step 3 of the order above): if
+  it cannot read the parent task, the successor is created without it.
 
 ### Supported rules
 
@@ -205,6 +237,7 @@ caller may read and write.
 | `tasks.bad_params` | 400 | a required parameter is missing, or `complete` got more than `id` |
 | `tasks.not_a_task` | 404 | the object is not a task |
 | `tasks.unsupported_rrule` | 422 | the rule has parts the module does not support (`params`: `part`, `reason`) |
+| `tasks.no_room` | 422 | there is no room the next occurrence of a series may be created in (`advance`; completing leaves it pending) |
 | `tasks.series_needs_create` | 422 | starting or adopting a series without the unconditional right to create tasks (`params`: `series`) |
 | `tasks.series_needs_person` | 422 | a drone account starts or adopts a series (`params`: `series`) |
 | `tasks.not_a_template` | 422 | `adoptSeries` on a task without a rule, or on an occurrence |

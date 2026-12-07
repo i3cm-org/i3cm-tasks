@@ -74,12 +74,15 @@ workers no longer place or remove tasks.
    profiles with a room, and end them.
 2. **Rights pass to subtasks.** On the kernel 0.12 the rights on a task reach its subtasks, also those
    lying in rooms where the person has no rights. Whoever reaches a parent task through a room reaches
-   its subtasks. The kernel brings this, not the package, but it applies from the first day. A limit of
-   four levels is planned in the kernel; until it is in place, subtasks of every level are reached.
+   its subtasks. The kernel brings this, not the package, but it applies from the first day. Today
+   subtasks of every level are reached; a limit of four levels is planned in the kernel, not in place
+   yet.
 
-**Not enforced.** `tasks:worker` may create tasks in every room, also directly in `tasks-trays`; such a
-task is then read and written by everyone who holds `tasks:assignee` from 0.5 without a room. The
-module's pages do not offer that room. Do not create tasks there.
+**Not enforced.** `tasks:worker` may create tasks in every room, also directly in `tasks-trays`. Such a
+task is then read and written by everyone who holds `tasks:assignee` without a room, and read by
+everyone who holds `tasks:escalation` without a room, whether the assignment comes from 0.5 or was made
+later; and their rights pass on to its subtasks. The module's pages do not offer that room, and the
+next occurrence of a series is never created there. Do not create tasks there.
 
 **What keeps working:** assigning and naming escalation targets (as data on the task); the views "My
 tasks" and "Escalated to me" (they show what the account may read anyway); escalation, which still marks
@@ -169,6 +172,15 @@ date. The supported rules are listed under [supported rules](../developer/operat
   one, and an occurrence already done is followed up.
 - **Ending a series.** Empty the rule on the template or delete the template; an `UNTIL` or `COUNT` in
   the rule ends it as well.
+- **Where the next occurrence goes.** In a room of the completed occurrence that the person (or the
+  owner's generator) may create tasks in, otherwise in the module room `tasks`; the module reads no
+  rooms on its own account to decide. If there is none, completing still succeeds and the next
+  occurrence stays pending: the generator's run reports `tasks.no_room` (see
+  [the room of the next occurrence](../developer/operations.md#the-room-of-the-next-occurrence)).
+  In 0.6.0 an occurrence that lies in several rooms gets a successor in only one of them, and if the
+  person cannot read the parent task of an occurrence, the successor is created without that parent.
+  Someone with `tasks:reader` or `tasks:worker` reads every task, so the second gap does not affect
+  them.
 
 ## What users see
 

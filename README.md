@@ -61,7 +61,7 @@ browser code (the calendar) and its code (`ops/`, a WebAssembly component).
 
 ## In short
 
-- **Version 0.6.0 on `main` is an interim version** for the kernel 0.12: it loads there, but
+- **Version 0.6.0 is an interim version** for the kernel 0.12: it loads there, but
   **assigning a task or naming an escalation target gives nobody access yet.** Accounts that hold
   only `tasks:assignee` or `tasks:escalation` lose access to their tasks until the next version;
   two cases where rights grow instead (old assignments of these profiles at a room, and rights
@@ -84,7 +84,14 @@ browser code (the calendar) and its code (`ops/`, a WebAssembly component).
   ([operations.md](docs/developer/operations.md#complete)).
 - **Series:** a rule in `recurrence` (a subset of RFC 5545) makes a task the template of a series;
   the next occurrence follows once the current one is done; `adoptSeries` hands a series to
-  another owner ([operations.md](docs/developer/operations.md#series)).
+  another owner ([operations.md](docs/developer/operations.md#series)). The next occurrence is
+  created in a room of the completed one that the acting identity itself can use, otherwise in the
+  module room `tasks`, otherwise it stays pending
+  ([the room of the next occurrence](docs/developer/operations.md#the-room-of-the-next-occurrence)).
+  Gaps in 0.6.0, closed once the kernel can create an object "in the same rooms" and "under the same
+  parent" as another: an occurrence that lies in several rooms gets a successor in only one of
+  them; and if the acting identity cannot read the parent task of an occurrence, the successor is
+  created without that parent.
 - **Escalation:** every hour overdue tasks and deadlines against us whose reminder date has come
   get `escalatedAt`, and their `escalateTo` targets become assignees
   ([operations.md](docs/developer/operations.md#escalate)).

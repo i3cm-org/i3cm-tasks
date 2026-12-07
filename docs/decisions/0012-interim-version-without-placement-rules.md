@@ -24,9 +24,16 @@ loads on the kernel 0.12 is needed before then, to run the module and show it on
    kernel requires a room on every right. Once the kernel allows profiles without a fixed room, these
    two profiles name none.
 4. `tasks:worker` loses `place` and `remove` already in 0.6.0.
-5. The hook handler `onDone` is marked `hookOnly`. No operation acts as the module's account. No
-   operation moves a task under another parent; a subtask is hung under its parent when it is created.
-6. 0.6.0 is stated as narrowing access, with two named exceptions, and as meant for test instances,
+5. The hook handler `onDone` is marked `hookOnly`. No operation is marked `impersonates` and none is
+   a data source. No operation moves a task under another parent; a subtask is hung under its parent
+   when it is created.
+6. The next occurrence of a series is placed using only what the acting identity sees: a room of the
+   completed occurrence it may create in, otherwise the module room `tasks`, otherwise it stays
+   pending. The module reads no rooms on its own account: a room the identity may not read must not
+   be revealed to it, not even by id. Accepted gaps until the kernel can create an object in the same
+   rooms and under the same parent as another: one room instead of all, and no parent where the
+   identity cannot read it.
+7. 0.6.0 is stated as narrowing access, with two named exceptions, and as meant for test instances,
    not for tenants in which people work on their tasks with `tasks:assignee` alone.
 
 ## Alternatives considered
@@ -35,6 +42,8 @@ loads on the kernel 0.12 is needed before then, to run the module and show it on
   then.
 - **`tasks:assignee` and `tasks:escalation` in the root room without conditions:** every existing
   assignment of them would become full access to all tasks.
+- **Choosing the room of the next occurrence on the module's account** (a data source that reads the
+  rooms of the occurrence for the identity): it would reveal rooms the identity may not read.
 - **Dropping the two profiles in 0.6.0:** the next version needs them again under the same names, and
   existing assignments would be lost.
 
