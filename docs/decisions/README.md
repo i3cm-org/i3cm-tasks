@@ -21,5 +21,5 @@ New records start from [the template](0000-template.md).
 | [0007](0007-escalation-model.md) | Escalation marks a task once and adds its targets to the assignees | accepted |
 | [0008](0008-access-from-data-conditions.md) | Assignees and escalation targets reach their tasks through conditions on the task | accepted |
 | [0009](0009-calendar-through-the-public-api.md) | The calendar is browser code that reads through the public API with the caller's token | accepted |
-| [0010](0010-assignee-access-through-trays.md) | Assignee access through rooms per account or group instead of conditions | proposed (planned, in progress) |
-| [0011](0011-escalation-and-series-under-rooms.md) | Escalation counts a cost budget and skips what it may not write; the next occurrence chooses a room | proposed (planned, in progress) |
+| [0010](0010-assignee-access-through-trays.md) | Assignee access through rooms per account or group instead of conditions | accepted (planned, in progress) |
+| [0011](0011-escalation-and-series-under-rooms.md) | Escalation counts a cost budget and skips what it may not write; the next occurrence chooses a room | accepted (planned, in progress) |

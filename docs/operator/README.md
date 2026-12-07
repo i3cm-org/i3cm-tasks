@@ -143,22 +143,25 @@ of each series generator catches up on what is due.
 
 ## Planned (in progress)
 
-The following is being prepared for the kernel 0.12 line and is **not** part of the current releases:
+The following is decided for the version of the module for the kernel 0.12 and is **not** part of the
+current releases:
 
-- Proposed: access for assignees and escalation targets through rooms the module keeps per account or
-  group (proposed module room `tasks-trays`), instead of rights with conditions, which the kernel 0.12
-  no longer accepts in packages. Who may grant access by assigning is still open. See decision
-  [0010](../decisions/0010-assignee-access-through-trays.md) and its
-  [open questions](../decisions/0010-assignee-access-through-trays.md#open-questions).
-- Proposed: a data migration in a lifecycle hook that places existing assigned tasks in those rooms, in
-  bounded steps; the hook and the step size are still being measured.
-- Proposed: a daily repair schedule run as `tasks:system` that removes empty rooms of accounts and
-  groups that no longer exist.
-- Proposed: an operation to move a task below another one (`setParent`), since workers would lose the
-  right to place and remove tasks. Whether editors also need a move operation is open.
-- Escalation and series change: a cost budget per run with skipped and truncated results, and a room
-  choice for the next occurrence ([0011](../decisions/0011-escalation-and-series-under-rooms.md)).
-- Caveat: whether the kernel lets an account or group that holds trays be deleted without extra rights
-  is not decided. Until it is, deleting such an account or group may be blocked.
+- Access for assignees and escalation targets through rooms the module keeps per account or group
+  (module room `tasks-trays`), instead of rights with conditions, which the kernel 0.12 no longer
+  accepts in packages. Anyone who may write a task can grant access to it by assigning, limited to the
+  rights they hold. See decision [0010](../decisions/0010-assignee-access-through-trays.md).
+- On upgrade, the module's migration only attaches the trays of existing accounts and groups. The
+  kernel then recomputes the placements of existing tasks in the background, in batches, after the
+  upgrade hooks; until it has finished, the new access does not yet reach every existing task. In
+  normal operation an order that would move too many placements is reported as oversized.
+- A daily repair schedule run as `tasks:system` removes tray rooms of accounts and groups that no
+  longer exist and tray rooms left empty. Deleting an account or group that holds trays ends its tray
+  links and is not blocked by them.
+- Workers lose the right to place and remove tasks; there is no operation to move tasks between rooms.
+  A subtask is hung under its parent when it is created; re-hanging it later is not offered for now.
+- Escalation and series change: a cost budget per run with skipped and truncated results, frozen tasks
+  skipped and reported, series ending when their template or parent is frozen, and a room choice for
+  the next occurrence ([0011](../decisions/0011-escalation-and-series-under-rooms.md)).
 
-That version will require the kernel 0.12 and will be described here when it is released.
+That version will require the kernel 0.12 (declared through `requires`) and will be described here
+when it is released.

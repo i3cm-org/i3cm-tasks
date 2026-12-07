@@ -1,11 +1,11 @@
 # 0011 — Escalation and series under rooms: a cost budget, skipping and a room choice (planned)
 
-- Status: proposed
+- Status: accepted (planned; implementation in progress)
 - Date: 2026-12-06
 
-Planned (in progress) for the kernel 0.12 line; not part of the current releases. It depends on
-[0010](0010-assignee-access-through-trays.md); points marked open refer to its
-[open questions](0010-assignee-access-through-trays.md#open-questions).
+Planned for the version of the module for the kernel 0.12; not part of the current releases. It
+depends on [0010](0010-assignee-access-through-trays.md); the letters below refer to its
+[decided questions](0010-assignee-access-through-trays.md#decided-questions).
 
 ## Context
 
@@ -22,10 +22,9 @@ by a profile of another module; a frozen task cannot be changed or receive new s
    measurements are in.
 2. Before writing, `escalate` skips tasks it may not write, tasks that are gone or too large for one
    run, and frozen tasks. It reports them as `skipped` with a reason, and reports `truncated` when it
-   stopped looking at candidates. Skipped tasks do not count against the budget. Under the proposed
-   freeze handling the candidate filter already leaves frozen tasks out, so the reason `frozen` only
-   covers tasks frozen between the query and the order; the freeze handling itself is open (question b
-   of 0010).
+   stopped looking at candidates. Skipped tasks do not count against the budget. The candidate filter
+   already leaves frozen tasks out, so the reason `frozen` only covers tasks frozen between the query
+   and the order (b of 0010).
 3. An escalation that no longer fits the budget is not written at all, not even part of its links: no
    half-written order. An unforeseeable refusal (a lock, a task frozen in between) ends the run with the
    error; nothing is escalated and the next run tries again.
@@ -33,11 +32,12 @@ by a profile of another module; a frozen task cannot be changed or receive new s
    in which the acting identity may create tasks: tray rooms are excluded; otherwise the first
    remaining room; otherwise the module room `tasks`, if the acting identity may create there;
    otherwise there is no room, and `complete`, `onDone` and `adoptSeries` leave the next occurrence
-   pending while `advance` answers with an error. This room choice is open (question d of 0010).
-5. If frozen tasks are skipped (one of the ways in question b of 0010), a series ends when its template
-   or the parent of its occurrences is frozen, instead of failing on every hourly run.
-6. This record does not change where series templates lie; whether they must move out of the data
-   room is open (question g of 0010).
+   pending while `advance` answers with an error. The module makes this choice from the origin of
+   each placement, which the kernel shows per room (d of 0010).
+5. A series ends, and reports this, when its template or the parent of its occurrences is frozen,
+   instead of failing on every hourly run. No new occurrence is added to a frozen whole (b of 0010).
+6. Series templates stay where they are: the template is the first real task of the series, in the
+   ordinary data, not in a parking room (g of 0010).
 
 ## Alternatives considered
 
@@ -47,11 +47,15 @@ by a profile of another module; a frozen task cannot be changed or receive new s
   hooks.
 - **Creating the next occurrence in any room of the completed task:** in a tray room it would keep an
   ordinary placement there, and the former assignee would keep access after the assignment ends.
-- **Blocking or limiting freezing instead of skipping:** still open (question b of 0010).
+- **Blocking or limiting freezing instead of skipping:** not chosen; forbidding freezing or limiting it
+  by a hook to completed tasks would constrain other modules without a concrete need. A hook on freezing
+  may follow once tasks are actually frozen in practice.
+- **A separate series template in a parking room:** not needed; the template is the first real task.
 
 ## Consequences
 
 A run escalates fewer tasks when targets lack trays or tasks have many subtasks; a backlog is worked
 off over the hourly runs. What was skipped or not looked at is visible only in the result of the run,
-which operators should watch. Under the skipping way an open frozen task is never escalated. A foreign
+which operators should watch. An open frozen task is never escalated, and a series whose template or
+parent is frozen ends. A foreign
 lock on one overdue task holds up all escalations of the tenant until it ends.

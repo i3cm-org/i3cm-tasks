@@ -140,30 +140,40 @@ can see, and escalation reads carriers with the carrier's `base:Carrier` read ri
 
 ## Planned (in progress): kernel 0.12
 
-Kernel 0.12 refuses rights with conditions and introduces rooms with placements. The module is
-being adapted. The module code for the items below (trays, migration, repair, `setParent`, the
-escalation budget) and the type `tasks:Tray` are on `main`, but `module.ts` does not declare
-these operations, hooks or rooms yet, so none of it runs:
+Kernel 0.12 refuses rights with conditions and introduces rooms with placements. The version of the
+module for the kernel 0.12 is being built; its design is decided
+([0010](decisions/0010-assignee-access-through-trays.md),
+[0011](decisions/0011-escalation-and-series-under-rooms.md)). Parts of the module code (trays,
+migration, repair, the escalation budget) and the type `tasks:Tray` are on `main`, but `module.ts` does
+not declare these operations, hooks or rooms yet, so none of it runs:
 
-- `tasks:assignee` and `tasks:escalation` lose their conditions. Proposed design: each rights holder gets,
-  on first assignment, two rooms of its own (a tray for assigned tasks and one for watched tasks)
-  recorded in a new attached type, and placement rules put each task into the trays of its
-  assignees and escalation targets.
-- New operations (proposed): setting up trays (a hook on linking `assignees` and `escalateTo`), a
-  migration on upgrade, a daily repair schedule, and `setParent` to move a task under another.
-- `tasks:worker` loses `place` and `remove`.
-- Proposed changes to escalation and series
-  ([0011](decisions/0011-escalation-and-series-under-rooms.md)): escalation counts a cost budget per
-  run instead of a fixed number, with provisional limits, skips tasks it may not write or that are
-  frozen and reports them as `skipped` or `truncated`. The next occurrence of a series excludes tray
-  rooms and goes to the first remaining room of the completed task, otherwise to the module room
-  `tasks` if the acting identity may create there; otherwise `complete`, `onDone` and `adoptSeries`
-  leave it pending and `advance` answers with an error.
+- `tasks:assignee` and `tasks:escalation` lose their conditions. Each rights holder gets, on first
+  assignment, two rooms of its own in the module room `tasks-trays` (a tray for assigned tasks and one
+  for watched tasks), recorded in the attached type `tasks:Tray`, and placement rules put each task
+  into the trays of its assignees and escalation targets. Anyone who may write a task can grant read
+  and write on it and its subtasks by assigning it, but only rights they hold themselves; only the
+  module's account places objects in rooms.
+- New operations: setting up trays (a hook on linking `assignees` and `escalateTo`), a migration on
+  upgrade that only attaches the trays of existing holders, and a daily repair schedule. After the
+  upgrade hooks the kernel recomputes the placements in the background, in batches; in normal
+  operation an order that would move too many placements is reported as oversized.
+- `tasks:worker` loses `place` and `remove`. There is no operation to move tasks between rooms. A
+  subtask is hung under its parent when it is created (a reference set in the create order, which
+  needs write on the parent); re-hanging a task under another parent later is not offered for now.
+- All kinds of rights on a task (read, write, delete, freeze, derive, history) pass to its subtasks, up
+  to a planned limit of four levels.
+- Escalation and series ([0011](decisions/0011-escalation-and-series-under-rooms.md)): escalation
+  counts a cost budget per run instead of a fixed number, with provisional limits, skips tasks it may
+  not write or that are frozen and reports them as `skipped` or `truncated`. A series whose template
+  or parent is frozen ends and reports this. The template stays the first real task of the series. The
+  next occurrence of a series excludes tray rooms and goes to the first remaining room of the
+  completed task, otherwise to the module room `tasks` if the acting identity may create there;
+  otherwise `complete`, `onDone` and `adoptSeries` leave it pending and `advance` answers with an
+  error.
+- Deleting an account or group that holds trays ends its tray links; the daily repair removes tray
+  rooms left empty.
 
-Several points are open, among them who may grant access by assigning, frozen tasks and the room of
-the next occurrence; see the
-[open questions of 0010](decisions/0010-assignee-access-through-trays.md#open-questions). Types, views
-and the calendar stay as described here.
+Types, views and the calendar stay as described here.
 
 ### Planned: full-text search through the kernel
 

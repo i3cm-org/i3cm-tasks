@@ -144,12 +144,21 @@ What the screens look like and how module authors extend them is in [../develope
 
 ## Planned (in progress)
 
-For the kernel 0.12 line the profiles `tasks:assignee` and `tasks:escalation` lose their conditions,
-which the kernel then no longer accepts. The proposed design: the module keeps two rooms per account or
-group that receives tasks or is named as escalation target (in a proposed module room `tasks-trays`),
-assigns these profiles there by itself and lets the kernel place assigned tasks in those rooms. For
-tenant administrators this would mean: you would no longer assign `tasks:assignee` and
-`tasks:escalation` yourself, and workers would no longer move tasks between rooms by hand. Who may
-then grant access by assigning, and whether editors need a move operation, are open. This is not part
-of the current releases; see decision [0010](../decisions/0010-assignee-access-through-trays.md) and
-its [open questions](../decisions/0010-assignee-access-through-trays.md#open-questions).
+For the version of the module for the kernel 0.12 the profiles `tasks:assignee` and `tasks:escalation`
+lose their conditions, which the kernel then no longer accepts. The decided design: the module keeps
+two rooms per account or group that receives tasks or is named as escalation target (in the module
+room `tasks-trays`), assigns these profiles there by itself and lets the kernel place assigned tasks in
+those rooms. For tenant administrators this means:
+
+- You no longer assign `tasks:assignee` and `tasks:escalation` yourself.
+- Anyone who may write a task can give any account or group — people, groups, agent and service
+  accounts — read and write on it and its subtasks by assigning it, but only rights they hold
+  themselves.
+- Workers no longer move tasks between rooms by hand, and there is no operation for it. A subtask is
+  hung under its parent when it is created; moving it under another parent later is not offered for
+  now.
+- Rights on a task, including delete and freeze, reach its subtasks.
+- Deleting an account or group that holds trays is not blocked by them.
+
+This is not part of the current releases; see decision
+[0010](../decisions/0010-assignee-access-through-trays.md).
