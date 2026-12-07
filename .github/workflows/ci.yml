@@ -21,6 +21,7 @@ jobs:
       tag-runner: github                 # tag builds on GitHub-hosted runners (see i3cm-org/.github)
       rust-toolchain: stable
       typecat: true
+      lint-command: node --test test/module.test.mjs   # the module declaration, read as text
       kernel-ref: v0.11.3                # the kernel tag the module is built against
 
   release:

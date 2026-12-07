@@ -14,13 +14,15 @@ function stripComments(text) {
   return text.replace(/\/\*[\s\S]*?\*\//g, "").replace(/(^|[^:"])\/\/.*$/gm, "$1");
 }
 
-/** The block `export const <name> … ];`, comments removed. */
+/** The block `export const <name> … ];`, found and cut after comments are removed, so a
+ *  commented-out declaration is never taken for the real one. */
 function block(text, name) {
-  const start = text.indexOf(`export const ${name}`);
-  assert.notEqual(start, -1, `module.ts declares ${name}`);
-  const end = text.indexOf("\n];", start);
+  const code = stripComments(text);
+  const m = new RegExp(`^export\\s+const\\s+${name}\\b`, "m").exec(code);
+  assert.ok(m, `module.ts declares ${name}`);
+  const end = code.indexOf("\n];", m.index);
   assert.notEqual(end, -1, `the block ${name} ends with "];"`);
-  return stripComments(text.slice(start, end + 3));
+  return code.slice(m.index, end + 3);
 }
 
 /** The entries `{ name: "…", … }` of a block, by name. */
@@ -34,8 +36,9 @@ function entries(text, name) {
 function profileFindings(text) {
   const profiles = block(text, "profiles");
   const found = [];
-  if (/\bwhen\s*:/.test(profiles)) found.push("when");
-  if (/sign\s*:\s*"-"/.test(profiles)) found.push('sign: "-"');
+  // keys may be written plain or quoted
+  if (/["']?\bwhen["']?\s*:/.test(profiles)) found.push("when");
+  if (/["']?\bsign["']?\s*:\s*["']-["']/.test(profiles)) found.push('sign: "-"');
   if (/_room/.test(profiles)) found.push("_room");
   if (/\bselfService\b/.test(profiles)) found.push("selfService");
   return found;
@@ -56,6 +59,21 @@ test("a condition put back into a profile is found", () => {
   assert.deepEqual(profileFindings(withMinus), ['sign: "-"']);
   const withSelfService = moduleTs.replace('{ name: "worker",', '{ name: "worker", selfService: "x",');
   assert.deepEqual(profileFindings(withSelfService), ["selfService"]);
+  const quotedWhen = moduleTs.replace(/room: "tasks-trays" \}/, `room: "root", "when": "assignees = %me" }`);
+  assert.deepEqual(profileFindings(quotedWhen), ["when"]);
+  const singleMinus = moduleTs.replace('sign: "+"', "'sign': '-'");
+  assert.deepEqual(profileFindings(singleMinus), ['sign: "-"']);
+});
+
+test("a commented-out block is not taken for the declaration", () => {
+  const decoy = moduleTs.replace(
+    "export const profiles",
+    "// export const profiles: ProfileDef[] = [\n//  { name: \"x\" },\n// ];\nexport const profiles",
+  );
+  assert.notEqual(decoy, moduleTs);
+  assert.equal(block(decoy, "profiles"), block(moduleTs, "profiles"));
+  const withWhen = decoy.replace(/room: "tasks-trays" \}/, 'room: "root", when: "assignees = %me" }');
+  assert.deepEqual(profileFindings(withWhen), ["when"]);
 });
 
 test("a commented-out condition does not count", () => {
@@ -89,11 +107,12 @@ test("assignee and escalation act only at tasks-trays", () => {
   }
 });
 
-test("onDone is for hooks only, no operation impersonates, setParent and trayRooms are not declared", () => {
+test("onDone is for hooks only, no operation impersonates or is a data source, setParent, trayRooms and hasParent are not declared", () => {
   const ops = entries(moduleTs, "operations");
   assert.ok(ops.has("onDone"), "onDone is declared");
   assert.match(ops.get("onDone"), /hookOnly:\s*true/);
   assert.doesNotMatch(block(moduleTs, "operations"), /\bimpersonates\b/);
+  assert.doesNotMatch(block(moduleTs, "operations"), /\bdataSource\b/);
   for (const name of ["setParent", "trayRooms", "hasParent"]) {
     assert.equal(ops.has(name), false, `${name} is not declared`);
     assert.doesNotMatch(block(moduleTs, "operations"), new RegExp(name));
