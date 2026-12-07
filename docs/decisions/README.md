@@ -19,7 +19,8 @@ New records start from [the template](0000-template.md).
 | [0005](0005-series-advance-on-completion.md) | A series advances when its current task is done, by a rule only on its template | accepted |
 | [0006](0006-series-run-as-their-owner.md) | Each series runs as a generator in the identity of its owner | accepted |
 | [0007](0007-escalation-model.md) | Escalation marks a task once and adds its targets to the assignees | accepted |
-| [0008](0008-access-from-data-conditions.md) | Assignees and escalation targets reach their tasks through conditions on the task | accepted |
+| [0008](0008-access-from-data-conditions.md) | Assignees and escalation targets reach their tasks through conditions on the task | superseded by [0012](0012-interim-version-without-placement-rules.md) |
 | [0009](0009-calendar-through-the-public-api.md) | The calendar is browser code that reads through the public API with the caller's token | accepted |
 | [0010](0010-assignee-access-through-trays.md) | Assignee access through rooms per account or group instead of conditions | accepted (planned, in progress) |
 | [0011](0011-escalation-and-series-under-rooms.md) | Escalation counts a cost budget and skips what it may not write; the next occurrence chooses a room | accepted (planned, in progress) |
+| [0012](0012-interim-version-without-placement-rules.md) | An interim version loads on the kernel 0.12 before placement rules exist; assigning gives no access in it | accepted |

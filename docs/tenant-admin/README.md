@@ -11,7 +11,8 @@ operations in [../developer/operations.md](../developer/operations.md).
 ## The module in a tenant
 
 `tasks` is a mandatory module: it is active from the tenant's creation and cannot be deactivated.
-There is nothing to activate. It brings the room `tasks` (below the root room), its profiles and its
+There is nothing to activate. It brings the rooms `tasks` and `tasks-trays` (both below the root room;
+this version places nothing in `tasks-trays`), its profiles and its
 account `tasks:system`, which escalates overdue tasks. `GET /v1/modules` shows it with
 `mandatory: true`.
 
@@ -19,41 +20,84 @@ Nobody can work with tasks until you give them a profile of the module.
 
 ## Profiles
 
-| Profile | Grants | Give it to |
+**Version 0.6.0 is an interim version.** It loads on the kernel 0.12, which no longer accepts rights
+with conditions, but it does not yet keep the rooms through which assigning a task will give access
+(planned for the next version, see [Planned](#planned-in-progress)). Until then, **assigning a task or
+naming an escalation target gives nobody access to it.** Read [Interim version 0.6.0](#interim-version-060)
+before you install it; it is meant for test instances, not for tenants in which people work on their
+tasks with `tasks:assignee` alone.
+
+| Profile | Grants (0.6.0) | Give it to |
 |---|---|---|
 | `tasks:reader` | read on all tasks and deadlines in the tenant | people who must see all tasks without changing them (controlling, auditors) |
-| `tasks:worker` | everything of `tasks:reader`, and write, create, delete, place and remove on all tasks and deadlines | people who create, assign and manage tasks for others (team leads, dispatchers, the office) |
-| `tasks:assignee` | read and write on the tasks the account, or one of its groups, is assigned to (`assignees`) | everyone who receives tasks |
-| `tasks:escalation` | read on the tasks that name the account, or one of its groups, as escalation target (`escalateTo`) | everyone who may be named as escalation target (supervisors) |
+| `tasks:worker` | everything of `tasks:reader`, and write, create and delete on all tasks and deadlines; no longer place or remove | people who create, assign and manage tasks for others (team leads, dispatchers, the office) |
+| `tasks:assignee` | read and write on tasks and deadlines in the module room `tasks-trays`, where this version places nothing: in practice nothing | nobody for now; see below |
+| `tasks:escalation` | read on tasks and deadlines in `tasks-trays`: in practice nothing | nobody for now; see below |
 | `tasks:system` | what `tasks:worker` may, and read on accounts and groups (`base:Carrier`) | nobody: it belongs to the module's account |
 
-All rights apply from the root room down, so they cover tasks in every room. `tasks:assignee` and
-`tasks:escalation` carry a condition: the data (who is assigned, who is named as target) decides which
-tasks they reach, the profile only decides whether that counts at all. It is therefore safe to give
-them to a large group, such as all staff.
+No profile carries a condition any more. The rights of `reader` and `worker` apply from the root room
+down, so they cover tasks in every room. `tasks:assignee` and `tasks:escalation` name the module room
+`tasks-trays`: in the next version the module keeps a room per account or group there and assigns these
+profiles itself.
 
 **Workers also need to read accounts and groups.** Assigning a task, or naming an escalation target,
 links the task to an account or group, and linking needs read on the other end. Give workers
 `base:reader` as well, or another profile with read on `base:Carrier`. Without it, assigning fails as
 if the account did not exist.
 
-**What assignees may do.** An assignee may change everything on the task, including its assignees: they
-may hand it on to others or add colleagues. If they remove themselves (and none of their groups stays
-assigned), they lose access to the task in the same step. They may not create tasks of their own unless
-they also have `tasks:worker`; to give everyone a personal to-do list, give `tasks:worker` to those who
-need it.
+**Workers no longer place or remove tasks.** They cannot put a task into further rooms, take it out of
+one, or hang an existing task under a parent that lies in other rooms. A subtask is hung under its
+parent in the order that creates it; that needs write on the parent. Moving tasks between rooms is left
+to tenant administrators.
+
+## Interim version 0.6.0
+
+| Who | 0.5 | 0.6.0 | Next version (planned) |
+|---|---|---|---|
+| Account with `tasks:assignee`, without `reader` or `worker` | reads and writes the tasks assigned to it | **no access** through the profile | reads and writes what is assigned to it, with its subtasks |
+| Account with `tasks:assignee` **and** `tasks:reader` | reads all tasks, writes those assigned to it | reads all, **writes none** | reads all, writes those assigned to it, with subtasks |
+| Escalation target with `tasks:escalation`, without `reader` | reads what would be escalated to it | **no access** through the profile | reads it; writes it once escalated |
+| Account with `tasks:reader` or `tasks:worker` | all tasks | unchanged, except that workers no longer place or remove | unchanged |
+
+**What is lost until the next version:** accounts that hold only `tasks:assignee` no longer read or
+write their tasks; accounts with `tasks:reader` and `tasks:assignee` no longer write their tasks (they
+still read all); accounts that hold only `tasks:escalation` no longer read the tasks escalated to them;
+workers no longer place or remove tasks.
+
+**Two exceptions, where rights grow:**
+
+1. **Old assignments at a room.** If you assigned `tasks:assignee` or `tasks:escalation` under 0.5 at a
+   room X (`room` on the assignment) rather than in the root room, the right now acts at X without the
+   condition: the holder reads and writes (with `tasks:escalation`: reads) **every** task in X and in
+   the rooms below it, not only those assigned to it. The module cannot see or end such assignments.
+   **Before installing 0.6.0**, list the assignments (`GET /v1/assignments`), look for these two
+   profiles with a room, and end them.
+2. **Rights pass to subtasks.** On the kernel 0.12 the rights on a task reach its subtasks, also those
+   lying in rooms where the person has no rights. Whoever reaches a parent task through a room reaches
+   its subtasks. The kernel brings this, not the package, but it applies from the first day. A limit of
+   four levels is planned in the kernel; until it is in place, subtasks of every level are reached.
+
+**Not enforced.** `tasks:worker` may create tasks in every room, also directly in `tasks-trays`; such a
+task is then read and written by everyone who holds `tasks:assignee` from 0.5 without a room. The
+module's pages do not offer that room. Do not create tasks there.
+
+**What keeps working:** assigning and naming escalation targets (as data on the task); the views "My
+tasks" and "Escalated to me" (they show what the account may read anyway); escalation, which still marks
+overdue tasks and adds their targets to the assignees, only no access follows from it; series, the
+calendar and deadlines.
+
+**Giving access by hand.** To let someone work on particular tasks in 0.6.0, a tenant administrator can
+do by hand what the next version will do: create a room, place the tasks in it (`place`) and assign
+`tasks:assignee` to the person at that room (`POST /v1/assignments` with `room`). Giving
+`tasks:reader` or `tasks:worker` instead opens **all** tasks to them.
 
 ## Giving people access
 
 Profiles are given to groups or accounts with `POST /v1/assignments` (it needs the right to grant
-rights). A typical tenant:
+rights). A typical tenant in 0.6.0 (`tasks:assignee` and `tasks:escalation` give nothing in this
+version; see [Interim version 0.6.0](#interim-version-060)):
 
 ```sh
-# everyone receives tasks and may be named as escalation target
-curl -X POST -H "Authorization: Bearer $TOKEN" -H "Content-Type: application/json" \
-     -d '{"profile": "tasks:assignee", "carrier": "<group of all staff>"}' $SERVER/v1/assignments
-curl -X POST -H "Authorization: Bearer $TOKEN" -H "Content-Type: application/json" \
-     -d '{"profile": "tasks:escalation", "carrier": "<group of all staff>"}' $SERVER/v1/assignments
 # team leads create and assign tasks
 curl -X POST -H "Authorization: Bearer $TOKEN" -H "Content-Type: application/json" \
      -d '{"profile": "tasks:worker", "carrier": "<group of team leads>"}' $SERVER/v1/assignments
@@ -62,7 +106,7 @@ curl -X POST -H "Authorization: Bearer $TOKEN" -H "Content-Type: application/jso
 ```
 
 Tasks can be assigned to accounts or to groups: a task assigned to a group shows under "My tasks" of
-every member, and every member may work on it. Agents get an agent account with the same profiles as a
+every member who may read it; in 0.6.0 assigning does not by itself give read or write. Agents get an agent account with the same profiles as a
 person in their place, and a token (see the kernel's guide, "Tokens for agents").
 
 ## Deadlines and escalation
@@ -85,9 +129,10 @@ targets is only marked. A task is escalated once; emptying `escalatedAt` arms it
 
 To set this up:
 
-1. Give the people who may be named as targets `tasks:escalation` (and `tasks:assignee`, so that they can
-   work on a task once it is escalated to them). With `tasks:escalation` they see the task in the view
-   "Escalated to me" before the escalation already.
+1. In 0.6.0 escalation targets see an escalated task only if they may read it anyway (for example with
+   `tasks:reader` or `tasks:worker`, or by hand through a room, see above). From the next version on, a
+   target reads the task in the view "Escalated to me" before the escalation already, and may work on it
+   once it is escalated.
 2. Let workers fill in `escalateTo` (and, for deadlines, `reminderAt`) when they create tasks. Groups are
    good targets: "the team leads of accounting" stays right when people change.
 3. Set the tenant's time zone (`PUT /v1/tenant/time-zone`), so that "today" in the views is your
@@ -113,8 +158,7 @@ occurrence is created when the current one is done, dated by the rule after the 
 date. The supported rules are listed under [supported rules](../developer/operations.md#supported-rules).
 
 - **Who may start a series.** Whoever sets the rule owns the series. They need the right to create
-  tasks without a condition (in practice `tasks:worker`); an assignee cannot start one
-  (`tasks.series_needs_create`). Drone accounts cannot own series (`tasks.series_needs_person`).
+  tasks (in practice `tasks:worker`); an assignee cannot start one (`tasks.series_needs_create`). Drone accounts cannot own series (`tasks.series_needs_person`).
 - **With whose rights it runs.** Each series has a generator of the module (`series:<template id>`) that
   runs hourly in the owner's identity, with the owner's rights at the time. Assignees complete
   occurrences as usual; the next one is created by the owner's generator.
@@ -144,8 +188,8 @@ What the screens look like and how module authors extend them is in [../develope
 
 ## Planned (in progress)
 
-For the version of the module for the kernel 0.12 the profiles `tasks:assignee` and `tasks:escalation`
-lose their conditions, which the kernel then no longer accepts. The decided design: the module keeps
+In 0.6.0 the profiles `tasks:assignee` and `tasks:escalation` have lost their conditions, which the
+kernel 0.12 no longer accepts, and give nothing yet. For the next version the design is decided: the module keeps
 two rooms per account or group that receives tasks or is named as escalation target (in the module
 room `tasks-trays`), assigns these profiles there by itself and lets the kernel place assigned tasks in
 those rooms. For tenant administrators this means:
@@ -154,11 +198,9 @@ those rooms. For tenant administrators this means:
 - Anyone who may write a task can give any account or group — people, groups, agent and service
   accounts — read and write on it and its subtasks by assigning it, but only rights they hold
   themselves.
-- Workers no longer move tasks between rooms by hand, and there is no operation for it. A subtask is
-  hung under its parent when it is created; moving it under another parent later is not offered for
-  now.
 - Rights on a task, including delete and freeze, reach its subtasks.
 - Deleting an account or group that holds trays is not blocked by them.
 
-This is not part of the current releases; see decision
-[0010](../decisions/0010-assignee-access-through-trays.md).
+This is not part of 0.6.0; see decisions
+[0010](../decisions/0010-assignee-access-through-trays.md) and
+[0012](../decisions/0012-interim-version-without-placement-rules.md).

@@ -1,0 +1,118 @@
+// Checks of the module declaration (i3cm/module.ts) read as text, without the kernel: the kernel
+// refuses a package whose profiles carry conditions or minus rights, and the hook handlers must not
+// be callable from outside. Run with: node --test test/module.test.mjs
+import { test } from "node:test";
+import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
+import { fileURLToPath } from "node:url";
+
+const root = fileURLToPath(new URL("..", import.meta.url));
+const moduleTs = readFileSync(root + "i3cm/module.ts", "utf8");
+
+/** The text without block and line comments. */
+function stripComments(text) {
+  return text.replace(/\/\*[\s\S]*?\*\//g, "").replace(/(^|[^:"])\/\/.*$/gm, "$1");
+}
+
+/** The block `export const <name> … ];`, comments removed. */
+function block(text, name) {
+  const start = text.indexOf(`export const ${name}`);
+  assert.notEqual(start, -1, `module.ts declares ${name}`);
+  const end = text.indexOf("\n];", start);
+  assert.notEqual(end, -1, `the block ${name} ends with "];"`);
+  return stripComments(text.slice(start, end + 3));
+}
+
+/** The entries `{ name: "…", … }` of a block, by name. */
+function entries(text, name) {
+  const out = new Map();
+  for (const m of block(text, name).matchAll(/\{\s*name:\s*"([^"]+)"([^{}]*?)\}/g)) out.set(m[1], m[2]);
+  return out;
+}
+
+/** What the kernel would refuse, or what must not be in the profiles: a list of findings. */
+function profileFindings(text) {
+  const profiles = block(text, "profiles");
+  const found = [];
+  if (/\bwhen\s*:/.test(profiles)) found.push("when");
+  if (/sign\s*:\s*"-"/.test(profiles)) found.push('sign: "-"');
+  if (/_room/.test(profiles)) found.push("_room");
+  if (/\bselfService\b/.test(profiles)) found.push("selfService");
+  return found;
+}
+
+test("profiles carry no conditions, no minus rights, no _room paths and no selfService", () => {
+  assert.deepEqual(profileFindings(moduleTs), []);
+});
+
+test("a condition put back into a profile is found", () => {
+  const withWhen = moduleTs.replace(
+    /room: "tasks-trays" \}/,
+    'room: "root", when: "assignees = %me" }',
+  );
+  assert.notEqual(withWhen, moduleTs);
+  assert.deepEqual(profileFindings(withWhen), ["when"]);
+  const withMinus = moduleTs.replace('sign: "+"', 'sign: "-"');
+  assert.deepEqual(profileFindings(withMinus), ['sign: "-"']);
+  const withSelfService = moduleTs.replace('{ name: "worker",', '{ name: "worker", selfService: "x",');
+  assert.deepEqual(profileFindings(withSelfService), ["selfService"]);
+});
+
+test("a commented-out condition does not count", () => {
+  const commented = moduleTs.replace(
+    '{ name: "reader", rights: [',
+    '{ name: "reader", /* when: "assignees = %me" */ rights: [',
+  );
+  assert.notEqual(commented, moduleTs);
+  assert.deepEqual(profileFindings(commented), []);
+});
+
+test("every right names a room", () => {
+  const rights = [...block(moduleTs, "profiles").matchAll(/\{\s*sign:[^{}]*\}/g)].map((m) => m[0]);
+  assert.ok(rights.length > 0);
+  for (const r of rights) assert.match(r, /room:\s*"[^"]+"/, r);
+});
+
+test("workers neither place nor remove", () => {
+  const worker = block(moduleTs, "profiles").match(/name:\s*"worker"[\s\S]*?\] \},/);
+  assert.ok(worker, "the profile worker is declared");
+  assert.doesNotMatch(worker[0], /"place"|"remove"/);
+});
+
+test("assignee and escalation act only at tasks-trays", () => {
+  const profiles = block(moduleTs, "profiles");
+  for (const name of ["assignee", "escalation"]) {
+    const p = profiles.match(new RegExp(`name:\\s*"${name}"[\\s\\S]*?\\] \\},`));
+    assert.ok(p, `the profile ${name} is declared`);
+    const rooms = [...p[0].matchAll(/room:\s*"([^"]+)"/g)].map((m) => m[1]);
+    assert.deepEqual([...new Set(rooms)], ["tasks-trays"], name);
+  }
+});
+
+test("onDone is for hooks only, no operation impersonates, setParent and trayRooms are not declared", () => {
+  const ops = entries(moduleTs, "operations");
+  assert.ok(ops.has("onDone"), "onDone is declared");
+  assert.match(ops.get("onDone"), /hookOnly:\s*true/);
+  assert.doesNotMatch(block(moduleTs, "operations"), /\bimpersonates\b/);
+  for (const name of ["setParent", "trayRooms", "hasParent"]) {
+    assert.equal(ops.has(name), false, `${name} is not declared`);
+    assert.doesNotMatch(block(moduleTs, "operations"), new RegExp(name));
+  }
+});
+
+test("the module's account reads no rooms", () => {
+  const system = block(moduleTs, "profiles").match(/name:\s*"system"[\s\S]*?\] \},/);
+  assert.ok(system, "the profile system is declared");
+  assert.doesNotMatch(system[0], /"base:Room"/);
+});
+
+test("rooms, colour and version", () => {
+  const code = stripComments(moduleTs);
+  assert.match(code, /export const rooms: string\[\] = \["tasks", "tasks-trays"\];/);
+  assert.match(code, /export const color = \{ start: 1 \};/);
+  const version = code.match(/export const module = \{[^}]*version:\s*"([^"]+)"/);
+  assert.ok(version, "module.version is set");
+  const cargo = readFileSync(root + "ops/Cargo.toml", "utf8").match(/^version = "([^"]+)"/m);
+  assert.ok(cargo, "ops/Cargo.toml has a workspace version");
+  assert.equal(version[1], cargo[1], "module.ts and ops/Cargo.toml name the same version");
+});

@@ -43,6 +43,8 @@ browser code (the calendar) and its code (`ops/`, a WebAssembly component).
 - `i3cm/ui/*.ts` — browser code: the calendar component `<tasks-calendar>` (`tasks.ts` is the
   entry, `calendar.ts` the component, `calendar-model.ts` its data without DOM)
 - `test/ui/` — tests of the browser code (Node's test runner, no browser)
+- `test/module.test.mjs` — checks of the module declaration read as text (no conditions in
+  profiles, hook handlers marked `hookOnly`)
 - `docs/` — documentation (start at [docs/README.md](docs/README.md))
 - `ops/` — module code: `logic/` (plain Rust, tested on the host) and `component/`
   (the component for the kernel's WIT world `i3cm:module`, `ops/wit/module.wit`, a copy of the
@@ -59,11 +61,18 @@ browser code (the calendar) and its code (`ops/`, a WebAssembly component).
 
 ## In short
 
-- **Profiles:** `tasks:reader` reads tasks and deadlines; `tasks:worker` also writes, creates,
-  places, removes and deletes them; `tasks:assignee` reads and writes the tasks the account is
-  assigned to; `tasks:escalation` reads the tasks the account is an escalation target of;
-  `tasks:system` is only for the module's own account. Workers also need read on `base:Carrier`
-  (for example `base:reader`) to assign.
+- **Version 0.6.0 on `main` is an interim version** for the kernel 0.12: it loads there, but
+  **assigning a task or naming an escalation target gives nobody access yet.** Accounts that hold
+  only `tasks:assignee` or `tasks:escalation` lose access to their tasks until the next version;
+  two cases where rights grow instead (old assignments of these profiles at a room, and rights
+  passing to subtasks) are explained in
+  [tenant-admin](docs/tenant-admin/README.md#interim-version-060). It is meant for test instances,
+  not for tenants whose people work on their tasks with `tasks:assignee` alone.
+- **Profiles** (no conditions any more): `tasks:reader` reads all tasks and deadlines;
+  `tasks:worker` also writes, creates and deletes them, but no longer places or removes them;
+  `tasks:assignee` and `tasks:escalation` act only in the module room `tasks-trays`, where this
+  version places nothing; `tasks:system` is only for the module's own account. Workers also need
+  read on `base:Carrier` (for example `base:reader`) to assign.
 - **Views:** `mine`, `due`, `upcoming`, `overdue`, `deadlines`, `deadlineReminders`,
   `resubmissions`, `followUps`, `projects`, `escalated`, `escalatedToMe`
   ([ui.md](docs/developer/ui.md#views)).
@@ -91,6 +100,12 @@ Types, views, texts, templates and browser code, from a checkout of the i3cm bas
 
 ```sh
 cd $KERNEL && node tools/typecat/typecat.mjs check types --module /path/to/i3cm-tasks
+```
+
+Module declaration, from this repository, with Node.js 22:
+
+```sh
+node --test test/module.test.mjs
 ```
 
 Browser code, from this repository, with Node.js 22 (`I3CM_FRAME_UI` points to the frame's `ui/`

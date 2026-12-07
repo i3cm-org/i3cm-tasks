@@ -37,7 +37,7 @@ flowchart TB
 
 | File | Content |
 |---|---|
-| `module.ts` | Name `tasks`, `requires: ["base"]`, `mandatory: true`; the room `tasks`; five profiles; the carrier `system`; the named filter `seriesRoot`; eight operations, five hooks, one schedule |
+| `module.ts` | Name `tasks`, `requires: ["base"]`, `mandatory: true`, `version: "0.6.0"`; the rooms `tasks` and `tasks-trays`; the module colour (`color`, starting at entry 1 of the colour set the modules share); five profiles; the carrier `system`; the named filter `seriesRoot`; eight operations (`onDone` for hooks only), five hooks, one schedule |
 | `types/tasks.ts` | `tasks:Task` and the facet `tasks:Deadline` ([types](developer/types.md)) |
 | `index.ts` | Re-exports the types, so other modules import them from `@i3cm/tasks` |
 | `aspects/tasks.ts` | Eleven views ([ui](developer/ui.md#views)) |
@@ -62,39 +62,46 @@ operations declared today use none of them, nor `content`, `text` or uploads.
 
 | Mechanism | Declared in `module.ts` | What it does |
 |---|---|---|
-| Operations | `complete`, `adoptSeries` (for callers); `advance` (for the series generators); `escalate` (for the schedule); `onDone`, `checkRule`, `onSeriesStart`, `onSeriesEnd` (for the hooks) | Run in the caller's identity as one order: `POST /v1/modules/tasks/ops/{op}` |
+| Operations | `complete`, `adoptSeries` (for callers); `advance` (for the series generators); `escalate` (for the schedule); `onDone` (`hookOnly`), `checkRule`, `onSeriesStart`, `onSeriesEnd` (for the hooks) | Run in the caller's identity as one order: `POST /v1/modules/tasks/ops/{op}`; `onDone` only through its hook |
 | Hooks | `onDone` after every update of a task; `checkRule` at commit of every create and update of a task; `onSeriesStart` / `onSeriesEnd` when a task enters or leaves `@seriesRoot` | Run in the identity of the order that triggered them |
 | Schedule | `escalate`, `FREQ=HOURLY` | Runs per tenant as the module's carrier `tasks:system` |
 | Generators | none declared; created at run time by `onSeriesStart` and `adoptSeries`, one per series, named `series:<template id>` | Run `advance` hourly in the identity of the series owner |
 | Named filter | `seriesRoot`: `recurrence.exists()` on `tasks:Task` | Drives the filter hooks |
 | Profiles | `reader`, `worker`, `assignee`, `escalation`, `system` | Assigned by tenant administrators (`system` only to the carrier) |
 | Carrier | `system` with profile `tasks:system` | The account the schedule runs as |
-| Room | `tasks` | The module's room under `root`; tasks may lie in any room |
+| Rooms | `tasks`, `tasks-trays` | The module's rooms under `root`; tasks may lie in any room. `tasks-trays` is kept for the rooms per assignee of the next version; this version places nothing there |
 
 Every read and write of the module code is checked against the rights of the identity it runs
 in; the module has no back door. Details per operation: [operations](developer/operations.md).
 
 ### Profiles
 
-| Profile | Rights (all in `root`, so in every room) |
-|---|---|
-| `tasks:reader` | read `tasks:Task`, `tasks:Deadline` |
-| `tasks:worker` | includes `reader`; write, create, delete, place, remove on both types |
-| `tasks:assignee` | read and write both types **when** `assignees = %me` (the account or one of its groups is assigned) |
-| `tasks:escalation` | read both types **when** `escalateTo = %me` |
-| `tasks:system` | includes `worker`; read `base:Carrier` (only for the module's carrier) |
+No profile carries a condition or a minus right; the kernel 0.12 refuses a package with either.
 
-`assignee` may write `assignees` and so hand a task on (and lose access to it); this is intended
-and declared with `selfService`. Assigning reads the carrier at the other end, so workers also need
-read on `base:Carrier` (for example `base:reader`). Who may start a series: anyone who may create
-tasks without a condition (in practice `worker`), see [operations](developer/operations.md#series).
+| Profile | Rights |
+|---|---|
+| `tasks:reader` | read `tasks:Task`, `tasks:Deadline` in `root` |
+| `tasks:worker` | includes `reader`; write, create, delete on both types in `root`; no place or remove |
+| `tasks:assignee` | read and write both types in `tasks-trays` |
+| `tasks:escalation` | read both types in `tasks-trays` |
+| `tasks:system` | includes `worker`; read `base:Carrier` in `root` (only for the module's carrier) |
+
+In this interim version nothing is placed in `tasks-trays`, so `assignee` and `escalation` give
+nothing in practice: assigning a task gives no access until the next version
+([0012](decisions/0012-interim-version-without-placement-rules.md); what is lost and the two cases
+where rights grow are listed in [tenant-admin](tenant-admin/README.md#interim-version-060)).
+Assigning reads the carrier at the other end, so workers also need read on `base:Carrier` (for
+example `base:reader`). Who may start a series: anyone who may create tasks (in practice `worker`),
+see [operations](developer/operations.md#series).
 
 ## Data flow of the main cases
 
 **Create and assign.** A plain order (`POST /v1/objects` or `/v1/orders`) creates a `tasks:Task`
 and links `assignees` (carriers: persons, groups, agent accounts). No module code is needed for
 this except the commit hook `checkRule`, which accepts the order when the task has no rule. The
-assignee then sees the task in the view `mine` and, with `tasks:assignee`, may read and write it.
+assignee sees the task in the view `mine` if it may read it; in this version assigning gives no
+access by itself. A subtask is created and hung under its parent in one order (`create` and a
+`link` of `parent`), which needs write on the parent.
 
 **Complete.** Either `complete {id}` (button "Done" in every snippet) or any write that sets
 `status` to `done`. `complete` writes `status` and `doneAt` in one update; otherwise the after
@@ -144,8 +151,9 @@ Kernel 0.12 refuses rights with conditions and introduces rooms with placements.
 module for the kernel 0.12 is being built; its design is decided
 ([0010](decisions/0010-assignee-access-through-trays.md),
 [0011](decisions/0011-escalation-and-series-under-rooms.md)). Parts of the module code (trays,
-migration, repair, the escalation budget) and the type `tasks:Tray` are on `main`, but `module.ts` does
-not declare these operations, hooks or rooms yet, so none of it runs:
+migration, repair, the escalation budget) and the type `tasks:Tray` are in the repository. The
+interim version 0.6.0 already declares profiles without conditions, the room `tasks-trays` and
+workers without `place` and `remove`, but not these operations and hooks, so none of them runs:
 
 - `tasks:assignee` and `tasks:escalation` lose their conditions. Each rights holder gets, on first
   assignment, two rooms of its own in the module room `tasks-trays` (a tray for assigned tasks and one
@@ -157,9 +165,10 @@ not declare these operations, hooks or rooms yet, so none of it runs:
   upgrade that only attaches the trays of existing holders, and a daily repair schedule. After the
   upgrade hooks the kernel recomputes the placements in the background, in batches; in normal
   operation an order that would move too many placements is reported as oversized.
-- `tasks:worker` loses `place` and `remove`. There is no operation to move tasks between rooms. A
-  subtask is hung under its parent when it is created (a reference set in the create order, which
-  needs write on the parent); re-hanging a task under another parent later is not offered for now.
+- `tasks:worker` has lost `place` and `remove` (already in 0.6.0). There is no operation to move
+  tasks between rooms. A subtask is hung under its parent when it is created (a reference set in the
+  create order, which needs write on the parent); re-hanging a task under another parent later is
+  not offered for now.
 - All kinds of rights on a task (read, write, delete, freeze, derive, history) pass to its subtasks, up
   to a planned limit of four levels.
 - Escalation and series ([0011](decisions/0011-escalation-and-series-under-rooms.md)): escalation

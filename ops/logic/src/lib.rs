@@ -804,6 +804,11 @@ impl TrayTree {
     }
 }
 
+// Dormant: `setParent` and its helpers below are not declared in `module.ts` and not dispatched by
+// the component, so nothing runs them. A subtask is hung under its parent when it is created; moving
+// a task under another parent later waits for a use case. The code and its tests stay until then;
+// if none comes, they are removed.
+
 /// Most levels of wholes `setParent` follows to find a cycle.
 pub const PARENT_CHAIN_MAX: usize = 64;
 /// Most subtasks `setParent` reads to tell how deep the moved tasks reach.

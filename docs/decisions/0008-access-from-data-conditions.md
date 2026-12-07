@@ -1,6 +1,6 @@
 # 0008 — Assignees and escalation targets reach their tasks through conditions on the task
 
-- Status: accepted
+- Status: superseded by [0012](0012-interim-version-without-placement-rules.md) (from 0.6.0), then by [0010](0010-assignee-access-through-trays.md)
 - Date: 2026-11-27
 
 ## Context

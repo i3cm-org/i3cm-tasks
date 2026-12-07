@@ -16,6 +16,7 @@ how the module is built is in [../architecture.md](../architecture.md).
 | settings | [Configuration](#configuration) |
 | errors and notices | [What an operator sees](#what-an-operator-sees) |
 | backups | [Backups](#backups) |
+| the interim version 0.6.0 | [Interim version 0.6.0](#interim-version-060) |
 | kernel 0.12 | [Planned](#planned-in-progress) |
 
 ## Package and versions
@@ -33,8 +34,10 @@ how the module is built is in [../architecture.md](../architecture.md).
   against the kernel 0.11 line (the CI builds against the kernel tag `v0.11.3`). Use the version of
   `tasks` that the kernel image of your release bundles, or a newer `tasks` release made for the same
   kernel line.
-- **Versions.** The latest release is 0.5.0. i3cm is not stable before 1.0: pin exact versions of the
-  kernel and of the module, and read the release notes before an upgrade.
+- **Versions.** The latest release is 0.5.0. The repository holds 0.6.0, an interim version for the
+  kernel 0.12, not released yet: it loads on the kernel 0.12, but assigning a task gives no access in
+  it ([Interim version 0.6.0](#interim-version-060)). i3cm is not stable before 1.0: pin exact versions
+  of the kernel and of the module, and read the release notes before an upgrade.
 
 ## Installing and upgrading
 
@@ -60,6 +63,24 @@ tenant to the installed version: the module's profiles get the rights of the new
 module room or carrier is created, and the carrier keeps its profile. The current versions declare no
 lifecycle hooks (`activate`, `upgrade`): an upgrade migrates no data, and all tasks, deadlines and
 series stay as they are. The series generators of existing series (see below) keep running.
+
+## Interim version 0.6.0
+
+0.6.0 makes the module loadable on the kernel 0.12, which refuses rights with conditions. Its profiles
+`tasks:assignee` and `tasks:escalation` no longer carry conditions and act only in the new module room
+`tasks-trays`, where this version places nothing; `tasks:worker` no longer places or removes tasks. The
+module sync creates `tasks-trays` also in tenants where the module is already active.
+
+- **What users lose until the next version:** accounts that hold only `tasks:assignee` or only
+  `tasks:escalation` no longer reach their tasks; accounts with `tasks:reader` and `tasks:assignee` no
+  longer write the tasks assigned to them.
+- **Where rights grow:** assignments of `tasks:assignee` or `tasks:escalation` made at a room (not in
+  the root room) now give every task in that room and below it; and rights on a task reach its subtasks.
+  Before installing 0.6.0, have the tenant administrators end such assignments
+  ([details](../tenant-admin/README.md#interim-version-060)).
+- **Where it fits:** test instances. It is not suitable for tenants in which people work on their
+  tasks with `tasks:assignee` alone.
+- It declares no lifecycle hooks: installing it migrates no data.
 
 ## The module's account: `tasks:system`
 
@@ -143,8 +164,8 @@ of each series generator catches up on what is due.
 
 ## Planned (in progress)
 
-The following is decided for the version of the module for the kernel 0.12 and is **not** part of the
-current releases:
+The following is decided for the next version of the module for the kernel 0.12 and is **not** part
+of the current releases or of 0.6.0:
 
 - Access for assignees and escalation targets through rooms the module keeps per account or group
   (module room `tasks-trays`), instead of rights with conditions, which the kernel 0.12 no longer
@@ -157,8 +178,6 @@ current releases:
 - A daily repair schedule run as `tasks:system` removes tray rooms of accounts and groups that no
   longer exist and tray rooms left empty. Deleting an account or group that holds trays ends its tray
   links and is not blocked by them.
-- Workers lose the right to place and remove tasks; there is no operation to move tasks between rooms.
-  A subtask is hung under its parent when it is created; re-hanging it later is not offered for now.
 - Escalation and series change: a cost budget per run with skipped and truncated results, frozen tasks
   skipped and reported, series ending when their template or parent is frozen, and a room choice for
   the next occurrence ([0011](../decisions/0011-escalation-and-series-under-rooms.md)).

@@ -11,16 +11,24 @@ code is in the kernel's
 | `adoptSeries` | callers | `adopt_series` |
 | `advance` | the generator of each series, hourly | `advance` |
 | `escalate` | the schedule, hourly, as `tasks:system` | `escalate` |
-| `onDone` | hook: `tasks:Task`, `update`, phase `after` | `on_done` |
+| `onDone` | hook only (`hookOnly`): `tasks:Task`, `update`, phase `after` | `on_done` |
 | `checkRule` | hook: `tasks:Task`, `create` and `update`, phase `commit` | `check_rule` |
 | `onSeriesStart` | filter hook: `@seriesRoot`, `enter` | `on_series_start` |
 | `onSeriesEnd` | filter hook: `@seriesRoot`, `leave` | `on_series_end` |
 
 Every operation runs as one order in the identity of whoever runs it (caller, order of the hook,
 generator owner, or the carrier for the schedule). Calling an operation needs no right of its own;
-each read and write inside is checked against that identity. None is marked `hookOnly` or
-`impersonates` on `main`, so the hook and schedule handlers can also be called directly
-(`POST /v1/modules/tasks/ops/{op}`); they then do in the caller's identity what the hook would do.
+each read and write inside is checked against that identity. No operation acts as the module's
+account (none is marked `impersonates`).
+
+- `onDone` is marked `hookOnly`: only its hook runs it. A request, a schedule or a call from module
+  code is refused by the kernel with `module.hook_only` (400) before it runs, and `GET /v1/modules`
+  leaves it out. To complete a task from outside, call `complete` or set `status` to `done`.
+- The other hook and schedule handlers (`checkRule`, `onSeriesStart`, `onSeriesEnd`, `escalate`) can
+  still be called directly (`POST /v1/modules/tasks/ops/{op}`); they then do in the caller's identity
+  what the hook or schedule would do.
+- No operation moves a task under another parent or into another room. A subtask is hung under its
+  parent in the order that creates it (a `link` of `parent`, which needs write on the parent).
 
 Answers and errors are JSON. Errors of the module carry `error_id`, `status`, `description`,
 `hint` and `params`; errors of the kernel (such as `version.changed`, `object.not_found`,
@@ -58,6 +66,7 @@ generator.
 ## `onDone` (hook)
 
 After every update of a task, in the identity of the order. Parameters from the kernel (`id`).
+Marked `hookOnly`: it cannot be called directly.
 
 - done without `doneAt`: sets `doneAt`, then runs the series step; an unusable rule does not block
   the status change (`"skipped": "tasks.unsupported_rrule"` in the answer);
