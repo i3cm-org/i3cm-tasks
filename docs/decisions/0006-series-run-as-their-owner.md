@@ -15,7 +15,8 @@ completing a task (often an assignee) may not be allowed to create tasks at all.
 1. Whoever sets the rule owns the series. Setting it creates one generator of the module per series
    (`series:<template id>`), running an operation of the module hourly in the owner's identity, with the
    owner's rights at the time of each run. Emptying the rule or deleting the template removes it.
-2. Starting a series needs the right to create tasks without a condition; drone accounts cannot own one.
+2. Starting a series needs the right to create a task beside the template (asked of the kernel as
+   `may(<template>, "create@tasks:Task")`); drone accounts cannot own one.
 3. When the owner completes a task without a deadline and may create tasks, the next occurrence is
    created at once. Otherwise the generator creates it at its next run, and `complete` answers that it is
    pending. A task with a deadline always goes through the generator, because whether a new task may

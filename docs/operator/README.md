@@ -31,9 +31,9 @@ how the module is built is in [../architecture.md](../architecture.md).
   without configuration. A package built by hand loads only when it is signed with a key the instance trusts, or on a
   development instance.
 - **Kernel version.** The module requires the module `base` (the kernel). The released 0.5.0 is built
-  and checked against the kernel 0.11 line. The CI still builds and checks every version against the
-  kernel tag `v0.11.3`, also 0.6.0, which is made for the kernel 0.12: that it loads and runs on the
-  kernel 0.12 is verified by a server test on a test instance, not by the CI. Use the version of
+  and checked against the kernel 0.11 line. 0.6.0 is made for the kernel 0.12: the CI builds it and
+  checks its catalog against the kernel tag `v0.12.0`; that it loads and runs on a server is
+  verified by a server test on a test instance, not by the CI. Use the version of
   `tasks` that the kernel image of your release bundles, or a newer `tasks` release made for the same
   kernel line.
 - **Versions.** The latest release is 0.5.0. The repository holds 0.6.0, an interim version for the

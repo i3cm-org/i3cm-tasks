@@ -179,6 +179,8 @@ struct Kernel {
     rooms_from_above: std::cell::Cell<bool>,
     /// An object frozen by someone else right after a query found it, before the module reads it.
     freeze_after_query: RefCell<Option<String>>,
+    /// An object frozen by someone else right after the module first reads it.
+    freeze_after_get: RefCell<Option<String>>,
 }
 
 struct As<'a> {
@@ -1305,6 +1307,10 @@ impl Host for As<'_> {
                 }
             }
         }
+        if k.freeze_after_get.borrow().as_deref() == Some(id) {
+            *k.freeze_after_get.borrow_mut() = None;
+            k.freeze(id);
+        }
         Ok(o)
     }
 
@@ -2148,6 +2154,28 @@ fn a_frozen_parent_ends_the_series_on_completing_and_adopting() {
         r,
         json!({ "series": "t1", "next": null, "seriesEnded": true, "frozen": true })
     );
+    assert!(k.generators_of("t1").is_empty());
+}
+
+#[test]
+fn a_parent_frozen_after_the_check_makes_completing_fail_and_the_next_try_end_the_series() {
+    // someone freezes the parent right after the module looked at it: the order that links the
+    // successor to it is refused, and the kernel aborts the whole order, completing included
+    let k = started();
+    *k.freeze_after_get.borrow_mut() = Some("proj".into());
+    assert_eq!(
+        err_id(k.request("owner", "complete", &json!({ "id": "t1" }))),
+        "object.frozen"
+    );
+    assert_eq!(k.attr("t1", "status"), "in_progress");
+    assert!(k.occurrences("t1").is_empty());
+    // the freeze stays (another order made it); the next try ends the series and says so
+    k.freeze("proj");
+    let r = k
+        .request("owner", "complete", &json!({ "id": "t1" }))
+        .unwrap();
+    assert_eq!(r["seriesEnded"], true);
+    assert_eq!(r["frozen"], true);
     assert!(k.generators_of("t1").is_empty());
 }
 

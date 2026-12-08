@@ -157,6 +157,17 @@ A frozen object cannot be changed any more. For series that means:
   end of a rule (`COUNT`, `UNTIL`) only the generator is removed.
 - The module does not see a parent task the identity cannot read (see the gaps below); such a
   parent cannot end the series.
+- **An open current occurrence that is frozen** (under a template and parent that are not frozen)
+  can never be completed, so the series stands still: its generator runs every hour and answers
+  `"changed": false`. Remove the generator by emptying the rule on the template, or let the series
+  end by freezing the template.
+- **Completing by someone other than the owner** under a frozen template answers `"pending": true`
+  as usual: only the owner's generator looks at the series, and its next run ends it with
+  `"seriesEnded": true, "frozen": true`.
+- **A parent frozen while the next occurrence is being created** (after the module checked it, in
+  another order or in the same order that completes the task) makes the kernel refuse the order
+  with `object.frozen`. The kernel then aborts the whole order, completing included, whatever the
+  module answers; nothing is written. The next attempt finds the parent frozen and ends the series.
 
 ### Creating the next occurrence
 
@@ -173,12 +184,13 @@ current occurrence (a concurrent change fails with `version.changed`; the next r
 3. `link` the same `assignees`, `concerns`, `parent` and `escalateTo` as the completed task, as
    far as the creator can read them.
 4. Move the template's `current` to the new occurrence.
-5. Set `advancedAt` on the completed task.
+5. Set `advancedAt` on the completed task, unless it is frozen (then it gets no mark; that it was
+   advanced shows in `current` of the template).
 
 The new `due` is the first date of the rule strictly after the day of the completed task's `due`
 (or of now, without `due`), at the same time of day. If there is none (`UNTIL` passed, or nothing
 within 1,000 periods), or `COUNT` is reached (template plus occurrences), only `advancedAt` is
-written and the generator removed.
+written (not on a frozen task) and the generator removed.
 
 ### The room of the next occurrence
 

@@ -108,6 +108,11 @@ instead of failing on them:
   generator is removed and the answer says `"seriesEnded": true, "frozen": true`, when completing
   and in the run of the generator. A done occurrence that is not frozen gets `advancedAt`.
 - **A frozen completed occurrence** still gets its successor; it is only not marked `advancedAt`.
+- **A frozen open occurrence** (template and parent not frozen) can never be completed: the series
+  stands still, and its generator runs every hour without effect until the rule is emptied or the
+  template frozen.
+- **Completing by someone other than the owner** under a frozen template answers `"pending": true`;
+  the owner's generator ends the series at its next run.
 - **When the next occurrence stays pending** (`"pending": true`): the owner may not create it, there
   is no room for it (`tasks.no_room`), or the parent task may be read but not written (`"reason":
   "parent_not_writable"`). The generator reports it every hour until the rights change or someone
