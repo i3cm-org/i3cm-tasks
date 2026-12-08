@@ -6,8 +6,8 @@
 //! Every series has one generator of the module, named `series:<template>`, that runs `advance`
 //! hourly in the identity of whoever started or adopted the series. `advance` creates the next
 //! occurrence once the current one is done, with that person's rights. Completing a task creates it
-//! at once when the person completing it owns the generator, may create tasks without a condition
-//! and the task carries no deadline; otherwise the generator follows. A series without a generator
+//! at once when the person completing it owns the generator, may create a task beside it and the
+//! task carries no deadline; otherwise the generator follows. A series without a generator
 //! waits until someone adopts it (`adopt_series`).
 
 pub mod rrule;
@@ -77,8 +77,8 @@ pub trait Host {
     /// May the identity do `art` on the object now?
     fn may(&self, id: &str, art: &str) -> Result<bool, String>;
     /// May the identity create an object of type `t` now: in the room `target`, or, for an
-    /// object `target` the type cannot be attached to, in that object's room? `false` when the
-    /// kernel cannot tell, or when the right depends on a condition.
+    /// object `target` the type cannot be attached to, in one of that object's rooms? `false`
+    /// when the kernel cannot tell.
     fn may_create(&self, target: &str, t: &str) -> bool;
     /// The account the handle acts as.
     fn me(&self) -> String;
