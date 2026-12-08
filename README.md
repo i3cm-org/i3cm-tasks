@@ -105,8 +105,10 @@ instead of failing on them:
   it is not named in the result of a run, so it would not show up there every hour. Only a task
   frozen between the query and the order of a run appears under `skipped` with the reason `frozen`.
 - **A series ends when its template, or the parent task of its current occurrence, is frozen.** The
-  generator is removed and the answer says `"seriesEnded": true, "frozen": true`, when completing
-  and in the run of the generator. A done occurrence that is not frozen gets `advancedAt`.
+  generator is removed and the answer says `"seriesEnded": true, "frozen": true`, in the run of
+  the generator and, for a frozen template, when the owner completes. A done occurrence that is not
+  frozen gets `advancedAt`. Freezing the parent freezes the occurrence with it, so that occurrence
+  can no longer be completed; the generator's next hourly run ends the series.
 - **A frozen completed occurrence** still gets its successor; it is only not marked `advancedAt`.
 - **A frozen open occurrence** (template and parent not frozen) can never be completed: the series
   stands still, and its generator runs every hour without effect until the rule is emptied or the

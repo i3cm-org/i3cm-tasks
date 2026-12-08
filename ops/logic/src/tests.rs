@@ -351,9 +351,30 @@ impl Kernel {
         out
     }
 
-    /// Freezes an object for good.
+    /// Freezes an object for good, with all its parts (the tasks below it through `parent`), as
+    /// the kernel freezes a whole.
     fn freeze(&self, id: &str) {
-        self.objects.borrow_mut().get_mut(id).unwrap()["frozen"] = json!(true);
+        let mut objects = self.objects.borrow_mut();
+        let mut todo = vec![id.to_string()];
+        while let Some(cur) = todo.pop() {
+            let Some(o) = objects.get_mut(&cur) else {
+                continue;
+            };
+            if o["frozen"] == json!(true) && cur != id {
+                continue;
+            }
+            o["frozen"] = json!(true);
+            todo.extend(
+                objects
+                    .iter()
+                    .filter(|(_, o)| {
+                        o["references"]["parent"]
+                            .as_array()
+                            .is_some_and(|a| a.iter().any(|p| p == cur.as_str()))
+                    })
+                    .map(|(k, _)| k.clone()),
+            );
+        }
     }
 
     fn bump(o: &mut Value) {
@@ -2137,14 +2158,20 @@ fn a_frozen_parent_ends_the_series() {
 }
 
 #[test]
-fn a_frozen_parent_ends_the_series_on_completing_and_adopting() {
-    // the owner completes: the series ends at once and says so
+fn a_frozen_parent_ends_the_series_on_advance_and_adopting() {
+    // freezing the parent freezes the occurrence with it: it can no longer be completed, and the
+    // generator's next run ends the series and says so
     let k = started();
     k.freeze("proj");
-    let r = complete(&k.who("owner"), &json!({ "id": "t1" })).unwrap();
+    assert_eq!(k.obj("t1")["frozen"], true);
+    assert_eq!(
+        err_id(k.request("owner", "complete", &json!({ "id": "t1" }))),
+        "object.frozen"
+    );
+    let r = advance(&k.who("owner"), &json!({ "series": "t1" })).unwrap();
     assert_eq!(r["seriesEnded"], true);
     assert_eq!(r["frozen"], true);
-    assert_eq!(k.attr("t1", "advancedAt"), "2026-11-27T15:00:00Z");
+    assert_eq!(k.attr("t1", "advancedAt"), Value::Null);
     assert!(k.generators_of("t1").is_empty());
     // adopting a series with a frozen template ends it instead of starting a generator
     let k = started();
@@ -2158,7 +2185,7 @@ fn a_frozen_parent_ends_the_series_on_completing_and_adopting() {
 }
 
 #[test]
-fn a_parent_frozen_after_the_check_makes_completing_fail_and_the_next_try_end_the_series() {
+fn a_parent_frozen_after_the_check_makes_completing_fail_and_advance_end_the_series() {
     // someone freezes the parent right after the module looked at it: the order that links the
     // successor to it is refused, and the kernel aborts the whole order, completing included
     let k = started();
@@ -2169,10 +2196,16 @@ fn a_parent_frozen_after_the_check_makes_completing_fail_and_the_next_try_end_th
     );
     assert_eq!(k.attr("t1", "status"), "in_progress");
     assert!(k.occurrences("t1").is_empty());
-    // the freeze stays (another order made it); the next try ends the series and says so
+    // the freeze stays (another order made it), and it took the occurrence along as a part: a
+    // repeated `complete` fails again, the generator's next run ends the series and says so
     k.freeze("proj");
+    assert_eq!(k.obj("t1")["frozen"], true);
+    assert_eq!(
+        err_id(k.request("owner", "complete", &json!({ "id": "t1" }))),
+        "object.frozen"
+    );
     let r = k
-        .request("owner", "complete", &json!({ "id": "t1" }))
+        .request("owner", "advance", &json!({ "series": "t1" }))
         .unwrap();
     assert_eq!(r["seriesEnded"], true);
     assert_eq!(r["frozen"], true);

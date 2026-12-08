@@ -151,7 +151,8 @@ A frozen object cannot be changed any more. For series that means:
   true, "frozen": true`; `adoptSeries` creates no generator then. A current occurrence that is done
   and not frozen itself gets `advancedAt` (the series ended with it).
 - **The parent task of the current occurrence is frozen:** a frozen whole takes no new parts, and a
-  successor without the parent is not created. The series ends the same way.
+  successor without the parent is not created. Freezing the parent freezes the occurrence with it,
+  so it can no longer be completed; the generator's next run ends the series the same way.
 - **Only the completed occurrence is frozen:** the successor is created as usual, but the frozen
   occurrence gets no `advancedAt`; that it was advanced shows in `current` of the template. At the
   end of a rule (`COUNT`, `UNTIL`) only the generator is removed.
@@ -167,7 +168,9 @@ A frozen object cannot be changed any more. For series that means:
 - **A parent frozen while the next occurrence is being created** (after the module checked it, in
   another order or in the same order that completes the task) makes the kernel refuse the order
   with `object.frozen`. The kernel then aborts the whole order, completing included, whatever the
-  module answers; nothing is written. The next attempt finds the parent frozen and ends the series.
+  module answers; nothing is written. Freezing the parent froze the occurrence with it, so a
+  repeated `complete` fails the same way; the generator's next hourly run of `advance` finds the
+  parent frozen and ends the series.
 
 ### Creating the next occurrence
 
