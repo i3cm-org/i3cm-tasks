@@ -345,9 +345,23 @@ fn create_next(host: &dyn Host, s: &Series) -> Result<Value, String> {
         create,
         json!({ "op": "link", "reference": "tasks:Task.series", "from": "next", "to": s.template }),
     ];
-    // the kernel shows the identity only what it may read, so that is what is carried over
-    for (end, reference) in CARRIED {
-        for t in end_of(host, &s.cview, &s.current, end)? {
+    // the kernel shows the identity only what it may read, so that is what is carried over; a
+    // parent it reads but may not hang a part under leaves the successor pending, never without it
+    let carried: Vec<(&str, Vec<String>)> = CARRIED
+        .iter()
+        .map(|(end, reference)| Ok((*reference, end_of(host, &s.cview, &s.current, end)?)))
+        .collect::<Result<_, String>>()?;
+    for (reference, targets) in &carried {
+        if *reference == "tasks:Task.parent" {
+            for p in targets {
+                if !host.may(p, "write@tasks:Task")? {
+                    return Err(parent_not_writable(p));
+                }
+            }
+        }
+    }
+    for (reference, targets) in carried {
+        for t in targets {
             ops.push(json!({ "op": "link", "reference": reference, "from": "next", "to": t }));
         }
     }
@@ -419,16 +433,31 @@ fn no_room() -> String {
     )
 }
 
+fn parent_not_writable(parent: &str) -> String {
+    error_with(
+        "tasks.parent_not_writable",
+        422,
+        "the next occurrence cannot be hung under the parent task of the series",
+        "Let someone who may write the parent task run the series (adoptSeries) or complete the occurrence.",
+        json!({ "parent": parent }),
+    )
+}
+
 /// The room of the next occurrence of the occurrence `id`, chosen only from what the identity
 /// itself sees; nothing is read as the module's account. In this order:
 ///
-/// 1. the rooms the view lists (`rooms`: those the identity may read as rooms), without the module
-///    room `tasks-trays`: the first by ID where the identity may create a task;
-/// 2. else the view's `room` (the kernel's first placement), unless it is `tasks-trays` or was
-///    refused under 1: if the identity may create a task there, or, asked beside the occurrence,
-///    in a room of the occurrence (the kernel answers for a room only when the identity may read
-///    it);
-/// 3. else the module room `tasks`, if the identity may create a task there;
+/// 1. the rooms the view lists in `rooms` (those the identity may read as rooms), without the
+///    module room `tasks-trays` (only that room itself, not rooms below it): the first by ID where
+///    the identity may create a task. This may be a room the occurrence has only through its
+///    parent task;
+/// 2. else the view's `room`, if it was not refused under 1, is not `tasks-trays`, and the
+///    identity may create a task there or, asked beside the occurrence, in a room of the
+///    occurrence. From kernel 0.12 `room` is the first readable room or empty, so this applies
+///    only to a view that names `room` without `rooms`;
+/// 3. else the module room `tasks`, named in the order, without asking about that room (the kernel
+///    answers only for rooms the identity may read), when asked beside the occurrence the identity
+///    may create a task. Whoever may create tasks only in single rooms, not in `tasks`, then gets
+///    `rights.denied` from the order;
 /// 4. else `tasks.no_room`.
 ///
 /// An occurrence in several rooms gets a successor in one of them.
@@ -444,17 +473,18 @@ fn next_room(host: &dyn Host, view: &Value, id: &str) -> Result<String, String> 
     if let Some(room) = readable.iter().find(|r| host.may_create(r, TASK)) {
         return Ok(room.clone());
     }
+    let beside = host.may_create(id, TASK);
     if let Some(room) = view["room"].as_str()
         && Some(room) != trays
         && !readable.iter().any(|r| r == room)
-        && (host.may_create(room, TASK) || host.may_create(id, TASK))
+        && (beside || host.may_create(room, TASK))
     {
         return Ok(room.to_string());
     }
-    match modules[TASKS_ROOM].as_str() {
-        Some(room) if host.may_create(room, TASK) => Ok(room.to_string()),
-        _ => Err(no_room()),
+    if beside {
+        return Ok(TASKS_ROOM.to_string());
     }
+    Err(no_room())
 }
 
 /// What `ensure_tray` found or did.
@@ -943,10 +973,14 @@ fn after_done(host: &dyn Host, view: &Value, id: &str) -> Result<Value, String> 
     Ok(json!({ "next": null, "pending": true }))
 }
 
-/// Creating the next occurrence at once found no room, or could not tell the rooms apart: the
-/// generator's run reports it, completing or adopting goes on (`pending`).
+/// Creating the next occurrence at once found no room, could not tell the rooms apart, or may not
+/// hang it under the parent task: the generator's run reports it, completing or adopting goes on
+/// (`pending`).
 fn or_pending(next: Result<Value, String>) -> Result<Value, String> {
     match next {
+        Err(e) if e.contains("\"tasks.parent_not_writable\"") => {
+            Ok(json!({ "next": null, "pending": true, "reason": "parent_not_writable" }))
+        }
         Err(e)
             if e.contains("\"tasks.no_room\"")
                 || (e.contains("\"tasks.internal\"") && e.contains("\"stage\":\"room\"")) =>

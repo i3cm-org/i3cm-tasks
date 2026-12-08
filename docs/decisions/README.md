@@ -24,3 +24,4 @@ New records start from [the template](0000-template.md).
 | [0010](0010-assignee-access-through-trays.md) | Assignee access through rooms per account or group instead of conditions | accepted (planned, in progress) |
 | [0011](0011-escalation-and-series-under-rooms.md) | Escalation counts a cost budget and skips what it may not write; the next occurrence chooses a room | accepted (planned, in progress) |
 | [0012](0012-interim-version-without-placement-rules.md) | An interim version loads on the kernel 0.12 before placement rules exist; assigning gives no access in it | accepted |
+| [0013](0013-next-occurrence-in-the-same-rooms.md) | The next occurrence of a series is created in the same rooms and under the same parent | accepted (planned) |

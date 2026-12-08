@@ -170,29 +170,48 @@ no room on its own account and calls no data source.
 1. The rooms the view of the completed occurrence lists in `rooms` (on the kernel 0.12: the rooms the
    identity may read as rooms), without the module room `tasks-trays`: the first by id where the
    identity may create a task (`may(<room>, "create@tasks:Task")`).
-2. Otherwise the view's `room` (the kernel's first placement of the occurrence), unless it is
-   `tasks-trays` or was already refused under 1: if the identity may create a task there, or, asked
-   beside the occurrence, `may(<occurrence>, "create@tasks:Task")` says yes. The kernel answers the
-   first question only for rooms the identity may read as rooms; an ordinary worker with rights in
-   the root room reads none and is asked the second.
-3. Otherwise the module room `tasks`, if the identity may create a task there.
+2. A view that names `room` but no `rooms` (kernel 0.11): that room, unless it is `tasks-trays`, if
+   the identity may create a task there or beside the occurrence. On the kernel 0.12 `room` is the
+   first readable room or empty and adds nothing to step 1; a room refused in step 1 is not asked
+   again.
+3. Otherwise the module room `tasks`, named in the order, when asked beside the occurrence
+   `may(<occurrence>, "create@tasks:Task")` says yes. The room itself is not asked about: the kernel
+   answers that question only for rooms the identity may read as rooms, and an ordinary worker with
+   rights in the root room reads none. Whoever may create tasks in the root room may create them in
+   `tasks`.
 4. Otherwise `tasks.no_room` (422): `complete`, `onDone` and `adoptSeries` succeed and leave the next
    occurrence pending (`"next": null, "pending": true`); `advance` answers with the error, which the
    generator's run log shows.
 
-Known gaps until the kernel can create an object "in the same rooms" and "under the same parent" as
-another (planned):
+**The parent.** Before it hangs the successor under the parent task of the completed occurrence, the
+module asks `may(<parent>, "write@tasks:Task")` (write on the task part of the parent is what the
+link needs). If the answer is no, no order is tried: `complete`, `onDone` and `adoptSeries` succeed
+with `"next": null, "pending": true, "reason": "parent_not_writable"`, and `advance` answers with
+`tasks.parent_not_writable` (422). The parent is never dropped for this reason.
 
-- An occurrence that lies in several rooms gets a successor in one of them only; for an identity
-  that reads no rooms, the room with the smallest id.
-- For a subtask, `room` may be a room the occurrence has only through its parent; the successor then
-  gets its own placement there, not in the occurrence's own room.
-- Step 2 can choose `room` although the identity may create only in another room of the occurrence;
-  the kernel then refuses the order with `rights.denied` and completing fails with it. This affects
-  only identities that may create tasks in single rooms rather than in the root room.
-- `tasks` is offered only to identities that read that room as a room.
-- The parent is carried over only as far as the identity can read it (step 3 of the order above): if
-  it cannot read the parent task, the successor is created without it.
+**Known gaps of 0.6.0**, until the kernel can create an object "in the same rooms" and "under the
+same parent" as another (planned):
+
+1. **The successor leaves the room of the occurrence** and is created in `tasks` for everyone who
+   reads none of its rooms, which includes the ordinary worker with rights in the root room. Whoever
+   has rights only at the room of the occurrence does not see the successor; rights in the root room
+   still reach it. **This drift is permanent:** later versions create a successor where its
+   predecessor lies, so a series advanced in 0.6.0 stays in `tasks` until a tenant administrator
+   moves its current occurrence back by hand. **Assignments at the room `tasks` widen access:**
+   whoever holds a profile there sees every successor that drifted there, also from rooms they do
+   not reach otherwise. Do not assign profiles at the room `tasks` while 0.6.0 is installed.
+2. **Completing can fail:** someone who may create tasks only in single rooms and does not read the
+   room of the occurrence (for example a room below the one they are assigned at) is told yes beside
+   the occurrence, but may not create in `tasks`; the kernel refuses the order with `rights.denied`,
+   and completing fails with it (`advance` every hour).
+3. **One room instead of all:** an occurrence that lies in several rooms gets a successor in one.
+4. **Step 1 may choose a room the occurrence has only through its parent task;** the successor then
+   gets its own placement there instead of in the occurrence's own room.
+5. **Only `tasks-trays` itself is left out,** not rooms below it; this version keeps no rooms there.
+6. **A parent the identity cannot read is left out:** the kernel hides the reference, so the
+   successor is created without a parent, and nothing shows it.
+7. **A parent the identity may read but not write** leaves the successor pending (above), and
+   `advance` reports it every hour.
 
 ### Supported rules
 
@@ -238,6 +257,7 @@ caller may read and write.
 | `tasks.not_a_task` | 404 | the object is not a task |
 | `tasks.unsupported_rrule` | 422 | the rule has parts the module does not support (`params`: `part`, `reason`) |
 | `tasks.no_room` | 422 | there is no room the next occurrence of a series may be created in (`advance`; completing leaves it pending) |
+| `tasks.parent_not_writable` | 422 | the next occurrence cannot be hung under the parent task, which the identity may read but not write (`advance`; completing leaves it pending; `params`: `parent`) |
 | `tasks.series_needs_create` | 422 | starting or adopting a series without the unconditional right to create tasks (`params`: `series`) |
 | `tasks.series_needs_person` | 422 | a drone account starts or adopts a series (`params`: `series`) |
 | `tasks.not_a_template` | 422 | `adoptSeries` on a task without a rule, or on an occurrence |

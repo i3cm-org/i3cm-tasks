@@ -84,14 +84,14 @@ browser code (the calendar) and its code (`ops/`, a WebAssembly component).
   ([operations.md](docs/developer/operations.md#complete)).
 - **Series:** a rule in `recurrence` (a subset of RFC 5545) makes a task the template of a series;
   the next occurrence follows once the current one is done; `adoptSeries` hands a series to
-  another owner ([operations.md](docs/developer/operations.md#series)). The next occurrence is
-  created in a room of the completed one that the acting identity itself can use, otherwise in the
-  module room `tasks`, otherwise it stays pending
-  ([the room of the next occurrence](docs/developer/operations.md#the-room-of-the-next-occurrence)).
-  Gaps in 0.6.0, closed once the kernel can create an object "in the same rooms" and "under the same
-  parent" as another: an occurrence that lies in several rooms gets a successor in only one of
-  them; and if the acting identity cannot read the parent task of an occurrence, the successor is
-  created without that parent.
+  another owner ([operations.md](docs/developer/operations.md#series)). In 0.6.0 the next
+  occurrence is created in a room of the completed one that the acting identity reads and may
+  create in; otherwise in the module room `tasks` if it may create beside the completed one;
+  otherwise it stays pending. **For an ordinary worker, who reads no rooms, successors therefore
+  move to `tasks`, and they stay there in later versions;** do not assign profiles at the room
+  `tasks` while 0.6.0 is installed. A parent task the actor may read but not write leaves the
+  successor pending; one it cannot read is left out. All gaps are listed under
+  [the room of the next occurrence](docs/developer/operations.md#the-room-of-the-next-occurrence).
 - **Escalation:** every hour overdue tasks and deadlines against us whose reminder date has come
   get `escalatedAt`, and their `escalateTo` targets become assignees
   ([operations.md](docs/developer/operations.md#escalate)).

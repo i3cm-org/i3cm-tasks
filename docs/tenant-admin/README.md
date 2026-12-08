@@ -172,15 +172,26 @@ date. The supported rules are listed under [supported rules](../developer/operat
   one, and an occurrence already done is followed up.
 - **Ending a series.** Empty the rule on the template or delete the template; an `UNTIL` or `COUNT` in
   the rule ends it as well.
-- **Where the next occurrence goes.** In a room of the completed occurrence that the person (or the
-  owner's generator) may create tasks in, otherwise in the module room `tasks`; the module reads no
-  rooms on its own account to decide. If there is none, completing still succeeds and the next
-  occurrence stays pending: the generator's run reports `tasks.no_room` (see
-  [the room of the next occurrence](../developer/operations.md#the-room-of-the-next-occurrence)).
-  In 0.6.0 an occurrence that lies in several rooms gets a successor in only one of them, and if the
-  person cannot read the parent task of an occurrence, the successor is created without that parent.
-  Someone with `tasks:reader` or `tasks:worker` reads every task, so the second gap does not affect
-  them.
+- **Where the next occurrence goes (0.6.0).** In a room of the completed occurrence that the person
+  (or the owner's generator) reads as a room and may create tasks in; otherwise in the module room
+  `tasks`, if they may create tasks beside the completed occurrence; otherwise the next occurrence
+  stays pending, and the generator's run reports `tasks.no_room` every hour. The module reads no
+  rooms on its own account to decide. What this means for you:
+  - People with `tasks:worker` in the root room read no rooms, so **their successors move to the
+    room `tasks`**, and later versions keep them there. To put a series back, move its current
+    occurrence into its room by hand.
+  - **Do not assign profiles at the room `tasks`** while 0.6.0 is installed: such an assignment
+    reaches every successor that moved there, also from rooms its holder does not reach otherwise.
+  - Someone who may create tasks only in one room and below, completing an occurrence in a room
+    below it, gets `rights.denied`: completing fails. Let someone with `tasks:worker` in the root
+    room complete such occurrences, or assign the person at the room of the occurrence itself.
+  - An occurrence in several rooms gets a successor in one of them.
+  - A parent task the person may read but not write leaves the successor pending
+    (`parent_not_writable`, reported every hour); one they cannot read is left out of the
+    successor. People with `tasks:reader` or `tasks:worker` read every task, so the second case
+    does not affect them.
+
+  All gaps: [the room of the next occurrence](../developer/operations.md#the-room-of-the-next-occurrence).
 
 ## What users see
 

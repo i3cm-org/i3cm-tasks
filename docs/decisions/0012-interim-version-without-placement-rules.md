@@ -28,11 +28,18 @@ loads on the kernel 0.12 is needed before then, to run the module and show it on
    a data source. No operation moves a task under another parent; a subtask is hung under its parent
    when it is created.
 6. The next occurrence of a series is placed using only what the acting identity sees: a room of the
-   completed occurrence it may create in, otherwise the module room `tasks`, otherwise it stays
-   pending. The module reads no rooms on its own account: a room the identity may not read must not
-   be revealed to it, not even by id. Accepted gaps until the kernel can create an object in the same
-   rooms and under the same parent as another: one room instead of all, and no parent where the
-   identity cannot read it.
+   completed occurrence it reads and may create in; otherwise the module room `tasks`, when the
+   identity may create a task beside the completed occurrence; otherwise it stays pending. The
+   module reads no rooms on its own account: a room the identity may not read must not be revealed
+   to it, not even by id. Before hanging the successor under a parent task, the module asks for write
+   on the parent's task part; without it the successor stays pending, and the parent is never
+   dropped for that reason. Accepted gaps until the kernel can create an object in the same rooms and
+   under the same parent as another ([0013](0013-next-occurrence-in-the-same-rooms.md)): successors of
+   identities that read no rooms move to `tasks` for good; completing fails for identities that may
+   create only in single rooms they do not read; one room instead of all; and no parent where the
+   identity cannot read it. This item replaces, for 0.6.0, the room choice in
+   [0010](0010-assignee-access-through-trays.md) (d) and
+   [0011](0011-escalation-and-series-under-rooms.md) item 4.
 7. 0.6.0 is stated as narrowing access, with two named exceptions, and as meant for test instances,
    not for tenants in which people work on their tasks with `tasks:assignee` alone.
 

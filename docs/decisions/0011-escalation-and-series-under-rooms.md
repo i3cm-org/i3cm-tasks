@@ -28,7 +28,9 @@ by a profile of another module; a frozen task cannot be changed or receive new s
 3. An escalation that no longer fits the budget is not written at all, not even part of its links: no
    half-written order. An unforeseeable refusal (a lock, a task frozen in between) ends the run with the
    error; nothing is escalated and the next run tries again.
-4. The next occurrence of a series is created in a room chosen from the rooms of the completed task
+4. *Superseded: for 0.6.0 by [0012](0012-interim-version-without-placement-rules.md) item 6, as
+   planned by [0013](0013-next-occurrence-in-the-same-rooms.md).* The next occurrence of a series is
+   created in a room chosen from the rooms of the completed task
    in which the acting identity may create tasks: tray rooms are excluded; otherwise the first
    remaining room; otherwise the module room `tasks`, if the acting identity may create there;
    otherwise there is no room, and `complete`, `onDone` and `adoptSeries` leave the next occurrence
@@ -47,6 +49,8 @@ by a profile of another module; a frozen task cannot be changed or receive new s
   hooks.
 - **Creating the next occurrence in any room of the completed task:** in a tray room it would keep an
   ordinary placement there, and the former assignee would keep access after the assignment ends.
+  *(The reasoning stands; how the rooms are chosen is superseded by
+  [0013](0013-next-occurrence-in-the-same-rooms.md).)*
 - **Blocking or limiting freezing instead of skipping:** not chosen; forbidding freezing or limiting it
   by a hook to completed tasks would constrain other modules without a concrete need. A hook on freezing
   may follow once tasks are actually frozen in practice.

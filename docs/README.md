@@ -37,4 +37,4 @@ gives no access in this version
 [decision 0012](decisions/0012-interim-version-without-placement-rules.md)). The rest of the
 adaptation to kernel 0.12 (rooms and placements instead of conditional rights) is in progress:
 its module code and the type `tasks:Tray` are in the repository, but the module declaration does
-not use them yet; [architecture.md](architecture.md#planned-in-progress-kernel-012) summarises it.
+not use them yet; [architecture.md](architecture.md#planned-in-progress-the-next-version-for-kernel-012) summarises it.

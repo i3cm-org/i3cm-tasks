@@ -67,7 +67,10 @@ it in rooms derived from its data. The profiles `tasks:assignee` and `tasks:esca
   write on the parent task. Moving a task under a different parent later is not offered; it comes only
   with a concrete use case. Since hanging a task under a parent passes all rights on the parent
   (including delete, freeze, derive and history) to it, that later move would need its own checks.
-- **(d) Room of the next occurrence.** The kernel shows, for each room of an object, where the
+- **(d) Room of the next occurrence.** *Superseded: for 0.6.0 by
+  [0012](0012-interim-version-without-placement-rules.md) item 6, as planned by
+  [0013](0013-next-occurrence-in-the-same-rooms.md). The module no longer chooses a room from the
+  origin of placements.* The kernel shows, for each room of an object, where the
   placement comes from: an ordinary placement, a placement rule, or the whole the object is part of.
   The module chooses from this: tray rooms are excluded; then the first remaining room of the completed
   task; otherwise the module room `tasks`, if the acting identity may create there; otherwise there is

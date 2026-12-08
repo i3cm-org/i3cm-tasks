@@ -151,6 +151,13 @@ result and error). For module generators the kernel keeps a notice for the tenan
   with the operation `adoptSeries`, which replaces the generator by one in their identity (see
   [../tenant-admin/](../tenant-admin/README.md#series)).
 - `schedule:escalate` rests: check that `tasks:system` is active, then resume it.
+- A series run that ends every hour with `tasks.no_room` or `tasks.parent_not_writable` (0.6.0): the
+  owner of the series may not create the next occurrence in a room of the completed one, nor in
+  the module room `tasks`, or may not write its parent task. The run repeats every hour until the
+  rights change; the module does not stop the generator, because a silent stop would be worse.
+  Remedy: someone with rights in the room of the occurrence (or on the parent task) takes the series
+  over with `adoptSeries`, or completes the occurrence (see
+  [the room of the next occurrence](../developer/operations.md#the-room-of-the-next-occurrence)).
 
 The module writes no log lines of its own. Answers of runs (for example the ids a run of `escalate`
 escalated) appear in the generator's run log.
