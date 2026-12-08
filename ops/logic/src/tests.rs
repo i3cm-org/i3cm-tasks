@@ -4723,6 +4723,8 @@ fn set_parent_leaves_frozen_tasks_alone() {
         put_task(&k, "p", "r1", json!({}));
         k.apply_rules();
         k.freeze(frozen);
+        // freezing the old whole `a` freezes its part `t` with it, which is found first
+        let found = if frozen == "a" { "t" } else { frozen };
         let e = err(set_parent_as(&k, "worker", "t", json!("p")));
         assert_eq!(
             (
@@ -4730,7 +4732,7 @@ fn set_parent_leaves_frozen_tasks_alone() {
                 e["status"].clone(),
                 e["params"]["id"].clone()
             ),
-            (json!("tasks.frozen"), json!(409), json!(frozen))
+            (json!("tasks.frozen"), json!(409), json!(found))
         );
         assert_eq!(k.refs("t", "parent"), json!(["a"]));
     }
