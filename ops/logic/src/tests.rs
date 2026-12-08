@@ -181,6 +181,8 @@ struct Kernel {
     freeze_after_query: RefCell<Option<String>>,
     /// An object frozen by someone else right after the module first reads it.
     freeze_after_get: RefCell<Option<String>>,
+    /// Failed runs in a row per generator id; a generator with three rests, as the kernel's.
+    failures: RefCell<HashMap<String, u32>>,
 }
 
 struct As<'a> {
@@ -289,6 +291,35 @@ impl Kernel {
             .filter(|(_, o)| o["references"]["series"] == json!([template]))
             .map(|(id, _)| id.clone())
             .collect()
+    }
+
+    /// One scheduled run of the series generator of `template`, as the kernel's scheduler makes
+    /// it: in the identity of its owner; a success resets the count of failed runs, an error adds
+    /// one, and after three in a row the generator rests. `None` when there is no generator or it
+    /// rests.
+    fn run_generator(&self, template: &str) -> Option<Result<Value, String>> {
+        let (id, who) = {
+            let gens = self.generators.borrow();
+            let g = gens.iter().find(|g| g.1 == generator_name(template))?;
+            (g.0.clone(), g.2)
+        };
+        if self.resting(&id) {
+            return None;
+        }
+        let out = self.request(who, "advance", &json!({ "series": template }));
+        let mut failures = self.failures.borrow_mut();
+        match &out {
+            Ok(_) => {
+                failures.remove(&id);
+            }
+            Err(_) => *failures.entry(id).or_default() += 1,
+        }
+        Some(out)
+    }
+
+    /// Whether the generator `id` rests after three failed runs in a row.
+    fn resting(&self, id: &str) -> bool {
+        self.failures.borrow().get(id).copied().unwrap_or(0) >= 3
     }
 
     fn generators_of(&self, template: &str) -> Vec<(String, &'static str)> {
@@ -1560,7 +1591,9 @@ impl Host for As<'_> {
                 Ok(json!({ "id": id }))
             }
             "remove" => {
-                gens.retain(|g| g.0 != request["id"].as_str().unwrap());
+                let id = request["id"].as_str().unwrap();
+                self.k.failures.borrow_mut().remove(id);
+                gens.retain(|g| g.0 != id);
                 Ok(json!({}))
             }
             other => panic!("unexpected generator action {other}"),
@@ -3100,12 +3133,46 @@ fn without_any_right_to_create_the_successor_stays_pending_every_hour() {
         r,
         json!({ "id": "t1", "changed": true, "next": null, "pending": true })
     );
-    for _ in 0..2 {
-        let e = err(k.request("worker", "advance", &json!({ "series": "t1" })));
-        assert_eq!(e["error_id"], "tasks.no_room");
-        assert_eq!(e["status"], 422);
+    // the generator's runs succeed with the reason; it never comes to rest
+    for _ in 0..5 {
+        let r = k.run_generator("t1").unwrap().unwrap();
+        assert_eq!(
+            r,
+            json!({ "series": "t1", "changed": false, "next": null, "pending": true, "reason": "no_room" })
+        );
     }
+    let (id, _) = k.generators_of("t1")[0].clone();
+    assert!(!k.resting(&id));
     assert!(k.occurrences("t1").is_empty());
+    // once the owner may create again, the next run creates the successor
+    k.assign("worker", "worker", ROOT);
+    assert_eq!(k.run_generator("t1").unwrap().unwrap()["next"], "new-1");
+}
+
+#[test]
+fn a_generator_that_fails_three_times_rests_until_someone_adopts_the_series() {
+    // w7 owns a series in a room below the one it may create in: every run is refused by the
+    // kernel (rights.denied), so after three runs the generator rests
+    let k = world();
+    k.add_room("r1a", "r1a", Some("r1"));
+    k.add_task("t1", "r1a", json!({ "subject": "Daily", "status": "done", "recurrence": "FREQ=DAILY", "due": "2026-11-02T09:00:00Z" }), json!({}));
+    k.assign("w7", "worker", "r1");
+    k.request("w7", "onSeriesStart", &json!({ "id": "t1" }))
+        .unwrap();
+    for _ in 0..3 {
+        assert_eq!(err_id(k.run_generator("t1").unwrap()), "rights.denied");
+    }
+    let (id, _) = k.generators_of("t1")[0].clone();
+    assert!(k.resting(&id));
+    assert!(k.run_generator("t1").is_none());
+    // a worker who may write the template and create tasks adopts it: a new, active generator
+    // in its identity, and the series goes on
+    let r = k
+        .request("worker", "adoptSeries", &json!({ "id": "t1" }))
+        .unwrap();
+    assert_eq!(r["next"], "new-1");
+    assert_eq!(k.generators_of("t1")[0].1, "worker");
+    assert!(!k.resting(&k.generators_of("t1")[0].0));
 }
 
 #[test]
@@ -3171,9 +3238,11 @@ fn a_parent_the_actor_may_not_write_leaves_the_successor_pending() {
         r,
         json!({ "id": "t1", "changed": true, "next": null, "pending": true, "reason": "parent_not_writable" })
     );
-    let e = err(k.request("w8", "advance", &json!({ "series": "t1" })));
-    assert_eq!(e["error_id"], "tasks.parent_not_writable");
-    assert_eq!(e["status"], 422);
+    let r = k.run_generator("t1").unwrap().unwrap();
+    assert_eq!(
+        r,
+        json!({ "series": "t1", "changed": false, "next": null, "pending": true, "reason": "parent_not_writable" })
+    );
     assert!(k.occurrences("t1").is_empty());
     // no order tried to create the successor
     assert!(
