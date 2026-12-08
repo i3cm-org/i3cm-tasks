@@ -17,6 +17,7 @@ how the module is built is in [../architecture.md](../architecture.md).
 | errors and notices | [What an operator sees](#what-an-operator-sees) |
 | backups | [Backups](#backups) |
 | the interim version 0.6.0 | [Interim version 0.6.0](#interim-version-060) |
+| checking 0.6.0 on a test instance | [Testing on a server](#testing-on-a-server) |
 | kernel 0.12 | [Planned](#planned-in-progress) |
 
 ## Package and versions
@@ -83,6 +84,43 @@ module sync creates `tasks-trays` also in tenants where the module is already ac
 - **Where it fits:** test instances. It is not suitable for tenants in which people work on their
   tasks with `tasks:assignee` alone.
 - It declares no lifecycle hooks: installing it migrates no data.
+
+## Testing on a server
+
+0.6.0 is checked by the CI against the kernel's catalog only; whether it loads and behaves on the
+kernel 0.12.0 is shown on a test instance. Install it once in a new tenant and once over a tenant
+that ran 0.5, then check:
+
+- **Loading:** the module loads without `module.conditions_unsupported`; the room `tasks-trays`
+  exists in both tenants; the tenant records version 0.6.0; `complete`, `advance` and `escalate`
+  run. Calling `setParent` is refused as an unknown operation.
+- **Access:** an account with only `tasks:assignee` (assigned without a room) does not read a task
+  assigned to it, and "My tasks" is empty; an account with `tasks:reader` and `tasks:assignee`
+  reads the task but cannot write it; a worker reads and writes it; nobody reads or writes more
+  than under 0.5. A worker's `place`, `remove` or `move` on a task is refused.
+- **Exceptions:** an assignment of `tasks:assignee` at a room X made under 0.5 gives every task in
+  X (also unassigned ones) until it is ended, then none. A task created directly in `tasks-trays`
+  is reached by every holder of `tasks:assignee` without a room.
+- **By hand:** a room X with a task placed in it and `tasks:assignee` assigned at X lets the account
+  read and write that task and no task outside X.
+- **Subtasks:** a worker who writes a parent creates a subtask under it in one order; with only read
+  on the parent the order fails; hanging an existing task under a parent in other rooms needs
+  `place` there and fails for a worker.
+- **Series:** a successor is created in the room of the completed occurrence for someone who reads
+  that room, and in `tasks` for an ordinary worker who reads no rooms; an occurrence in two rooms
+  gets one successor (in the room the actor reads and may create in); without any right to create,
+  completing leaves it pending and `advance` reports `tasks.no_room` every hour; a task created in
+  `tasks-trays` gets its successor in `tasks`, never in `tasks-trays`; someone who may create only
+  in a room and below fails to complete an occurrence in a room below it (`rights.denied`); a
+  readable but unwritable parent leaves the successor pending with `parent_not_writable`, an
+  unreadable one is left out; a parent whose foreign part the actor may not write, but whose task
+  part it may, still takes the successor.
+- **Escalation:** overdue tasks are escalated; one the carrier may not write is skipped with the
+  reason; a frozen one is neither escalated nor named; an unforeseen refusal ends the run with the
+  error and `params.task`; a run of 100 overdue tasks stays within the kernel's 10 s.
+- **Frozen series:** a frozen template or a frozen parent ends the series with `seriesEnded` and
+  `frozen` and removes the generator; a frozen done occurrence gets its successor once, without
+  `advancedAt`.
 
 ## The module's account: `tasks:system`
 

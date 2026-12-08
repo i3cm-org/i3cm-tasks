@@ -1,5 +1,11 @@
 # i3cm-tasks
 
+**Version 0.6.0 is an interim version for the kernel 0.12: it loads there, but assigning a task or
+naming an escalation target gives nobody access to it yet.** People who work on their tasks only
+through `tasks:assignee` or `tasks:escalation` lose that access until the next version. 0.6.0 is
+meant for test instances and demonstrations, not for tenants whose people work that way; see
+[Version 0.6.0](#version-060-what-it-does-not-do-yet) and the [CHANGELOG](CHANGELOG.md).
+
 Due to limitations in my Claude plan, work on the next milestone is paused: this repo contains the current implementation plus the spec and decisions for the next milestone; its implementation will be delivered soon.
 
 **i3cm brings agentic work to systems of record.** AI agents are fast, flexible and productive. Business software has to be traceable, true to its data and reliable. i3cm joins the two. Every change is a transaction and creates a new version, nothing is overwritten, and every state can be traced and restored. That makes it safe to let agents work directly on the data a business depends on. The same base scales from one person's knowledge store to replacing an ERP.
@@ -32,6 +38,37 @@ tasks.
 This repository holds the declarative part of the module (types, views, texts), its
 browser code (the calendar) and its code (`ops/`, a WebAssembly component).
 
+## Version 0.6.0: what it does not do yet
+
+The kernel 0.12 refuses rights with conditions, on which the access of assignees and escalation
+targets rested. 0.6.0 drops the conditions but does not yet keep the rooms through which assigning a
+task will give access ([decision 0012](docs/decisions/0012-interim-version-without-placement-rules.md)).
+
+| Who | 0.5 | 0.6.0 | Next version (planned) |
+|---|---|---|---|
+| Account with `tasks:assignee`, without `reader` or `worker` | reads and writes the tasks assigned to it | **no access** through the profile | reads and writes what is assigned to it, with its subtasks |
+| Account with `tasks:assignee` **and** `tasks:reader` | reads all tasks, writes those assigned to it | reads all, **writes none** | reads all, writes those assigned to it |
+| Escalation target with `tasks:escalation`, without `reader` | reads what would be escalated to it | **no access** through the profile | reads it; writes it once escalated |
+| Account with `tasks:reader` or `tasks:worker` | all tasks | unchanged, except that workers no longer place or remove tasks | unchanged |
+
+**Two exceptions, where rights grow:**
+
+1. An assignment of `tasks:assignee` or `tasks:escalation` made under 0.5 **at a room** (not in the
+   root room) now gives every task in that room and below it, not only those assigned. **Before
+   installing 0.6.0, list the assignments (`GET /v1/assignments`) and end such ones.**
+2. On the kernel 0.12 the rights on a task reach its subtasks, also in rooms where the person has no
+   rights.
+
+**Giving access by hand:** a tenant administrator creates a room, places the tasks in it and assigns
+`tasks:assignee` to the person at that room (`POST /v1/assignments` with `room`). Giving
+`tasks:reader` or `tasks:worker` instead opens all tasks.
+
+**Subtasks** are hung under their parent in the order that creates them (a `link` of `parent`, which
+needs write on the parent); there is no operation to move a task under another parent or into
+another room.
+
+Details for tenant administrators: [Interim version 0.6.0](docs/tenant-admin/README.md#interim-version-060).
+
 ## Layout
 
 - `i3cm/module.ts` — module manifest
@@ -54,7 +91,7 @@ browser code (the calendar) and its code (`ops/`, a WebAssembly component).
 
 | For | Start here |
 |---|---|
-| Everyone | [docs/README.md](docs/README.md): where to start; [docs/architecture.md](docs/architecture.md): parts of the module and how they meet the kernel; [docs/decisions/](docs/decisions/README.md): why |
+| Everyone | [CHANGELOG.md](CHANGELOG.md): what changed per version; [docs/README.md](docs/README.md): where to start; [docs/architecture.md](docs/architecture.md): parts of the module and how they meet the kernel; [docs/decisions/](docs/decisions/README.md): why |
 | Operators | [docs/operator/](docs/operator/README.md) |
 | Tenant administrators | [docs/tenant-admin/](docs/tenant-admin/README.md) |
 | Module developers and integrators | [docs/developer/types.md](docs/developer/types.md) (types, filters), [operations.md](docs/developer/operations.md) (operations, hooks, schedule, errors), [ui.md](docs/developer/ui.md) (views, templates, calendar, texts, UI tests) |
