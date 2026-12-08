@@ -6,8 +6,8 @@
 //! Every series has one generator of the module, named `series:<template>`, that runs `advance`
 //! hourly in the identity of whoever started or adopted the series. `advance` creates the next
 //! occurrence once the current one is done, with that person's rights. Completing a task creates it
-//! at once when the person completing it owns the generator, may create tasks without a condition
-//! and the task carries no deadline; otherwise the generator follows. A series without a generator
+//! at once when the person completing it owns the generator, may create a task beside it and the
+//! task carries no deadline; otherwise the generator follows. A series without a generator
 //! waits until someone adopts it (`adopt_series`).
 
 pub mod rrule;
@@ -77,8 +77,8 @@ pub trait Host {
     /// May the identity do `art` on the object now?
     fn may(&self, id: &str, art: &str) -> Result<bool, String>;
     /// May the identity create an object of type `t` now: in the room `target`, or, for an
-    /// object `target` the type cannot be attached to, in that object's room? `false` when the
-    /// kernel cannot tell, or when the right depends on a condition.
+    /// object `target` the type cannot be attached to, in one of that object's rooms? `false`
+    /// when the kernel cannot tell.
     fn may_create(&self, target: &str, t: &str) -> bool;
     /// The account the handle acts as.
     fn me(&self) -> String;
@@ -300,36 +300,73 @@ fn needs_next(view: &Value) -> bool {
         .is_some_and(|t| text(t, "status") == Some("done") && text(t, "advancedAt").is_none())
 }
 
+/// A series whose template, or the parent task of whose current occurrence, is frozen ends: the
+/// template's `current` cannot move any more, and a frozen whole takes no new parts. The generator
+/// is removed, and a current occurrence that is done, not yet advanced and not frozen itself gets
+/// `advancedAt` (the series ended with it). Answers `{next: null, seriesEnded: true, frozen: true}`,
+/// or nothing when neither is frozen. A parent the identity cannot read is not seen.
+fn frozen_end(host: &dyn Host, s: &Series) -> Result<Option<Value>, String> {
+    let mut frozen = is_frozen(&s.tview);
+    if !frozen {
+        for p in end_of(host, &s.cview, &s.current, "parent")? {
+            if is_frozen(&host.get(&p)?) {
+                frozen = true;
+                break;
+            }
+        }
+    }
+    if !frozen {
+        return Ok(None);
+    }
+    if needs_next(&s.cview) && !is_frozen(&s.cview) {
+        host.order(&json!({
+            "ops": [{ "op": "update", "id": s.current, "types": { TASK: { "advancedAt": stamp(host.now()) } } }],
+            "expectVersions": { s.current.clone(): s.cview["_version"].clone() },
+        }))?;
+    }
+    remove_generator(host, &s.template)?;
+    Ok(Some(
+        json!({ "next": null, "seriesEnded": true, "frozen": true }),
+    ))
+}
+
 /// Creates the next occurrence after the current one, in the handle's identity and in the room
 /// `next_room` picks, in one order that also moves `current` and marks the current one
 /// `advancedAt`. Fails with `version.changed` if
 /// the template or the current occurrence changed since they were read. When the rule is used up
 /// (`COUNT`, `UNTIL`) only the mark is written and the generator removed (`seriesEnded`).
 fn create_next(host: &dyn Host, s: &Series) -> Result<Value, String> {
+    if let Some(ended) = frozen_end(host, s)? {
+        return Ok(ended);
+    }
     let now = host.now();
     let task = task_of(&s.cview, &s.current)?;
-    let mark =
-        json!({ "op": "update", "id": s.current, "types": { TASK: { "advancedAt": stamp(now) } } });
+    // a frozen occurrence takes no mark; that it was advanced shows in `current` of the template
+    let mark = (!is_frozen(&s.cview)).then(
+        || json!({ "op": "update", "id": s.current, "types": { TASK: { "advancedAt": stamp(now) } } }),
+    );
     let mut expect = Map::new();
     expect.insert(s.template.clone(), s.tview["_version"].clone());
     expect.insert(s.current.clone(), s.cview["_version"].clone());
     // At the end of a series only the current occurrence is written, so from the second
     // occurrence on the template's version is not checked there; a rule changed meanwhile is read
     // again by the next run of a new generator once someone sets it.
-    let ended = |ops: Vec<Value>| -> Result<Value, String> {
-        host.order(&json!({ "ops": ops, "expectVersions": expect.clone() }))?;
+    let ended = |mark: Option<Value>| -> Result<Value, String> {
+        if let Some(mark) = mark {
+            host.order(&json!({ "ops": [mark], "expectVersions": expect.clone() }))?;
+        }
         remove_generator(host, &s.template)?;
         Ok(json!({ "next": null, "seriesEnded": true }))
     };
     if let Some(count) = s.rule.count {
         let existing = 1 + all_ends(host, &s.template, "occurrences")?.len();
         if existing >= count as usize {
-            return ended(vec![mark]);
+            return ended(mark);
         }
     }
     let due = time(task.get("due"));
     let Some(next_due) = s.rule.next_after(due.unwrap_or(now)) else {
-        return ended(vec![mark]);
+        return ended(mark);
     };
     let mut create = json!({ "op": "create", "ref": "next", "types": next_occurrence(task, part(&s.cview, DEADLINE), due, next_due) });
     // a doubt about the room is marked, so that completing a task can leave the successor pending
@@ -369,7 +406,7 @@ fn create_next(host: &dyn Host, s: &Series) -> Result<Value, String> {
         ops.push(json!({ "op": "unlink", "id": s.current, "end": "currentOf" }));
     }
     ops.push(json!({ "op": "link", "reference": "tasks:Task.current", "from": s.template, "to": "next" }));
-    ops.push(mark);
+    ops.extend(mark);
     let created = host.order(&json!({ "ops": ops, "expectVersions": expect }))?;
     let next = created["next"].as_str().ok_or_else(|| {
         error_with(
@@ -1152,6 +1189,9 @@ pub fn advance(host: &dyn Host, params: &Value) -> Result<Value, String> {
         remove_generator(host, template)?;
         return Ok(json!({ "series": template, "changed": false, "seriesEnded": true }));
     };
+    if let Some(ended) = frozen_end(host, &s)? {
+        return Ok(merge(json!({ "series": template, "changed": true }), ended));
+    }
     if !needs_next(&s.cview) {
         return Ok(json!({ "series": template, "changed": false }));
     }
@@ -1166,7 +1206,8 @@ pub fn advance(host: &dyn Host, params: &Value) -> Result<Value, String> {
 /// create tasks. A series from before `current` existed gets it set to its latest occurrence. An
 /// occurrence already done gets its successor at once, unless it carries a deadline (then the
 /// generator follows). Answers `{series, generator, replaced, current}` and, with a successor,
-/// what `create_next` answers.
+/// what `create_next` answers. A series whose template or current parent is frozen is ended
+/// instead (`{series, next: null, seriesEnded: true, frozen: true}`, see `frozen_end`).
 pub fn adopt_series(host: &dyn Host, params: &Value) -> Result<Value, String> {
     let id = params["id"].as_str().ok_or_else(|| {
         error(
@@ -1204,6 +1245,12 @@ pub fn adopt_series(host: &dyn Host, params: &Value) -> Result<Value, String> {
     if !host.may_create(id, TASK) {
         return Err(needs_create(id));
     }
+    // a series that cannot go on is ended instead of adopted
+    if let Some(s) = load_series(host, id)?
+        && let Some(ended) = frozen_end(host, &s)?
+    {
+        return Ok(merge(json!({ "series": id }), ended));
+    }
     let mut current = first_end(&view, "current");
     if current.is_none() {
         current = latest_occurrence(host, id)?;
@@ -1238,9 +1285,10 @@ fn latest_occurrence(host: &dyn Host, template: &str) -> Result<Option<String>, 
 }
 
 /// Deadlines against us whose reminder date has come (or, without one, whose due date passed).
-pub const ESCALATE_DEADLINES: &str = "direction = 'against_us' and status != 'done' and escalatedAt.empty() and (reminderAt <= now() or (reminderAt.empty() and due < now()))";
+pub const ESCALATE_DEADLINES: &str = "direction = 'against_us' and status != 'done' and escalatedAt.empty() and (reminderAt <= now() or (reminderAt.empty() and due < now())) and _frozen = false";
 /// Overdue tasks; those with a deadline facet are left to `ESCALATE_DEADLINES`.
-pub const ESCALATE_TASKS: &str = "due < now() and status != 'done' and escalatedAt.empty()";
+pub const ESCALATE_TASKS: &str =
+    "due < now() and status != 'done' and escalatedAt.empty() and _frozen = false";
 
 /// Why a task cannot be escalated now, as far as can be told before writing: gone since the query,
 /// frozen, or not writable for the handle's identity. Locks are not shown in the view nor in `may`,

@@ -1,4 +1,5 @@
-// Copy of wit/module.wit from i3cm-org/i3cm-base at tag v0.11.3 (i3cm:module@0.7.0).
+// i3cm:module@0.7.0. Below this header, byte for byte: wit/compat/module-0.7.0.wit of
+// i3cm-org/i3cm-base at tag v0.12.0 (first copied from wit/module.wit at tag v0.11.3).
 // Replace it with the kernel's file of the tag a release builds against.
 
 package i3cm:module@0.7.0;

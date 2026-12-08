@@ -60,7 +60,7 @@ impl Host for Kernel<'_> {
         self.conn().may(id, art)
     }
 
-    /// A right under a condition, or an error, counts as no: the series generator follows.
+    /// An error counts as no: the series generator follows.
     fn may_create(&self, target: &str, t: &str) -> bool {
         self.conn()
             .may(target, &format!("create@{t}"))

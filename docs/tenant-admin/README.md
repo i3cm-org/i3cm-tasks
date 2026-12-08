@@ -128,7 +128,8 @@ empty and that is
 
 Deadlines for us are never escalated. Escalating sets `escalatedAt` and adds the task's escalation
 targets (`escalateTo`) to its assignees, so the task shows under their "My tasks"; a task without
-targets is only marked. A task is escalated once; emptying `escalatedAt` arms it again.
+targets is only marked. A task is escalated once; emptying `escalatedAt` arms it again. A frozen task
+is never escalated and not reported, however overdue it is.
 
 To set this up:
 
@@ -171,7 +172,9 @@ date. The supported rules are listed under [supported rules](../developer/operat
   `POST /v1/modules/tasks/ops/adoptSeries` with `{"id": "<template>"}`. Their generator replaces the old
   one, and an occurrence already done is followed up.
 - **Ending a series.** Empty the rule on the template or delete the template; an `UNTIL` or `COUNT` in
-  the rule ends it as well.
+  the rule ends it as well. Freezing the template, or the parent task of the current occurrence,
+  ends it too: the generator is removed, and completing says `"frozen": true`
+  ([frozen series](../developer/operations.md#frozen-series)).
 - **Where the next occurrence goes (0.6.0).** In a room of the completed occurrence that the person
   (or the owner's generator) reads as a room and may create tasks in; otherwise in the module room
   `tasks`, if they may create tasks beside the completed occurrence; otherwise the next occurrence
