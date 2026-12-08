@@ -177,6 +177,8 @@ struct Kernel {
     /// Rooms are read as the earlier test kernel read them: by whoever holds an assignment at or
     /// above them. Only for the tests of the dormant `setParent`, which was written for that.
     rooms_from_above: std::cell::Cell<bool>,
+    /// An object frozen by someone else right after a query found it, before the module reads it.
+    freeze_after_query: RefCell<Option<String>>,
 }
 
 struct As<'a> {
@@ -1369,7 +1371,9 @@ impl Host for As<'_> {
                 HELD_FILTER => has(o, "assignees") || has(o, "escalateTo"),
                 _ => {
                     let task = part(o, TASK).cloned().unwrap_or_default();
-                    task.get("status") != Some(&json!("done"))
+                    // `_frozen = false` leaves frozen objects out
+                    (!wh.contains("_frozen = false") || o["frozen"] != json!(true))
+                        && task.get("status") != Some(&json!("done"))
                         && task.get("escalatedAt").is_none()
                         && task.get("eligible") == Some(&json!(true))
                         && (t != DEADLINE
@@ -1395,6 +1399,12 @@ impl Host for As<'_> {
             c.sort_by(|a, b| a.0.cmp(&b.0));
             c
         };
+        // frozen by someone else after the query that found it, before the module reads it
+        let late = self.k.freeze_after_query.borrow().clone();
+        if let Some(id) = late.filter(|id| candidates.iter().any(|(c, _)| c == id)) {
+            *self.k.freeze_after_query.borrow_mut() = None;
+            self.k.freeze(&id);
+        }
         let mut hits: Vec<Value> = vec![];
         for (id, raw) in candidates {
             let view = if self.k.objects.borrow().contains_key(&id) {
@@ -2039,6 +2049,127 @@ fn count_ends_the_series_and_removes_the_generator() {
     assert_eq!(k.occurrences("t1").len(), 1);
 }
 
+// ---------- frozen series ----------
+
+#[test]
+fn a_frozen_template_ends_the_series_on_advance() {
+    // the template is the current occurrence and frozen: nothing is created or marked
+    let k = started();
+    k.who("worker")
+        .order(&json!([{ "op": "update", "id": "t1", "types": { TASK: { "status": "done" } } }]))
+        .unwrap();
+    k.freeze("t1");
+    let r = advance(&k.who("owner"), &json!({ "series": "t1" })).unwrap();
+    assert_eq!(
+        r,
+        json!({ "series": "t1", "changed": true, "next": null, "seriesEnded": true, "frozen": true })
+    );
+    assert!(k.generators_of("t1").is_empty());
+    assert!(k.occurrences("t1").is_empty());
+    assert_eq!(k.attr("t1", "advancedAt"), Value::Null);
+    // an open occurrence under a frozen template ends it as well
+    let k = started();
+    k.freeze("t1");
+    assert_eq!(
+        advance(&k.who("owner"), &json!({ "series": "t1" })).unwrap()["frozen"],
+        true
+    );
+    assert!(k.generators_of("t1").is_empty());
+}
+
+#[test]
+fn a_done_occurrence_not_frozen_is_marked_when_its_template_is_frozen() {
+    let k = started();
+    let first = complete(&k.who("owner"), &json!({ "id": "t1" })).unwrap();
+    let occ = first["next"].as_str().unwrap().to_string();
+    k.who("worker")
+        .order(&json!([{ "op": "update", "id": occ, "types": { TASK: { "status": "done" } } }]))
+        .unwrap();
+    k.freeze("t1");
+    let r = advance(&k.who("owner"), &json!({ "series": "t1" })).unwrap();
+    assert_eq!(r["seriesEnded"], true);
+    assert_eq!(r["frozen"], true);
+    assert_eq!(k.attr(&occ, "advancedAt"), "2026-11-27T15:00:00Z");
+    assert!(k.generators_of("t1").is_empty());
+    assert_eq!(k.occurrences("t1"), vec![occ]);
+}
+
+#[test]
+fn a_frozen_occurrence_gets_a_successor_without_a_mark() {
+    let k = started();
+    let first = complete(&k.who("owner"), &json!({ "id": "t1" })).unwrap();
+    let occ = first["next"].as_str().unwrap().to_string();
+    k.who("worker")
+        .order(&json!([{ "op": "update", "id": occ, "types": { TASK: { "status": "done" } } }]))
+        .unwrap();
+    k.freeze(&occ);
+    let r = advance(&k.who("owner"), &json!({ "series": "t1" })).unwrap();
+    let next = r["next"].as_str().unwrap().to_string();
+    assert_eq!(k.refs("t1", "current"), json!([next]));
+    assert_eq!(k.attr(&occ, "advancedAt"), Value::Null);
+    // the second run finds the new current occurrence open and does nothing
+    let again = advance(&k.who("owner"), &json!({ "series": "t1" })).unwrap();
+    assert_eq!(again, json!({ "series": "t1", "changed": false }));
+    assert_eq!(k.occurrences("t1").len(), 2);
+}
+
+#[test]
+fn a_frozen_parent_ends_the_series() {
+    // the template is not frozen; the done current occurrence hangs under a frozen whole
+    let k = started();
+    k.who("worker")
+        .order(&json!([{ "op": "update", "id": "t1", "types": { TASK: { "status": "done" } } }]))
+        .unwrap();
+    k.freeze("proj");
+    k.freeze("t1");
+    let r = advance(&k.who("owner"), &json!({ "series": "t1" })).unwrap();
+    assert_eq!(r["seriesEnded"], true);
+    assert_eq!(r["frozen"], true);
+    assert!(k.occurrences("t1").is_empty());
+    assert!(k.generators_of("t1").is_empty());
+    assert_eq!(k.attr("t1", "advancedAt"), Value::Null);
+}
+
+#[test]
+fn a_frozen_parent_ends_the_series_on_completing_and_adopting() {
+    // the owner completes: the series ends at once and says so
+    let k = started();
+    k.freeze("proj");
+    let r = complete(&k.who("owner"), &json!({ "id": "t1" })).unwrap();
+    assert_eq!(r["seriesEnded"], true);
+    assert_eq!(r["frozen"], true);
+    assert_eq!(k.attr("t1", "advancedAt"), "2026-11-27T15:00:00Z");
+    assert!(k.generators_of("t1").is_empty());
+    // adopting a series with a frozen template ends it instead of starting a generator
+    let k = started();
+    k.freeze("t1");
+    let r = adopt_series(&k.who("worker"), &json!({ "id": "t1" })).unwrap();
+    assert_eq!(
+        r,
+        json!({ "series": "t1", "next": null, "seriesEnded": true, "frozen": true })
+    );
+    assert!(k.generators_of("t1").is_empty());
+}
+
+#[test]
+fn count_ends_a_series_without_marking_a_frozen_occurrence() {
+    let mut k = Kernel::with(vec![task_view(
+        "t1",
+        json!({ "status": "open", "recurrence": "FREQ=WEEKLY;COUNT=2", "due": "2026-11-02T09:00:00Z" }),
+    )]);
+    k.creators = ["worker"].into();
+    on_series_start(&k.who("worker"), &json!({ "id": "t1" })).unwrap();
+    complete(&k.who("worker"), &json!({ "id": "t1" })).unwrap();
+    k.who("worker")
+        .order(&json!([{ "op": "update", "id": "new-1", "types": { TASK: { "status": "done" } } }]))
+        .unwrap();
+    k.freeze("new-1");
+    let r = advance(&k.who("worker"), &json!({ "series": "t1" })).unwrap();
+    assert_eq!(r["seriesEnded"], true);
+    assert_eq!(k.attr("new-1", "advancedAt"), Value::Null);
+    assert!(k.generators_of("t1").is_empty());
+}
+
 #[test]
 fn until_ends_the_series() {
     let mut k = Kernel::with(vec![task_view(
@@ -2368,9 +2499,25 @@ fn three_overdue() -> Kernel {
 
 #[test]
 fn escalation_skips_a_frozen_or_unwritable_task() {
-    // the middle one frozen
+    // the middle one frozen: no candidate, not named
     let k = three_overdue();
     k.freeze("b");
+    let r = k.atomic(|| escalate(&k.who("system"))).unwrap();
+    assert_eq!(
+        r,
+        json!({ "escalated": ["a", "c"], "skipped": [], "truncated": false })
+    );
+    assert!(
+        k.query_log
+            .borrow()
+            .iter()
+            .all(|(_, wh, _)| wh.ends_with(" and _frozen = false"))
+    );
+    assert_eq!(k.attr("b", "escalatedAt"), Value::Null);
+
+    // frozen between the query and the order: skipped with the reason
+    let k = three_overdue();
+    *k.freeze_after_query.borrow_mut() = Some("b".into());
     let r = k.atomic(|| escalate(&k.who("system"))).unwrap();
     assert_eq!(
         r,
@@ -2392,8 +2539,8 @@ fn escalation_skips_a_frozen_or_unwritable_task() {
 }
 
 #[test]
-fn a_frozen_overdue_deadline_is_skipped() {
-    // found through ESCALATE_DEADLINES
+fn a_frozen_overdue_deadline_is_no_candidate() {
+    // ESCALATE_DEADLINES leaves it out; it is neither escalated nor named
     let k = Kernel::with(vec![
         deadline_task("d1", "against_us", true, json!({ "escalateTo": ["boss"] })),
         other("boss"),
@@ -2402,7 +2549,7 @@ fn a_frozen_overdue_deadline_is_skipped() {
     let r = k.atomic(|| escalate(&k.who("system"))).unwrap();
     assert_eq!(
         r,
-        json!({ "escalated": [], "skipped": [{ "id": "d1", "reason": "frozen" }], "truncated": false })
+        json!({ "escalated": [], "skipped": [], "truncated": false })
     );
     assert_eq!(k.writes(), 0);
 }

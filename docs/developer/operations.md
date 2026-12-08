@@ -53,12 +53,14 @@ Answers and errors are JSON. Errors of the module carry `error_id`, `status`, `d
 | `"next": "<id>", "due": "<date>"` | the next occurrence was created at once |
 | `"next": null, "pending": true` | the generator creates it at its next hourly run |
 | `"next": null, "seriesEnded": true` | `COUNT` or `UNTIL` is used up; the generator was removed |
+| `"next": null, "seriesEnded": true, "frozen": true` | the template or the parent of the occurrence is frozen; the generator was removed ([frozen series](#frozen-series)) |
+| `"next": null, "pending": true, "reason": "parent_not_writable"` | the parent task may be read but not written; the generator reports it every hour |
 | `"next": null, "seriesNeedsAdoption": true, "series": "<template>"` | the series has no generator; someone must adopt it |
 
 **Series step** (shared with `onDone`): for the template of the task's series (its `series`, or
 the task itself if it carries a rule), if the task is the current occurrence, is done and has no
 `advancedAt`, the next occurrence is created at once only when the identity owns the series
-generator, may create a `tasks:Task` there without a condition (`may create@tasks:Task`), and the
+generator, may create a `tasks:Task` beside it (`may create@tasks:Task`), and the
 task has no deadline facet. Whether a new object may carry `tasks:Deadline` cannot be asked before
 it exists, and a failed write would abort the completion too, so such occurrences are left to the
 generator.
@@ -90,7 +92,7 @@ When a task enters `@seriesRoot` (a rule was set). An occurrence (it has `series
 is a template that already has its generator. Otherwise:
 
 - the rule must parse (`tasks.unsupported_rrule`);
-- the identity must be allowed to create tasks without a condition (`tasks.series_needs_create`);
+- the identity must be allowed to create a task beside the template (`tasks.series_needs_create`);
 - the kernel creates a generator `{"name": "series:<template>", "rrule": "FREQ=HOURLY",
   "target": {"op": "tasks:advance", "params": {"series": "<template>"}}}` in the identity of the
   order, who becomes the series owner; a drone account cannot own one
@@ -131,7 +133,7 @@ series owner.
 | it is a template (has a rule, no `series`) | `tasks.not_a_template` (422; `params`: `id`, `series`; on an occurrence the hint says to adopt its template, whose id is in `series`) |
 | the rule parses | `tasks.unsupported_rrule` (422) |
 | caller may write the template | `tasks.adopt_needs_write` (404) |
-| caller may create tasks without a condition | `tasks.series_needs_create` (422) |
+| caller may create a task beside the template | `tasks.series_needs_create` (422) |
 | caller is not a drone account | `tasks.series_needs_person` (422) |
 
 Effect: a template without `current` (series from before `current` existed) gets it set to the
@@ -139,6 +141,22 @@ occurrence with the latest `due`; the existing generator, if any, is removed and
 in the caller's identity; a current occurrence already done gets its successor at once (unless it
 carries a deadline). Answer `{"series", "generator", "replaced", "current"}`, plus `next` and
 `due` (or `seriesEnded`) when a successor was created.
+
+### Frozen series
+
+A frozen object cannot be changed any more. For series that means:
+
+- **The template is frozen:** its `current` cannot move, so the series ends. `advance`, completing
+  by the owner and `adoptSeries` remove the generator and answer `"next": null, "seriesEnded":
+  true, "frozen": true`; `adoptSeries` creates no generator then. A current occurrence that is done
+  and not frozen itself gets `advancedAt` (the series ended with it).
+- **The parent task of the current occurrence is frozen:** a frozen whole takes no new parts, and a
+  successor without the parent is not created. The series ends the same way.
+- **Only the completed occurrence is frozen:** the successor is created as usual, but the frozen
+  occurrence gets no `advancedAt`; that it was advanced shows in `current` of the template. At the
+  end of a rule (`COUNT`, `UNTIL`) only the generator is removed.
+- The module does not see a parent task the identity cannot read (see the gaps below); such a
+  parent cannot end the series.
 
 ### Creating the next occurrence
 
@@ -236,17 +254,27 @@ UTC. Any other part is refused with `tasks.unsupported_rrule`.
 ## `escalate`
 
 Schedule, `FREQ=HOURLY`, as the module's carrier `tasks:system` (no parameters). Candidates, in
-this order, at most 200 per run (`ESCALATE_BUDGET`):
+this order:
 
 1. `tasks:Deadline` where `direction = 'against_us' and status != 'done' and escalatedAt.empty()
-   and (reminderAt <= now() or (reminderAt.empty() and due < now()))`;
-2. `tasks:Task` where `due < now() and status != 'done' and escalatedAt.empty()`, skipping tasks
-   with a deadline facet (deadlines for us are therefore never escalated).
+   and (reminderAt <= now() or (reminderAt.empty() and due < now())) and _frozen = false`;
+2. `tasks:Task` where `due < now() and status != 'done' and escalatedAt.empty() and _frozen =
+   false`, skipping tasks with a deadline facet (deadlines for us are therefore never escalated).
 
-For each candidate, one order sets `escalatedAt` and links every `escalateTo` carrier that is not
-yet an assignee to `assignees`. A task without targets is only marked. Answer
-`{"escalated": [ids]}`. The rest of the candidates follow in the next run. Emptying `escalatedAt`
-arms a task again.
+For each candidate, the run sets `escalatedAt` and links every `escalateTo` carrier that is not yet
+an assignee to `assignees`. A task without targets is only marked. Emptying `escalatedAt` arms a
+task again. A run is one order and writes up to a cost budget (a task costs its link and the
+placements it would cause); it looks at no more than 2,000 candidates. The rest follows in the next
+runs.
+
+**Frozen tasks are no candidates:** a frozen overdue task or deadline is neither escalated nor named
+in the answer, in any run. What can be told before writing is skipped and named instead: a task gone
+since the query (`gone`), one frozen between the query and the order (`frozen`), one the identity
+may not write (`not_writable`), one too large for any run (`oversized`). Any other refusal ends the
+run with the kernel's error and `params.task`; nothing is escalated then.
+
+Answer `{"escalated": [ids], "skipped": [{"id", "reason"}], "truncated": true | false}`;
+`truncated` is true when the run stopped at the candidate limit.
 
 The carrier needs read and write on tasks (from `worker`) and read on `base:Carrier` (to link
 assignees). Called directly, `escalate` runs in the caller's identity and escalates only what the
@@ -261,7 +289,7 @@ caller may read and write.
 | `tasks.unsupported_rrule` | 422 | the rule has parts the module does not support (`params`: `part`, `reason`) |
 | `tasks.no_room` | 422 | there is no room the next occurrence of a series may be created in (`advance`; completing leaves it pending) |
 | `tasks.parent_not_writable` | 422 | the next occurrence cannot be hung under the parent task, which the identity may read but not write (`advance`; completing leaves it pending; `params`: `parent`) |
-| `tasks.series_needs_create` | 422 | starting or adopting a series without the unconditional right to create tasks (`params`: `series`) |
+| `tasks.series_needs_create` | 422 | starting or adopting a series without the right to create a task beside the template (`params`: `series`) |
 | `tasks.series_needs_person` | 422 | a drone account starts or adopts a series (`params`: `series`) |
 | `tasks.not_a_template` | 422 | `adoptSeries` on a task without a rule, or on an occurrence |
 | `tasks.adopt_needs_write` | 404 | `adoptSeries` without write on the template |

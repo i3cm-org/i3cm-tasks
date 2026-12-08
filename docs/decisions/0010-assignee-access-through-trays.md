@@ -57,7 +57,10 @@ it in rooms derived from its data. The profiles `tasks:assignee` and `tasks:esca
   people, groups, and also agent and service accounts — read and write on it and its subtasks by
   assigning it. They only pass on rights they hold themselves. Only the module's own account places
   objects in rooms, so room changes stay rare. A restriction will be added only for a concrete use case.
-- **(b) Frozen tasks.** Escalation and series skip frozen tasks and report them. If the parent of a
+- **(b) Frozen tasks.** Escalation and series skip frozen tasks and report them. *(Refined in
+  [0011](0011-escalation-and-series-under-rooms.md) item 2: escalation leaves frozen tasks out of its
+  candidates without naming them, so they are not reported every hour; only a task frozen during a
+  run is named.)* If the parent of a
   series' occurrences, or the template itself, is frozen, the series ends and this is reported. No new
   parts are added to a frozen whole. A hook on freezing may follow once tasks are actually frozen in
   practice.

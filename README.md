@@ -96,6 +96,30 @@ browser code (the calendar) and its code (`ops/`, a WebAssembly component).
   get `escalatedAt`, and their `escalateTo` targets become assignees
   ([operations.md](docs/developer/operations.md#escalate)).
 
+## Frozen tasks
+
+An object frozen in the kernel cannot be changed any more. The module works around frozen tasks
+instead of failing on them:
+
+- **Escalation leaves frozen tasks out.** A frozen overdue task or deadline is never escalated, and
+  it is not named in the result of a run, so it would not show up there every hour. Only a task
+  frozen between the query and the order of a run appears under `skipped` with the reason `frozen`.
+- **A series ends when its template, or the parent task of its current occurrence, is frozen.** The
+  generator is removed and the answer says `"seriesEnded": true, "frozen": true`, when completing
+  and in the run of the generator. A done occurrence that is not frozen gets `advancedAt`.
+- **A frozen completed occurrence** still gets its successor; it is only not marked `advancedAt`.
+- **When the next occurrence stays pending** (`"pending": true`): the owner may not create it, there
+  is no room for it (`tasks.no_room`), or the parent task may be read but not written (`"reason":
+  "parent_not_writable"`). The generator reports it every hour until the rights change or someone
+  adopts the series.
+- **Known gap until the kernel can create an object under the same parent as another:** if the
+  acting identity cannot read the parent task of an occurrence, the module does not see it; the
+  successor is created without that parent, and a frozen parent of that kind does not end the
+  series.
+
+Details: [frozen series](docs/developer/operations.md#frozen-series) and
+[`escalate`](docs/developer/operations.md#escalate).
+
 ## License
 
 Apache-2.0, see [LICENSE](LICENSE).

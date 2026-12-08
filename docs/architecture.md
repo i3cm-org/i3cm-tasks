@@ -162,6 +162,11 @@ Kernel 0.12 refuses rights with conditions and introduces rooms with placements.
   the identity may read but not write leaves it pending. The module reads nothing on its own account
   for this. The gaps of this rule are listed under
   [the room of the next occurrence](developer/operations.md#the-room-of-the-next-occurrence).
+- Escalation counts a cost budget per run, looks at no more than 2,000 candidates and reports what it
+  skipped (`skipped`) or left for later (`truncated`). Its filters leave frozen tasks out
+  (`_frozen = false`), so they are neither escalated nor named.
+- A series ends, and says so (`"frozen": true`), when its template or the parent task of its current
+  occurrence is frozen; a frozen completed occurrence gets its successor without `advancedAt`.
 - The code for trays, migration and repair and the type `tasks:Tray` are in the repository, but no
   operation or hook of them is declared or dispatched, so none of it runs.
 
@@ -180,10 +185,9 @@ Decided in [0010](decisions/0010-assignee-access-through-trays.md),
   upgrade that only attaches the trays of existing holders, and a daily repair schedule. After the
   upgrade hooks the kernel recomputes the placements in the background, in batches; in normal
   operation an order that would move too many placements is reported as oversized.
-- Escalation counts a cost budget per run instead of a fixed number, with provisional limits, skips
-  tasks it may not write or that are frozen and reports them as `skipped` or `truncated`. A series
-  whose template or parent is frozen ends and reports this. The template stays the first real task of
-  the series.
+- Escalation and series keep the handling of frozen tasks and the cost budget of 0.6.0; the budget
+  then also counts the placements an escalation causes in the trays of its targets. The template
+  stays the first real task of the series.
 - The next occurrence is created by the kernel "in the same rooms" and "under the same parent" as the
   completed one, checked with the rights of the acting identity, without the module reading or naming
   rooms or the parent; if the completed one lies in no ordinary room any more, in `tasks`. Where that
