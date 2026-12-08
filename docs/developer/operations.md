@@ -177,7 +177,7 @@ no room on its own account and calls no data source.
 3. Otherwise the module room `tasks`, named in the order, when asked beside the occurrence
    `may(<occurrence>, "create@tasks:Task")` says yes. The room itself is not asked about: the kernel
    answers that question only for rooms the identity may read as rooms, and an ordinary worker with
-   rights in the root room reads none. Whoever may create tasks in the root room may create them in
+   rights in the root room reads only the root room itself. Whoever may create tasks in the root room may create them in
    `tasks`.
 4. Otherwise `tasks.no_room` (422): `complete`, `onDone` and `adoptSeries` succeed and leave the next
    occurrence pending (`"next": null, "pending": true`); `advance` answers with the error, which the
@@ -193,7 +193,9 @@ with `"next": null, "pending": true, "reason": "parent_not_writable"`, and `adva
 same parent" as another (planned):
 
 1. **The successor leaves the room of the occurrence** and is created in `tasks` for everyone who
-   reads none of its rooms, which includes the ordinary worker with rights in the root room. Whoever
+   reads none of its rooms, which includes the ordinary worker with rights in the root room when
+   the occurrence lies in another room (occurrences directly in the root room keep their successor
+   there). Whoever
    has rights only at the room of the occurrence does not see the successor; rights in the root room
    still reach it. **This drift is permanent:** later versions create a successor where its
    predecessor lies, so a series advanced in 0.6.0 stays in `tasks` until a tenant administrator
@@ -202,8 +204,9 @@ same parent" as another (planned):
    not reach otherwise. Do not assign profiles at the room `tasks` while 0.6.0 is installed.
 2. **Completing can fail:** someone who may create tasks only in single rooms and does not read the
    room of the occurrence (for example a room below the one they are assigned at) is told yes beside
-   the occurrence, but may not create in `tasks`; the kernel refuses the order with `rights.denied`,
-   and completing fails with it (`advance` every hour).
+   the occurrence, but may not create in `tasks`; the kernel refuses the order with `rights.denied`.
+   For the owner of the series this makes completing fail (also a status change through `onDone`);
+   for others the next occurrence stays pending, and `advance` fails every hour.
 3. **One room instead of all:** an occurrence that lies in several rooms gets a successor in one.
 4. **Step 1 may choose a room the occurrence has only through its parent task;** the successor then
    gets its own placement there instead of in the occurrence's own room.

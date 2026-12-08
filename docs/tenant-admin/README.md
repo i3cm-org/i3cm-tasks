@@ -183,7 +183,8 @@ date. The supported rules are listed under [supported rules](../developer/operat
   - **Do not assign profiles at the room `tasks`** while 0.6.0 is installed: such an assignment
     reaches every successor that moved there, also from rooms its holder does not reach otherwise.
   - Someone who may create tasks only in one room and below, completing an occurrence in a room
-    below it, gets `rights.denied`: completing fails. Let someone with `tasks:worker` in the root
+    below it, gets `rights.denied`: for the owner of the series completing fails, for others the next
+    occurrence stays pending. Let someone with `tasks:worker` in the root
     room complete such occurrences, or assign the person at the room of the occurrence itself.
   - An occurrence in several rooms gets a successor in one of them.
   - A parent task the person may read but not write leaves the successor pending

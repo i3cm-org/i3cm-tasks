@@ -35,8 +35,8 @@ loads on the kernel 0.12 is needed before then, to run the module and show it on
    on the parent's task part; without it the successor stays pending, and the parent is never
    dropped for that reason. Accepted gaps until the kernel can create an object in the same rooms and
    under the same parent as another ([0013](0013-next-occurrence-in-the-same-rooms.md)): successors of
-   identities that read no rooms move to `tasks` for good; completing fails for identities that may
-   create only in single rooms they do not read; one room instead of all; and no parent where the
+   identities that read no rooms move to `tasks` for good; completing can fail for identities that
+   may create only in single rooms they do not read; one room instead of all; and no parent where the
    identity cannot read it. This item replaces, for 0.6.0, the room choice in
    [0010](0010-assignee-access-through-trays.md) (d) and
    [0011](0011-escalation-and-series-under-rooms.md) item 4.
