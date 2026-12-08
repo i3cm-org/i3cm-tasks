@@ -166,11 +166,18 @@ date. The supported rules are listed under [supported rules](../developer/operat
 - **With whose rights it runs.** Each series has a generator of the module (`series:<template id>`) that
   runs hourly in the owner's identity, with the owner's rights at the time. Assignees complete
   occurrences as usual; the next one is created by the owner's generator.
-- **When the owner leaves.** If the owner is deactivated or deleted, or loses the right to create
-  tasks, the generator rests, and you see a notice under `GET /v1/generators/notices`. Resuming it does
-  not help. Let someone who may write the template and create tasks take the series over:
-  `POST /v1/modules/tasks/ops/adoptSeries` with `{"id": "<template>"}`. Their generator replaces the old
-  one, and an occurrence already done is followed up.
+- **When the owner leaves.** If the owner is deactivated or deleted, the generator rests at once;
+  resuming it does not help. Let someone who may write the template and create tasks take the
+  series over: `POST /v1/modules/tasks/ops/adoptSeries` with `{"id": "<template>"}`. Their generator
+  replaces the old one, and an occurrence already done is followed up. If the owner only lacks a
+  right (no room for the successor, a parent they may not write), the generator does not rest: its
+  runs answer `"pending": true` with the reason, and the series goes on once the right is there or
+  someone who has it adopts the series.
+- **When a generator fails.** A run the module cannot foresee failing (for example `rights.denied`
+  for someone who may create only in single rooms) counts as a failure; after three in a row the
+  kernel rests the generator and shows a notice under `GET /v1/generators/notices`. Remove the
+  cause, then resume it with `POST /v1/generators/{id}/resume` (missed runs are not made up), or let
+  someone adopt the series.
 - **Ending a series.** Empty the rule on the template or delete the template; an `UNTIL` or `COUNT` in
   the rule ends it as well. Freezing the template, or the parent task of the current occurrence,
   ends it too: the generator is removed, and completing says `"frozen": true`
@@ -178,8 +185,9 @@ date. The supported rules are listed under [supported rules](../developer/operat
 - **Where the next occurrence goes (0.6.0).** In a room of the completed occurrence that the person
   (or the owner's generator) reads as a room and may create tasks in; otherwise in the module room
   `tasks`, if they may create tasks beside the completed occurrence; otherwise the next occurrence
-  stays pending, and the generator's run reports `tasks.no_room` every hour. The module reads no
-  rooms on its own account to decide. What this means for you:
+  stays pending: the generator's runs answer `"pending": true, "reason": "no_room"` without failing,
+  and the first run after the rights fit creates it. The module reads no rooms on its own account
+  to decide. What this means for you:
   - People with `tasks:worker` in the root room read no rooms, so **their successors move to the
     room `tasks`**, and later versions keep them there. To put a series back, move its current
     occurrence into its room by hand.
@@ -191,7 +199,8 @@ date. The supported rules are listed under [supported rules](../developer/operat
     room complete such occurrences, or assign the person at the room of the occurrence itself.
   - An occurrence in several rooms gets a successor in one of them.
   - A parent task the person may read but not write leaves the successor pending
-    (`parent_not_writable`, reported every hour); one they cannot read is left out of the
+    (`parent_not_writable`, in the answer of every run of the generator, which stays active); one
+    they cannot read is left out of the
     successor. People with `tasks:reader` or `tasks:worker` read every task, so the second case
     does not affect them.
 

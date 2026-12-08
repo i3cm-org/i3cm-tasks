@@ -51,10 +51,10 @@ Answers and errors are JSON. Errors of the module carry `error_id`, `status`, `d
 |---|---|
 | `"next": null` | no series, or the task is not the current occurrence, or it was advanced already |
 | `"next": "<id>", "due": "<date>"` | the next occurrence was created at once |
-| `"next": null, "pending": true` | the generator creates it at its next hourly run |
+| `"next": null, "pending": true` | the generator creates it at its next hourly run, or once the rights fit |
 | `"next": null, "seriesEnded": true` | `COUNT` or `UNTIL` is used up; the generator was removed |
 | `"next": null, "seriesEnded": true, "frozen": true` | the template or the parent of the occurrence is frozen; the generator was removed ([frozen series](#frozen-series)) |
-| `"next": null, "pending": true, "reason": "parent_not_writable"` | the parent task may be read but not written; the generator reports it every hour |
+| `"next": null, "pending": true, "reason": "parent_not_writable"` | the parent task may be read but not written; the generator stays active and creates the successor once the right is there |
 | `"next": null, "seriesNeedsAdoption": true, "series": "<template>"` | the series has no generator; someone must adopt it |
 
 **Series step** (shared with `onDone`): for the template of the task's series (its `series`, or
@@ -118,6 +118,15 @@ Run hourly by the series generator in the owner's identity, with `{"series": "<t
 - The current occurrence is not done, or already advanced: `{"series", "changed": false}`.
 - Otherwise the next occurrence is created: `{"series", "changed": true, "next", "due"}`, or
   `"next": null, "seriesEnded": true` at the end of the rule.
+- Cases the module tells before writing are a success, not an error: `{"series", "changed":
+  false, "next": null, "pending": true, "reason"}` with `reason` `no_room` or
+  `parent_not_writable`. The kernel does not count them as failed runs, so the generator stays
+  active and creates the successor at its first run after the rights fit.
+- Refusals the module cannot foresee stay errors (for example `rights.denied` from gap 2 below, a
+  lock, `version.changed`, a timeout). The kernel rests a generator after three failed runs in a
+  row, until a tenant administrator resumes it (`POST /v1/generators/{id}/resume`; missed runs are
+  not made up), and at once when its owner account is deactivated or deleted (then another account
+  takes the series over with `adoptSeries`; resuming does not help).
 
 Running it again changes nothing.
 
@@ -159,7 +168,7 @@ A frozen object cannot be changed any more. For series that means:
 - The module does not see a parent task the identity cannot read (see the gaps below); such a
   parent cannot end the series.
 - **An open current occurrence that is frozen** (under a template and parent that are not frozen)
-  can never be completed, so the series stands still: its generator runs every hour and answers
+  can never be completed, so the series stands still: its generator runs and answers
   `"changed": false`. Remove the generator by emptying the rule on the template, or let the series
   end by freezing the template.
 - **Completing by someone other than the owner** under a frozen template answers `"pending": true`
@@ -212,15 +221,15 @@ no room on its own account and calls no data source.
    answers that question only for rooms the identity may read as rooms, and an ordinary worker with
    rights in the root room reads only the root room itself. Whoever may create tasks in the root room may create them in
    `tasks`.
-4. Otherwise `tasks.no_room` (422): `complete`, `onDone` and `adoptSeries` succeed and leave the next
-   occurrence pending (`"next": null, "pending": true`); `advance` answers with the error, which the
-   generator's run log shows.
+4. Otherwise there is no room: `complete`, `onDone` and `adoptSeries` succeed and leave the next
+   occurrence pending (`"next": null, "pending": true`); `advance` succeeds with `"pending": true,
+   "reason": "no_room"`, which the generator's run log shows, and tries again at its next run.
 
 **The parent.** Before it hangs the successor under the parent task of the completed occurrence, the
 module asks `may(<parent>, "write@tasks:Task")` (write on the task part of the parent is what the
 link needs). If the answer is no, no order is tried: `complete`, `onDone` and `adoptSeries` succeed
-with `"next": null, "pending": true, "reason": "parent_not_writable"`, and `advance` answers with
-`tasks.parent_not_writable` (422). The parent is never dropped for this reason.
+with `"next": null, "pending": true, "reason": "parent_not_writable"`, and so does `advance`. The
+parent is never dropped for this reason.
 
 **Known gaps of 0.6.0**, until the kernel can create an object "in the same rooms" and "under the
 same parent" as another (planned):
@@ -239,15 +248,16 @@ same parent" as another (planned):
    room of the occurrence (for example a room below the one they are assigned at) is told yes beside
    the occurrence, but may not create in `tasks`; the kernel refuses the order with `rights.denied`.
    For the owner of the series this makes completing fail (also a status change through `onDone`);
-   for others the next occurrence stays pending, and `advance` fails every hour.
+   for others the next occurrence stays pending, and `advance` fails; after three failed runs in a
+   row the generator rests until resumed.
 3. **One room instead of all:** an occurrence that lies in several rooms gets a successor in one.
 4. **Step 1 may choose a room the occurrence has only through its parent task;** the successor then
    gets its own placement there instead of in the occurrence's own room.
 5. **Only `tasks-trays` itself is left out,** not rooms below it; this version keeps no rooms there.
 6. **A parent the identity cannot read is left out:** the kernel hides the reference, so the
    successor is created without a parent, and nothing shows it.
-7. **A parent the identity may read but not write** leaves the successor pending (above), and
-   `advance` reports it every hour.
+7. **A parent the identity may read but not write** leaves the successor pending (above); `advance`
+   reports it in its answer at every run and creates the successor once the right is there.
 
 ### Supported rules
 
@@ -286,7 +296,10 @@ runs.
 in the answer, in any run. What can be told before writing is skipped and named instead: a task gone
 since the query (`gone`), one frozen between the query and the order (`frozen`), one the identity
 may not write (`not_writable`), one too large for any run (`oversized`). Any other refusal ends the
-run with the kernel's error and `params.task`; nothing is escalated then.
+run with the kernel's error and `params.task`; nothing is escalated then. Such a failed run counts
+for the kernel: after three in a row `schedule:escalate` rests until a tenant administrator resumes
+it. On kernel 0.12.0 a lock another account holds on an overdue task is such a refusal (module code
+cannot see locks); kernel 0.12.1 is to count such conflicts no longer as failures.
 
 Answer `{"escalated": [ids], "skipped": [{"id", "reason"}], "truncated": true | false}`;
 `truncated` is true when the run stopped at the candidate limit.
@@ -302,8 +315,8 @@ caller may read and write.
 | `tasks.bad_params` | 400 | a required parameter is missing, or `complete` got more than `id` |
 | `tasks.not_a_task` | 404 | the object is not a task |
 | `tasks.unsupported_rrule` | 422 | the rule has parts the module does not support (`params`: `part`, `reason`) |
-| `tasks.no_room` | 422 | there is no room the next occurrence of a series may be created in (`advance`; completing leaves it pending) |
-| `tasks.parent_not_writable` | 422 | the next occurrence cannot be hung under the parent task, which the identity may read but not write (`advance`; completing leaves it pending; `params`: `parent`) |
+| `tasks.no_room` | 422 | there is no room the next occurrence of a series may be created in (internal: `complete`, `onDone` and `adoptSeries` turn it into `"pending": true` without a reason, `advance` into `pending` with `reason: "no_room"`) |
+| `tasks.parent_not_writable` | 422 | the next occurrence cannot be hung under the parent task, which the identity may read but not write (internal: `complete`, `onDone`, `adoptSeries` and `advance` turn it into `pending` with `reason: "parent_not_writable"`; `params`: `parent`) |
 | `tasks.series_needs_create` | 422 | starting or adopting a series without the right to create a task beside the template (`params`: `series`) |
 | `tasks.series_needs_person` | 422 | a drone account starts or adopts a series (`params`: `series`) |
 | `tasks.not_a_template` | 422 | `adoptSeries` on a task without a rule, or on an occurrence |

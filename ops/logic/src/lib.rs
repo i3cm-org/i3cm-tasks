@@ -1010,9 +1010,21 @@ fn after_done(host: &dyn Host, view: &Value, id: &str) -> Result<Value, String> 
     Ok(json!({ "next": null, "pending": true }))
 }
 
+/// The reason a successor waits, for the cases the module tells before writing: no room it may
+/// use (`no_room`) and a parent task it may read but not write (`parent_not_writable`).
+fn foreseen_reason(e: &str) -> Option<&'static str> {
+    if e.contains("\"tasks.no_room\"") {
+        Some("no_room")
+    } else if e.contains("\"tasks.parent_not_writable\"") {
+        Some("parent_not_writable")
+    } else {
+        None
+    }
+}
+
 /// Creating the next occurrence at once found no room, could not tell the rooms apart, or may not
-/// hang it under the parent task: the generator's run reports it, completing or adopting goes on
-/// (`pending`).
+/// hang it under the parent task: completing or adopting goes on (`pending`); the generator's
+/// next run tries again.
 fn or_pending(next: Result<Value, String>) -> Result<Value, String> {
     match next {
         Err(e) if e.contains("\"tasks.parent_not_writable\"") => {
@@ -1174,7 +1186,10 @@ pub fn on_series_end(host: &dyn Host, params: &Value) -> Result<Value, String> {
 }
 
 /// `advance {series}`, run hourly by the series generator in its owner's identity: creates the next
-/// occurrence once the current one is done. Running it again changes nothing.
+/// occurrence once the current one is done. Running it again changes nothing. What the module tells
+/// before writing (no room, a parent it may not write) is a success with `pending` and `reason`, so
+/// the kernel does not count it as a failed run and the generator does not come to rest; what the
+/// kernel refuses unforeseen stays an error.
 pub fn advance(host: &dyn Host, params: &Value) -> Result<Value, String> {
     let template = params["series"].as_str().ok_or_else(|| {
         error(
@@ -1195,10 +1210,17 @@ pub fn advance(host: &dyn Host, params: &Value) -> Result<Value, String> {
     if !needs_next(&s.cview) {
         return Ok(json!({ "series": template, "changed": false }));
     }
-    Ok(merge(
-        json!({ "series": template, "changed": true }),
-        create_next(host, &s)?,
-    ))
+    match create_next(host, &s) {
+        Ok(next) => Ok(merge(json!({ "series": template, "changed": true }), next)),
+        // a right that is missing is no defect of the generator: the run succeeds, the generator
+        // stays active, and the first run after the right is there creates the successor
+        Err(e) => match foreseen_reason(&e) {
+            Some(reason) => Ok(
+                json!({ "series": template, "changed": false, "next": null, "pending": true, "reason": reason }),
+            ),
+            None => Err(e),
+        },
+    }
 }
 
 /// `adoptSeries {id}`: the caller takes over the series of the template `id`. Its generator is

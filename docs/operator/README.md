@@ -17,6 +17,8 @@ how the module is built is in [../architecture.md](../architecture.md).
 | errors and notices | [What an operator sees](#what-an-operator-sees) |
 | backups | [Backups](#backups) |
 | the interim version 0.6.0 | [Interim version 0.6.0](#interim-version-060) |
+| upgrading from 0.5 | [Upgrading from 0.5 to 0.6.0](#upgrading-from-05-to-060) |
+| checking 0.6.0 on a test instance | [Testing on a server](#testing-on-a-server) |
 | kernel 0.12 | [Planned](#planned-in-progress) |
 
 ## Package and versions
@@ -33,9 +35,9 @@ how the module is built is in [../architecture.md](../architecture.md).
 - **Kernel version.** The module requires the module `base` (the kernel). The released 0.5.0 is built
   and checked against the kernel 0.11 line. 0.6.0 is made for the kernel 0.12: the CI builds it and
   checks its catalog against the kernel tag `v0.12.0`; that it loads and runs on a server is
-  verified by a server test on a test instance, not by the CI. Use the version of
-  `tasks` that the kernel image of your release bundles, or a newer `tasks` release made for the same
-  kernel line.
+  verified by a server test on a test instance, not by the CI. The kernel image 0.12.0 bundles an
+  older `tasks` that does not fit it; install the signed 0.6.0 package explicitly
+  ([Upgrading from 0.5 to 0.6.0](#upgrading-from-05-to-060)).
 - **Versions.** The latest release is 0.5.0. The repository holds 0.6.0, an interim version for the
   kernel 0.12, not released yet: it loads on the kernel 0.12, but assigning a task gives no access in
   it ([Interim version 0.6.0](#interim-version-060)). i3cm is not stable before 1.0: pin exact versions
@@ -44,8 +46,9 @@ how the module is built is in [../architecture.md](../architecture.md).
 ## Installing and upgrading
 
 **The bundled version.** At start the server copies the mandatory modules from the image into the
-modules directory when they are missing or came from an older image. A new kernel image therefore
-brings a new `tasks` without any step of yours.
+modules directory when they are missing or came from an older image. A new kernel image brings the
+`tasks` it bundles without any step of yours; check which version that is. The kernel image 0.12.0
+bundles an older `tasks` than 0.6.0, so install 0.6.0 yourself (below).
 
 **A newer version than the bundled one.** Install the signed package like any module (details in the
 kernel's [tenants-and-modules.md](https://github.com/i3cm-org/i3cm-base/blob/main/docs/operator/tenants-and-modules.md#installing-modules)):
@@ -64,7 +67,8 @@ package again.
 tenant to the installed version: the module's profiles get the rights of the new version, a missing
 module room or carrier is created, and the carrier keeps its profile. The current versions declare no
 lifecycle hooks (`activate`, `upgrade`): an upgrade migrates no data, and all tasks, deadlines and
-series stay as they are. The series generators of existing series (see below) keep running.
+series stay as they are. The series generators of existing series (see below) keep running, except
+after tasks 0.5 ran on the kernel 0.12.0: see [Upgrading from 0.5 to 0.6.0](#upgrading-from-05-to-060).
 
 ## Interim version 0.6.0
 
@@ -83,6 +87,81 @@ module sync creates `tasks-trays` also in tenants where the module is already ac
 - **Where it fits:** test instances. It is not suitable for tenants in which people work on their
   tasks with `tasks:assignee` alone.
 - It declares no lifecycle hooks: installing it migrates no data.
+
+## Upgrading from 0.5 to 0.6.0
+
+Install the signed 0.6.0 package explicitly, before or right at the first start on the kernel 0.12.0
+(`i3cm-server module install tasks-0.6.0.tar.gz`, in force after the next start). The kernel image
+0.12.0 does not bundle 0.6.0, and a 0.5 you installed by hand would be kept; either way tasks would
+not load on that kernel and its series would come to rest. If that happened, the kernel left out tasks 0.5 and every module that requires `tasks`:
+
+- `schedule:escalate` (and the schedules of those modules) was deleted; installing 0.6.0 creates it
+  anew and active, without its earlier run log. Nothing was escalated meanwhile.
+- The series generators (and other generators that call those modules) failed every hour and came
+  to rest after three failed runs.
+
+After installing 0.6.0, as tenant administrator in every tenant: list the generators
+(`GET /v1/generators`) and resume each resting one of `tasks` and of the modules that require it
+(`POST /v1/generators/{id}/resume`). Kernel 0.12.1 is to skip such runs without counting them as
+failures.
+
+## Testing on a server
+
+0.6.0 is checked by the CI only against the catalog of the kernel tag `v0.12.0`; whether it loads
+and behaves is shown on a test instance running the kernel 0.12.0, the release it is made for.
+Install the signed package explicitly, once in a new tenant and once over a tenant that ran 0.5,
+then check:
+
+- **Loading:** the module loads without `module.conditions_unsupported`; the room `tasks-trays`
+  exists in both tenants; the tenant records version 0.6.0; `complete`, `advance` and `escalate`
+  run. Calling `setParent` is refused as an unknown operation.
+- **Access:** an account with only `tasks:assignee` (assigned without a room) does not read a task
+  assigned to it, and "My tasks" is empty; an account with `tasks:reader` and `tasks:assignee`
+  reads the task but cannot write it; a worker reads and writes it; nobody reads or writes more
+  than under 0.5. A worker's `place`, `remove` or `move` on a task is refused.
+- **Exceptions:** an assignment of `tasks:assignee` at a room X made under 0.5 gives every task in
+  X (also unassigned ones) until it is ended, then none. A task created directly in `tasks-trays`
+  is reached by every holder of `tasks:assignee` without a room.
+- **By hand:** a room X with a task placed in it and `tasks:assignee` assigned at X lets the account
+  read and write that task and no task outside X.
+- **Subtasks:** a worker who writes a parent creates a subtask under it in one order; with only read
+  on the parent the order fails; hanging an existing task under a parent in other rooms needs
+  `place` there and fails for a worker.
+- **Series:** a successor is created in the room of the completed occurrence for someone who reads
+  that room, and in `tasks` for an ordinary worker who reads no rooms; an occurrence in two rooms
+  gets one successor (in the room the actor reads and may create in); without any right to create,
+  completing leaves it pending and every run of `advance` succeeds with `"pending": true, "reason":
+  "no_room"` while the generator stays active, and creates the successor once the right is given;
+  a task created in
+  `tasks-trays` gets its successor in `tasks`, never in `tasks-trays`; someone who may create only
+  in a room and below fails to complete an occurrence in a room below it (`rights.denied`); a
+  readable but unwritable parent leaves the successor pending with `parent_not_writable`, an
+  unreadable one is left out; a parent whose foreign part the actor may not write, but whose task
+  part it may, still takes the successor.
+- **Escalation:** overdue tasks are escalated; one the carrier may not write is skipped with the
+  reason; a frozen one is neither escalated nor named; an unforeseen refusal ends the run with the
+  error and `params.task`; a run of 100 overdue tasks stays within the kernel's 10 s.
+- **Frozen series:** a frozen template or a frozen parent ends the series with `seriesEnded` and
+  `frozen` and removes the generator; a frozen done occurrence gets its successor once, without
+  `advancedAt`.
+- **Frozen open occurrence:** an open current occurrence that is frozen (template and parent not
+  frozen) cannot be completed; its generator runs without effect. Under a frozen template, someone
+  other than the owner who completes gets `"pending": true`, and the generator's next run ends the
+  series. Freezing a parent freezes the occurrence with it. A parent frozen while the owner
+  completes makes completing fail once with `object.frozen`; the next run of `advance` ends the
+  series.
+- **Resting and resuming:** five runs of a series without a room for the successor succeed with
+  `pending` and keep the generator active; once the right is given, the next run creates the
+  successor. Three runs refused by the kernel (an owner who may create only in a room above the
+  occurrence's) rest the generator, and no fourth run happens until it is resumed. A lock held by
+  another account on an overdue task for three runs rests `schedule:escalate` on kernel 0.12.0;
+  after the lock is released, nothing is escalated until `POST /v1/generators/{id}/resume`, then all
+  is. A resting series generator is replaced by an active one when someone who may write the
+  template and create tasks adopts the series.
+- **Upgrade from 0.5:** on a server that ran kernel 0.12.0 with tasks 0.5 for more than three hours,
+  `GET /v1/generators` shows no `schedule:escalate` and the series generators resting; after
+  installing 0.6.0, `schedule:escalate` is new and active, the series generators rest until resumed
+  and then advance again. Generators of modules that require `tasks` show the same.
 
 ## The module's account: `tasks:system`
 
@@ -144,20 +223,25 @@ result and error). For module generators the kernel keeps a notice for the tenan
 (`GET /v1/generators/notices`); after three failures in a row the generator rests until it is resumed
 (`POST /v1/generators/{id}/resume`). Typical causes:
 
-- `version.changed` in a series run: the template or task changed during the run; the next run tries
-  again. Nothing to do.
-- A series generator rests because its owner was deactivated, deleted or lost the right to create
-  tasks: resuming does not help. Someone with the right to write the template takes the series over
-  with the operation `adoptSeries`, which replaces the generator by one in their identity (see
+- `version.changed` in a series run: the template or task changed during the run. It counts as a
+  failure (the kernel does not repeat it); the next run usually succeeds and resets the count.
+- A series generator rests at once because its owner was deactivated or deleted: resuming does not
+  help. Someone with the right to write the template takes the series over with the operation
+  `adoptSeries`, which replaces the generator by an active one in their identity (see
   [../tenant-admin/](../tenant-admin/README.md#series)).
-- `schedule:escalate` rests: check that `tasks:system` is active, then resume it.
-- A series run that ends every hour with `tasks.no_room` or `tasks.parent_not_writable` (0.6.0): the
-  owner of the series may not create the next occurrence in a room of the completed one, nor in
-  the module room `tasks`, or may not write its parent task. The run repeats every hour until the
-  rights change; the module does not stop the generator, because a silent stop would be worse.
-  Remedy: someone with rights in the room of the occurrence (or on the parent task) takes the series
-  over with `adoptSeries`, or completes the occurrence (see
+- A series run that cannot create the successor for a foreseeable reason (0.6.0: no room the owner
+  may use, or a parent task the owner may not write) is **no failure**: it answers `"pending":
+  true` with `"reason": "no_room"` or `"parent_not_writable"`, the generator stays active, and the
+  first run after the rights fit creates the successor. Remedy: give the owner the right, or let
+  someone who has it adopt the series (see
   [the room of the next occurrence](../developer/operations.md#the-room-of-the-next-occurrence)).
+- A series run refused by the kernel in a way the module cannot foresee (for example
+  `rights.denied` for an owner who may create only in single rooms) fails; after three failures in
+  a row the generator rests. Remove the cause, then resume it, or let someone adopt the series.
+- `schedule:escalate` rests: check that `tasks:system` is active, then resume it. On kernel 0.12.0 a
+  run fails as a whole while someone holds a lock on an overdue task, so a lock held for three
+  hours rests the escalation of the whole tenant until it is resumed. Kernel 0.12.1 is to count
+  such conflicts no longer as failures.
 
 The module writes no log lines of its own. Answers of runs (for example the ids a run of `escalate`
 escalated) appear in the generator's run log.
@@ -174,22 +258,25 @@ of each series generator catches up on what is due.
 ## Planned (in progress)
 
 The following is decided for the next version of the module for the kernel 0.12 and is **not** part
-of the current releases or of 0.6.0:
+of 0.6.0:
 
 - Access for assignees and escalation targets through rooms the module keeps per account or group
-  (module room `tasks-trays`), instead of rights with conditions, which the kernel 0.12 no longer
-  accepts in packages. Anyone who may write a task can grant access to it by assigning, limited to the
-  rights they hold. See decision [0010](../decisions/0010-assignee-access-through-trays.md).
+  in the module room `tasks-trays` (trays), filled by placement rules of the kernel. Anyone who may
+  write a task can grant access to it by assigning, limited to the rights they hold. See decision
+  [0010](../decisions/0010-assignee-access-through-trays.md).
 - On upgrade, the module's migration only attaches the trays of existing accounts and groups. The
   kernel then recomputes the placements of existing tasks in the background, in batches, after the
   upgrade hooks; until it has finished, the new access does not yet reach every existing task. In
-  normal operation an order that would move too many placements is reported as oversized.
+  normal operation an order that would move too many placements is reported as oversized, and the
+  escalation budget also counts the placements an escalation causes in trays.
 - A daily repair schedule run as `tasks:system` removes tray rooms of accounts and groups that no
   longer exist and tray rooms left empty. Deleting an account or group that holds trays ends its tray
   links and is not blocked by them.
-- Escalation and series change: a cost budget per run with skipped and truncated results, frozen tasks
-  skipped and reported, series ending when their template or parent is frozen, and a room choice for
-  the next occurrence ([0011](../decisions/0011-escalation-and-series-under-rooms.md)).
+- The next occurrence of a series is created by the kernel in the same ordinary rooms and under the
+  same parent as the completed one, without the module choosing a room
+  ([0013](../decisions/0013-next-occurrence-in-the-same-rooms.md)).
+- A series that waits for a successor is marked on its template, with the reason, and listed in a
+  view of waiting series.
 
 That version will require the kernel 0.12 (declared through `requires`) and will be described here
 when it is released.
