@@ -1,21 +1,29 @@
 import type { ProfileDef, OperationDef, HookDef, ScheduleDef, CarrierDef, FilterDef } from "@i3cm/lib";
 
 /** Mandatory module: delivered with the base and active in every tenant from its creation. */
-export const module = { name: "tasks", requires: ["base"], mandatory: true };
-export const rooms: string[] = ["tasks"];
+export const module = { name: "tasks", requires: ["base"], mandatory: true, version: "0.6.0" };
+/** `tasks`: the module's room for tasks. `tasks-trays`: reserved for the rooms the module will keep
+ *  per assignee and escalation target; this version places nothing there. */
+export const rooms: string[] = ["tasks", "tasks-trays"];
+/** The module's colour: it starts at entry 1 of the colour set the modules share. */
+export const color = { start: 1 };
+/**
+ * Profiles carry no conditions and no minus rights (the kernel refuses both). Rights at `root` cover
+ * every room. Workers neither place nor remove tasks: rooms are not moved by hand.
+ */
 export const profiles: ProfileDef[] = [
   { name: "reader", rights: [
     { sign: "+", art: ["read"], types: ["tasks:Task", "tasks:Deadline"], room: "root" } ] },
-  { name: "worker", includes: ["tasks:reader"], selfService: "Workers assign tasks and name escalation targets; that is their job.", rights: [
-    { sign: "+", art: ["write", "create", "delete"], types: ["tasks:Task", "tasks:Deadline"], room: "root" },
-    { sign: "+", art: ["place", "remove"], types: ["tasks:Task", "tasks:Deadline"], room: "root" } ] },
-  { name: "assignee", selfService: "Assignees may hand a task on to others; they cannot reach tasks they are not assigned to.", rights: [
-    { sign: "+", art: ["read", "write"], types: ["tasks:Task", "tasks:Deadline"], room: "root", when: "assignees = %me" } ] },
-  /** Escalation targets see the tasks that would be escalated to them. */
+  { name: "worker", includes: ["tasks:reader"], rights: [
+    { sign: "+", art: ["write", "create", "delete"], types: ["tasks:Task", "tasks:Deadline"], room: "root" } ] },
+  /** Acts at tray rooms once the module keeps them; gives nothing before. */
+  { name: "assignee", rights: [
+    { sign: "+", art: ["read", "write"], types: ["tasks:Task", "tasks:Deadline"], room: "tasks-trays" } ] },
+  /** Acts at tray rooms once the module keeps them; gives nothing before. */
   { name: "escalation", rights: [
-    { sign: "+", art: ["read"], types: ["tasks:Task", "tasks:Deadline"], room: "root", when: "escalateTo = %me" } ] },
+    { sign: "+", art: ["read"], types: ["tasks:Task", "tasks:Deadline"], room: "tasks-trays" } ] },
   /** Only for the module's account: what the worker may, and reading carriers to escalate to them. */
-  { name: "system", includes: ["tasks:worker"], selfService: "The module's account adds escalation targets to the assignees of overdue tasks.", rights: [
+  { name: "system", includes: ["tasks:worker"], rights: [
     { sign: "+", art: ["read"], types: ["base:Carrier"], room: "root" } ] },
 ];
 /** The module's own account: escalates. */
@@ -35,14 +43,9 @@ export const filters: Record<string, FilterDef> = {
  * deadlines against us whose reminder date has come and adds `escalateTo` to the assignees.
  */
 export const operations: OperationDef[] = [
-  { name: "complete" },
-  { name: "onDone" },
-  { name: "advance" },
-  { name: "adoptSeries" },
-  { name: "onSeriesStart" },
-  { name: "onSeriesEnd" },
-  { name: "checkRule" },
-  { name: "escalate" },
+  { name: "complete" }, { name: "advance" }, { name: "adoptSeries" },
+  { name: "onDone", hookOnly: true },
+  { name: "onSeriesStart" }, { name: "onSeriesEnd" }, { name: "checkRule" }, { name: "escalate" },
 ];
 /** `checkRule` runs once at the end of every order that creates or updates a task. */
 export const hooks: HookDef[] = [

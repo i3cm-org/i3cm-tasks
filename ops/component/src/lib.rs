@@ -82,10 +82,6 @@ impl Host for Kernel<'_> {
         Ok(Box::new(Kernel::Carrier(self.conn().impersonate(name)?)))
     }
 
-    fn call_data(&self, op: &str, params: &Value) -> Result<Value, String> {
-        parse(self.conn().call_data(op, &params.to_string()))
-    }
-
     fn module_rooms(&self) -> Result<Value, String> {
         parse(self.conn().rooms())
     }
@@ -108,11 +104,6 @@ impl Guest for Tasks {
             "onSeriesStart" => tasks_logic::on_series_start(&host, &params),
             "onSeriesEnd" => tasks_logic::on_series_end(&host, &params),
             "checkRule" => tasks_logic::check_rule(&host, &params),
-            "trayRooms" => tasks_logic::tray_rooms(&host, &params),
-            "ensureTray" => tasks_logic::ensure_tray_hook(&host, &params),
-            "migrate" => tasks_logic::migrate(&host, &params),
-            "repairTrays" => tasks_logic::repair_trays(&host),
-            "setParent" => tasks_logic::set_parent(&host, &params),
             other => Err(tasks_logic::error_with(
                 "tasks.unknown_operation",
                 404,

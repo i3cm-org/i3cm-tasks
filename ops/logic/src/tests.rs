@@ -10,9 +10,11 @@
 //! `place` only with read, frozen objects and locks, assignments created as `base:Assignment` in an
 //! order, and (when switched on) the module's link hooks run after each link. Queries know the
 //! module's named filter `held` and refuse filters that follow a reference; `room-children`,
-//! `detach` and `delete` work as the module uses them. Operations
-//! run as declared in the module: only those that name the carrier may impersonate it, a hook-only
-//! operation runs only as a hook, and a data source only reads.
+//! `detach` and `delete` work as the module uses them. Views list in
+//! `rooms` only the rooms the identity may read as rooms and name the first of them as `room`;
+//! `may` with `create@…` at a room it may not read says no. Operations run as declared in the
+//! module: only those that name the carrier may impersonate it, and a hook-only operation runs
+//! only as a hook.
 
 use super::*;
 use std::cell::RefCell;
@@ -37,87 +39,68 @@ struct Ctx {
     op: &'static str,
     hook_only: bool,
     impersonates: bool,
-    data_source: bool,
 }
 
-const OPS: [Ctx; 13] = [
+const OPS: [Ctx; 12] = [
     Ctx {
         op: "complete",
         hook_only: false,
         impersonates: false,
-        data_source: false,
     },
     Ctx {
         op: "advance",
         hook_only: false,
         impersonates: false,
-        data_source: false,
     },
     Ctx {
         op: "adoptSeries",
         hook_only: false,
         impersonates: false,
-        data_source: false,
     },
     Ctx {
         op: "onDone",
         hook_only: true,
         impersonates: false,
-        data_source: false,
     },
     Ctx {
         op: "onSeriesStart",
         hook_only: false,
         impersonates: false,
-        data_source: false,
     },
     Ctx {
         op: "onSeriesEnd",
         hook_only: false,
         impersonates: false,
-        data_source: false,
     },
     Ctx {
         op: "checkRule",
         hook_only: false,
         impersonates: false,
-        data_source: false,
     },
     Ctx {
         op: "escalate",
         hook_only: false,
         impersonates: false,
-        data_source: false,
-    },
-    Ctx {
-        op: "trayRooms",
-        hook_only: false,
-        impersonates: true,
-        data_source: true,
     },
     Ctx {
         op: "ensureTray",
         hook_only: true,
         impersonates: true,
-        data_source: false,
     },
     Ctx {
         op: "migrate",
         hook_only: true,
         impersonates: false,
-        data_source: false,
     },
     Ctx {
         op: "repairTrays",
         hook_only: false,
         impersonates: false,
-        data_source: false,
     },
     Ctx {
         op: "setParent",
         hook_only: false,
         impersonates: true,
-        data_source: false,
     },
 ];
 
@@ -149,8 +132,6 @@ struct Kernel {
     generators: RefCell<Vec<(String, String, &'static str, Value)>>,
     /// (identity, ops) of every order.
     log: RefCell<Vec<(&'static str, Value)>>,
-    /// (identity, op) of every call of a data source.
-    data_calls: RefCell<Vec<(&'static str, String)>>,
     /// (identity, function) of every attempt to write, also refused ones.
     write_attempts: RefCell<Vec<(&'static str, &'static str)>>,
     created: RefCell<u32>,
@@ -193,6 +174,9 @@ struct Kernel {
     today: RefCell<Option<DateTime<Utc>>>,
     /// Views a query still returns for objects deleted since.
     ghosts: Vec<Value>,
+    /// Rooms are read as the earlier test kernel read them: by whoever holds an assignment at or
+    /// above them. Only for the tests of the dormant `setParent`, which was written for that.
+    rooms_from_above: std::cell::Cell<bool>,
 }
 
 struct As<'a> {
@@ -433,6 +417,31 @@ impl Kernel {
             .borrow()
             .iter()
             .any(|(h, _, at)| holders.contains(h) && above.contains(at))
+    }
+
+    /// A room as the kernel lists it in `rooms` of a view and answers `may` for it: one of `who`'s
+    /// holders has an assignment at the room itself, or a right to read `base:Room` in a room above
+    /// it. A right at a room covers what lies in it and below it, not the room itself.
+    fn sees_room(&self, who: &str, room: &str) -> bool {
+        if self.rooms_from_above.get() {
+            return self.reads_room(who, room);
+        }
+        let mut holders = self.holders(who);
+        holders.remove(EVERYONE);
+        if self
+            .assignments
+            .borrow()
+            .iter()
+            .any(|(h, _, at)| holders.contains(h) && at == room)
+        {
+            return true;
+        }
+        let parent = self
+            .objects
+            .borrow()
+            .get(room)
+            .and_then(|o| first(o, "parent"));
+        parent.is_some_and(|p| self.granted(who, "read", ROOM, &[p]))
     }
 
     /// `art` (`read` or `write`) on the object, for one type or (without) as `may` asks: `read`
@@ -708,6 +717,7 @@ fn world() -> Kernel {
     };
     k.profiles = [
         ("reader", vec![(vec!["read"], task_types.clone())]),
+        ("writer", vec![(vec!["read", "write"], task_types.clone())]),
         (
             "worker",
             vec![(
@@ -783,7 +793,6 @@ fn dispatch(h: &As, op: &str, params: &Value) -> Result<Value, String> {
         "onSeriesStart" => on_series_start(h, params),
         "onSeriesEnd" => on_series_end(h, params),
         "checkRule" => check_rule(h, params),
-        "trayRooms" => tray_rooms(h, params),
         "ensureTray" => ensure_tray_hook(h, params),
         "migrate" => migrate(h, params),
         "repairTrays" => repair_trays(h),
@@ -808,9 +817,6 @@ impl<'a> As<'a> {
 
     /// One call of `order`: applied completely or not at all.
     fn order_once(&self, request: &Value) -> Result<Value, String> {
-        if self.ctx.data_source {
-            return Err(self.read_only());
-        }
         let (ops, expect) = match request {
             Value::Array(_) => (request.clone(), Map::new()),
             _ => (
@@ -905,10 +911,6 @@ impl<'a> As<'a> {
             )?;
         }
         Ok(())
-    }
-
-    fn read_only(&self) -> String {
-        json!({ "error_id": "module.read_only", "params": { "reason": "data source" } }).to_string()
     }
 
     /// Checks of a write on an existing object: read, frozen, write, a lock of someone else.
@@ -1040,6 +1042,10 @@ impl<'a> As<'a> {
                         .rsplit_once('.')
                         .map(|(t, _)| t.to_string());
                     self.check_write_type(&from, owner.as_deref())?;
+                    // a part is hung under its whole only with write on the whole's type
+                    if end == "parent" {
+                        self.check_write_type(&to, Some(TASK))?;
+                    }
                     let mut objects = k.objects.borrow_mut();
                     let o = objects.get_mut(&from).ok_or_else(not_found)?;
                     o["references"]
@@ -1268,12 +1274,17 @@ impl Host for As<'_> {
                 }
             }
             o["parts"] = json!(parts);
-            let mut rooms: Vec<String> = vec![];
-            for r in k.rooms_of(id) {
-                if !rooms.contains(&r) && k.reads_room(self.who, &r) {
-                    rooms.push(r);
-                }
-            }
+            // like the kernel: `rooms` lists the rooms the identity may read as rooms, by ID;
+            // `room` is the first of them, or empty
+            let mut all = k.rooms_of(id);
+            all.sort();
+            all.dedup();
+            let rooms: Vec<String> = all
+                .iter()
+                .filter(|r| k.sees_room(self.who, r))
+                .cloned()
+                .collect();
+            o["room"] = json!(rooms.first());
             o["rooms"] = json!(rooms);
         }
         // like the kernel: references to objects the identity cannot read are not shown
@@ -1485,9 +1496,6 @@ impl Host for As<'_> {
                 .write_attempts
                 .borrow_mut()
                 .push((self.who, "generator"));
-            if self.ctx.data_source {
-                return Err(self.read_only());
-            }
         }
         let mut gens = self.k.generators.borrow_mut();
         match request["action"].as_str().unwrap() {
@@ -1537,18 +1545,23 @@ impl Host for As<'_> {
                 && self.k.room_is_empty(id));
         }
         if !self.k.world {
-            assert_eq!(art, "write");
+            assert_eq!(a, "write");
         }
         Ok(self.k.can(self.who, a, id, t))
     }
 
-    /// As the kernel answers: a task of its own beside an object, a deadline only at a task that
-    /// has none yet; in a room, the right to create there.
+    /// As the kernel answers: a task of its own beside an object (the right to create in one of
+    /// its rooms), a deadline only at a task that has none yet; in a room, the right to create
+    /// there, but only for a room the identity may read as a room (no for any other, even where an
+    /// order would succeed). Without rooms, a room is no object, and creators may create.
     fn may_create(&self, target: &str, t: &str) -> bool {
         let k = self.k;
         if k.world && k.is_room(target) {
-            return k.reads_room(self.who, target)
+            return k.sees_room(self.who, target)
                 && k.granted(self.who, "create", t, &[target.to_string()]);
+        }
+        if !k.world && !k.objects.borrow().contains_key(target) {
+            return k.creators.contains(self.who);
         }
         let o = k
             .objects
@@ -1582,25 +1595,6 @@ impl Host for As<'_> {
 
     fn as_carrier(&self, name: &str) -> Result<Box<dyn Host + '_>, String> {
         Ok(Box::new(self.carrier(name)?))
-    }
-
-    /// Runs a data source of the module in the same order and identity, read only.
-    fn call_data(&self, op: &str, params: &Value) -> Result<Value, String> {
-        self.k
-            .data_calls
-            .borrow_mut()
-            .push((self.who, op.to_string()));
-        let name = op
-            .strip_prefix("tasks:")
-            .unwrap_or_else(|| panic!("no module for {op}"));
-        let ctx = declared(name);
-        if ctx.hook_only {
-            return Err(kernel_error("module.hook_only"));
-        }
-        if !ctx.data_source {
-            return Err(kernel_error("module.not_data_source"));
-        }
-        dispatch(&self.k.handle(self.who, ctx), name, params)
     }
 
     fn module_rooms(&self) -> Result<Value, String> {
@@ -2742,84 +2736,109 @@ fn frozen_objects_and_locks_stop_writing() {
     assert_eq!(e["params"]["task"], "t");
 }
 
-#[test]
-fn a_data_source_only_reads() {
-    let k = world();
-    k.add_task("t", "r1", json!({ "status": "open" }), json!({}));
-    let ds = Ctx {
-        op: "source",
-        data_source: true,
-        ..Ctx::default()
-    };
-    let h = k.handle("worker", ds);
-    assert!(h.get("t").is_ok());
-    assert_eq!(
-        err(h.order(&rename_op("t", "x")))["error_id"],
-        "module.read_only"
-    );
-    assert_eq!(
-        err(h.generator(&json!({ "action": "remove", "id": "g0" })))["params"]["reason"],
-        "data source"
-    );
-    assert!(h.generator(&json!({ "action": "list" })).is_ok());
-    assert_eq!(
-        *k.write_attempts.borrow(),
-        vec![("worker", "order"), ("worker", "generator")]
-    );
-    assert_eq!(k.writes(), 0);
-}
-
 // ---------- the room of the next occurrence ----------
 
-/// `world()` with a monthly series template `t1` in `r1`, assigned to `h`, who has a tray; started
-/// by `worker`, who may create tasks everywhere below `root`.
+/// `world()` with a monthly series template `t1` in `r1`, assigned to `h` (who has no tray, as in
+/// the interim version); started by `worker`, who may create tasks everywhere below `root` but
+/// reads no rooms as rooms.
 fn series_in_rooms() -> Kernel {
     let k = world();
-    k.give_tray("h");
     k.add_task("t1", "r1", json!({ "subject": "Monthly report", "status": "open", "recurrence": "FREQ=MONTHLY;BYDAY=1MO", "due": "2026-11-02T09:00:00Z" }), json!({ "assignees": ["h"] }));
     k.request("worker", "onSeriesStart", &json!({ "id": "t1" }))
         .unwrap();
     k.write_attempts.borrow_mut().clear();
+    k.reads.borrow_mut().clear();
     k
 }
 
+/// Places `id` also in `room`, as an ordinary placement.
+fn also_in(k: &Kernel, id: &str, room: &str) {
+    k.placements
+        .borrow_mut()
+        .get_mut(id)
+        .unwrap()
+        .push((room.to_string(), String::new()));
+}
+
+/// The room `next_room` picks for the occurrence `id`, as `who` sees it.
+fn room_for(k: &Kernel, who: &'static str, id: &str) -> Result<String, String> {
+    let h = k.handle(who, declared("advance"));
+    let view = h.get(id).unwrap();
+    next_room(&h, &view, id)
+}
+
+/// Takes the profile `worker` from `who` and leaves `reader` in its place, in `root`.
+fn only_reader(k: &Kernel, who: &str) {
+    k.assignments
+        .borrow_mut()
+        .retain(|(h, p, _)| !(h == who && *p == "worker"));
+    k.assign(who, "reader", ROOT);
+}
+
 #[test]
-fn the_next_occurrence_is_created_in_the_ordinary_room() {
-    // the completed occurrence lies in r1 and in h's tray room, which sorts first
+fn the_test_kernel_answers_may_create_like_the_kernel() {
+    // a creator in root who reads no rooms: no for the room, yes beside a task in it, and the
+    // order in the room succeeds; the view names no rooms and no `room`
     let k = series_in_rooms();
-    assert_eq!(
-        k.who("worker").get("t1").unwrap()["rooms"],
-        json!(["r1", "h-tasks"])
-    );
+    let h = k.who("worker");
+    assert!(!h.may_create("r1", TASK));
+    assert!(!h.may("r1", "create@tasks:Task").unwrap());
+    assert!(h.may_create("t1", TASK));
+    let view = h.get("t1").unwrap();
+    assert_eq!(view["rooms"], json!([]));
+    assert_eq!(view["room"], Value::Null);
+    let r = h
+        .order(&json!([{ "op": "create", "ref": "x", "room": "r1", "types": { TASK: { "subject": "x" } } }]))
+        .unwrap();
+    assert_eq!(k.rooms_of(r["x"].as_str().unwrap()), vec!["r1"]);
+    // an assignment at a room makes the room readable as a room, and `room` names it
+    k.assign("w3", "worker", "r1");
+    assert!(k.who("w3").may_create("r1", TASK));
+    let view = k.who("w3").get("t1").unwrap();
+    assert_eq!(view["rooms"], json!(["r1"]));
+    assert_eq!(view["room"], "r1");
+}
+
+#[test]
+fn a_worker_who_reads_no_room_gets_the_successor_in_the_modules_room() {
+    // asked beside the occurrence the worker may create; the order names `tasks` by name
+    let k = series_in_rooms();
     let r = k
         .request("worker", "complete", &json!({ "id": "t1" }))
         .unwrap();
     assert_eq!(r["next"], "new-1");
-    // created in r1; the rule adds the tray room
-    assert_eq!(
-        k.placements_of("new-1"),
-        placed(&[("r1", ""), ("h-tasks", "rule:tasks:assigned")])
-    );
-    assert_eq!(
-        *k.data_calls.borrow(),
-        vec![("worker", TRAY_ROOMS_OP.to_string())]
-    );
-    // the carrier read, and nothing was written as the carrier
+    assert_eq!(k.placements_of("new-1"), placed(&[(ROOM_TASKS, "")]));
     assert!(
-        k.write_attempts
+        k.log
             .borrow()
             .iter()
-            .all(|(who, _)| *who == "worker")
+            .any(|(_, ops)| ops.to_string().contains("\"room\":\"tasks\""))
     );
+    // nothing was read or written as the module's account
+    assert!(k.reads.borrow().iter().all(|(who, _)| *who != SYSTEM));
     assert!(k.log.borrow().iter().all(|(who, _)| *who == "worker"));
 }
 
 #[test]
-fn advance_and_adopt_choose_the_room_the_same_way() {
-    // through advance: h completes, the owner's generator follows
+fn an_actor_who_reads_the_room_creates_there() {
     let k = series_in_rooms();
+    k.assign("w3", "worker", "r1");
+    assert_eq!(room_for(&k, "w3", "t1").unwrap(), "r1");
+    // rooms may come as objects
+    let h = k.handle("w3", declared("advance"));
     assert_eq!(
-        k.request("h", "complete", &json!({ "id": "t1" })).unwrap()["pending"],
+        next_room(&h, &json!({ "rooms": [{ "id": "r1" }] }), "t1").unwrap(),
+        "r1"
+    );
+}
+
+#[test]
+fn advance_and_adopt_choose_the_room_the_same_way() {
+    // through advance: w3 completes, the owner's generator follows
+    let k = series_in_rooms();
+    k.assign("w3", "worker", "r1");
+    assert_eq!(
+        k.request("w3", "complete", &json!({ "id": "t1" })).unwrap()["pending"],
         true
     );
     assert_eq!(
@@ -2827,137 +2846,191 @@ fn advance_and_adopt_choose_the_room_the_same_way() {
             .unwrap()["next"],
         "new-1"
     );
-    assert_eq!(k.rooms_of("new-1"), vec!["r1", "h-tasks"]);
+    assert_eq!(k.rooms_of("new-1"), vec![ROOM_TASKS]);
 
-    // through adoptSeries: a done occurrence caught up at once
+    // through adoptSeries: a done occurrence caught up at once, by someone who reads r1
     let k = series_in_rooms();
-    k.request("h", "complete", &json!({ "id": "t1" })).unwrap();
-    k.assign("w2", "worker", ROOT);
+    k.assign("w3", "worker", "r1");
+    k.request("w3", "complete", &json!({ "id": "t1" })).unwrap();
+    k.assign("w2", "worker", "r1");
     assert_eq!(
         k.request("w2", "adoptSeries", &json!({ "id": "t1" }))
             .unwrap()["next"],
         "new-1"
     );
-    assert_eq!(k.rooms_of("new-1"), vec!["r1", "h-tasks"]);
-    assert!(
-        k.write_attempts
-            .borrow()
-            .iter()
-            .all(|(who, _)| *who != SYSTEM)
-    );
+    assert_eq!(k.rooms_of("new-1"), vec!["r1"]);
+    assert!(k.reads.borrow().iter().all(|(who, _)| *who != SYSTEM));
 }
 
 #[test]
-fn without_another_room_the_next_occurrence_goes_to_the_modules_room() {
+fn an_occurrence_in_two_rooms_gets_a_successor_in_one() {
+    // who reads both and may create only in r2 gets r2; r1, refused, is not asked again
     let k = series_in_rooms();
-    // the ordinary placement of the template has ended; it lies only in h's tray room
-    k.placements
-        .borrow_mut()
-        .get_mut("t1")
-        .unwrap()
-        .retain(|p| !p.1.is_empty());
+    also_in(&k, "t1", "r2");
+    k.assign("w4", "reader", "r1");
+    k.assign("w4", "worker", "r2");
+    assert_eq!(k.who("w4").get("t1").unwrap()["rooms"], json!(["r1", "r2"]));
+    assert_eq!(room_for(&k, "w4", "t1").unwrap(), "r2");
+    // who reads neither gets the module room
     k.request("worker", "complete", &json!({ "id": "t1" }))
         .unwrap();
-    assert_eq!(
-        k.placements_of("new-1"),
-        placed(&[(ROOM_TASKS, ""), ("h-tasks", "rule:tasks:assigned")])
-    );
+    assert_eq!(k.placements_of("new-1"), placed(&[(ROOM_TASKS, "")]));
 }
 
 #[test]
-fn rooms_the_identity_may_not_create_in_are_not_asked_about() {
+fn without_any_right_to_create_the_successor_stays_pending_every_hour() {
+    // the owner loses the right to create; someone who works in r1 completes
     let k = series_in_rooms();
-    // a creator only in r2 sees the template's rooms but may create in neither, nor in `tasks`
-    k.assign("w2", "reader", ROOT);
-    k.assign("w2", "worker", "r2");
-    let h = k.handle("w2", declared("advance"));
-    let s = load_series(&h, "t1").unwrap().unwrap();
+    k.assign("w3", "worker", "r1");
+    only_reader(&k, "worker");
     assert_eq!(
-        err(next_room(&h, &s.cview).map(|r| json!(r)))["error_id"],
+        err_id(room_for(&k, "worker", "t1").map(|r| json!(r))),
         "tasks.no_room"
     );
-    assert!(k.data_calls.borrow().is_empty());
+    let r = k.request("w3", "complete", &json!({ "id": "t1" })).unwrap();
+    assert_eq!(
+        r,
+        json!({ "id": "t1", "changed": true, "next": null, "pending": true })
+    );
+    for _ in 0..2 {
+        let e = err(k.request("worker", "advance", &json!({ "series": "t1" })));
+        assert_eq!(e["error_id"], "tasks.no_room");
+        assert_eq!(e["status"], 422);
+    }
+    assert!(k.occurrences("t1").is_empty());
 }
 
 #[test]
-fn a_view_with_one_room_keeps_it_and_asks_nothing() {
-    // a view that names only `room` (older kernels): no call of trayRooms
+fn tasks_trays_is_never_chosen() {
+    // a task created directly in tasks-trays; a holder of tasks:assignee there reaches it
+    let k = world();
+    k.add_task("t1", ROOM_TRAYS, json!({ "subject": "Weekly", "status": "open", "recurrence": "FREQ=WEEKLY", "due": "2026-11-02T09:00:00Z" }), json!({}));
+    k.request("worker", "onSeriesStart", &json!({ "id": "t1" }))
+        .unwrap();
+    k.assign("z", "assignee", ROOM_TRAYS);
+    assert!(k.who("z").get("t1").is_ok());
+    assert!(k.who("z").may("t1", "write").unwrap());
+    // who reads tasks-trays and may create only in `tasks`: tasks-trays is left out, and beside
+    // the occurrence it may not create
+    k.assign("w5", "worker", ROOM_TASKS);
+    k.assign("w5", "reader", ROOM_TRAYS);
+    assert_eq!(k.who("w5").get("t1").unwrap()["rooms"], json!([ROOM_TRAYS]));
+    assert_eq!(
+        err_id(room_for(&k, "w5", "t1").map(|r| json!(r))),
+        "tasks.no_room"
+    );
+    // the worker gets the module room
+    k.request("worker", "complete", &json!({ "id": "t1" }))
+        .unwrap();
+    assert_eq!(k.placements_of("new-1"), placed(&[(ROOM_TASKS, "")]));
+}
+
+#[test]
+fn a_creator_in_one_room_fails_to_complete_in_a_room_below_it() {
+    // w7 may create only in r1 and below and does not read the subroom r1a as a room: beside
+    // the occurrence it may create, the order names `tasks`, and the kernel refuses it
+    let k = world();
+    k.add_room("r1a", "r1a", Some("r1"));
+    k.add_task("t1", "r1a", json!({ "subject": "Daily", "status": "open", "recurrence": "FREQ=DAILY", "due": "2026-11-02T09:00:00Z" }), json!({}));
+    k.assign("w7", "worker", "r1");
+    k.request("w7", "onSeriesStart", &json!({ "id": "t1" }))
+        .unwrap();
+    assert_eq!(k.who("w7").get("t1").unwrap()["rooms"], json!([]));
+    assert_eq!(
+        err_id(k.request("w7", "complete", &json!({ "id": "t1" }))),
+        "rights.denied"
+    );
+    assert!(k.occurrences("t1").is_empty());
+}
+
+#[test]
+fn a_parent_the_actor_may_not_write_leaves_the_successor_pending() {
+    // the template t1 in r2 is a subtask of p in r1; w8 reads p and writes only in r2
+    let k = world();
+    k.add_task(
+        "p",
+        "r1",
+        json!({ "subject": "Project", "status": "open" }),
+        json!({}),
+    );
+    k.add_task("t1", "r2", json!({ "subject": "Weekly", "status": "open", "recurrence": "FREQ=WEEKLY", "due": "2026-11-02T09:00:00Z" }), json!({ "parent": ["p"] }));
+    k.assign("w8", "reader", ROOT);
+    k.assign("w8", "worker", "r2");
+    k.request("w8", "onSeriesStart", &json!({ "id": "t1" }))
+        .unwrap();
+    let r = k.request("w8", "complete", &json!({ "id": "t1" })).unwrap();
+    assert_eq!(
+        r,
+        json!({ "id": "t1", "changed": true, "next": null, "pending": true, "reason": "parent_not_writable" })
+    );
+    let e = err(k.request("w8", "advance", &json!({ "series": "t1" })));
+    assert_eq!(e["error_id"], "tasks.parent_not_writable");
+    assert_eq!(e["status"], 422);
+    assert!(k.occurrences("t1").is_empty());
+    // no order tried to create the successor
+    assert!(
+        k.log
+            .borrow()
+            .iter()
+            .all(|(_, ops)| !ops.to_string().contains("\"create\""))
+    );
+}
+
+#[test]
+fn a_parent_writable_as_a_task_takes_the_successor_despite_a_foreign_part() {
+    // p carries a part of another module that w9 may not write; write on tasks:Task suffices
+    let k = world();
+    k.add_task(
+        "p",
+        "r1",
+        json!({ "subject": "Project", "status": "open" }),
+        json!({}),
+    );
+    k.objects.borrow_mut().get_mut("p").unwrap()["parts"]
+        .as_array_mut()
+        .unwrap()
+        .push(json!({ "type": "other:Thing", "attributes": {} }));
+    k.add_task("t1", "r2", json!({ "subject": "Weekly", "status": "open", "recurrence": "FREQ=WEEKLY", "due": "2026-11-02T09:00:00Z" }), json!({ "parent": ["p"] }));
+    k.assign("w9", "worker", "r1");
+    k.assign("w9", "worker", "r2");
+    let h = k.who("w9");
+    assert!(!h.may("p", "write").unwrap());
+    assert!(h.may("p", "write@tasks:Task").unwrap());
+    k.request("w9", "onSeriesStart", &json!({ "id": "t1" }))
+        .unwrap();
+    let r = k.request("w9", "complete", &json!({ "id": "t1" })).unwrap();
+    let next = r["next"].as_str().unwrap();
+    assert_eq!(k.refs(next, "parent"), json!(["p"]));
+}
+
+#[test]
+fn a_parent_the_actor_cannot_read_is_left_out() {
+    // known gap: w10 does not see p, so the successor is created without it
+    let k = world();
+    k.add_task(
+        "p",
+        "r1",
+        json!({ "subject": "Project", "status": "open" }),
+        json!({}),
+    );
+    k.add_task("t1", "r2", json!({ "subject": "Weekly", "status": "open", "recurrence": "FREQ=WEEKLY", "due": "2026-11-02T09:00:00Z" }), json!({ "parent": ["p"] }));
+    k.assign("w10", "worker", "r2");
+    k.request("w10", "onSeriesStart", &json!({ "id": "t1" }))
+        .unwrap();
+    let r = k
+        .request("w10", "complete", &json!({ "id": "t1" }))
+        .unwrap();
+    let next = r["next"].as_str().unwrap();
+    assert_eq!(k.refs(next, "parent"), json!([]));
+    assert_eq!(k.rooms_of(next), vec!["r2"]);
+}
+
+#[test]
+fn a_view_with_one_room_keeps_it() {
+    // a view that names only `room` (older kernels)
     let k = started();
     let r = complete(&k.who("owner"), &json!({ "id": "t1" })).unwrap();
     assert_eq!(k.obj(r["next"].as_str().unwrap())["room"], "r1");
-    assert!(k.data_calls.borrow().is_empty());
-}
-
-#[test]
-fn tray_rooms_names_only_tray_rooms_from_its_input() {
-    let k = series_in_rooms();
-    k.give_tray("e");
-    let r = k
-        .request(
-            "worker",
-            "trayRooms",
-            &json!({ "rooms": ["r1", "h-tasks", "e-watch", "unknown", "h-tasks", ROOM_TRAYS] }),
-        )
-        .unwrap();
-    assert_eq!(r, json!({ "trayRooms": ["h-tasks", "e-watch"] }));
-    // a room named like a tray room elsewhere is none
-    k.add_room("fake", "tasks", Some("r1"));
-    assert_eq!(
-        k.request("worker", "trayRooms", &json!({ "rooms": ["fake"] }))
-            .unwrap(),
-        json!({ "trayRooms": [] })
-    );
-    let many: Vec<String> = (0..51).map(|i| format!("r{i}")).collect();
-    let e = err(k.request("worker", "trayRooms", &json!({ "rooms": many })));
-    assert_eq!(e["error_id"], "tasks.bad_params");
-    assert_eq!(
-        err_id(k.request("worker", "trayRooms", &json!({}))),
-        "tasks.bad_params"
-    );
-    assert!(k.write_attempts.borrow().is_empty());
-}
-
-#[test]
-fn the_read_only_handle_never_reaches_the_kernel_with_a_write() {
-    // the carrier handle wrapped as in trayRooms tries to write
-    let k = series_in_rooms();
-    let outer = k.handle("worker", declared("trayRooms"));
-    let carrier = outer.as_carrier("system").unwrap();
-    let ro = ReadOnly(&*carrier);
-    assert!(ro.get("h-tasks").is_ok());
-    assert_eq!(err_id(ro.order(&rename_op("t1", "x"))), "tasks.read_only");
-    assert_eq!(
-        err_id(ro.generator(&json!({ "action": "remove", "id": "g0" }))),
-        "tasks.read_only"
-    );
-    assert!(ro.as_carrier("system").is_err());
-    assert_eq!(
-        err_id(ro.call_data(TRAY_ROOMS_OP, &json!({ "rooms": [] }))),
-        "tasks.read_only"
-    );
-    assert!(k.write_attempts.borrow().is_empty());
-    assert!(k.data_calls.borrow().is_empty());
-    // without the wrapper the test kernel refuses, as the kernel does for a data source
-    assert_eq!(
-        err_id(carrier.order(&rename_op("t1", "x"))),
-        "module.read_only"
-    );
-    assert_eq!(*k.write_attempts.borrow(), vec![(SYSTEM, "order")]);
-    assert_eq!(k.attr("t1", "subject"), "Monthly report");
-}
-
-#[test]
-fn only_a_data_source_can_be_called_as_one() {
-    let k = series_in_rooms();
-    let h = k.handle("worker", declared("complete"));
-    assert_eq!(
-        err_id(h.call_data("tasks:escalate", &json!({}))),
-        "module.not_data_source"
-    );
-    assert_eq!(
-        err_id(h.call_data("tasks:onDone", &json!({}))),
-        "module.hook_only"
-    );
 }
 
 #[test]
@@ -3105,191 +3178,6 @@ fn attaching_a_tray_by_order_places_the_holders_tasks() {
         err_id(k.order_as(SYSTEM, &json!([{ "op": "move", "id": "t", "room": "r2" }]))),
         "order.bad_op"
     );
-}
-
-/// A handle that answers `call_data` with a fixed value and passes everything else on.
-struct Answering<'a> {
-    inner: As<'a>,
-    answer: Value,
-}
-
-impl Host for Answering<'_> {
-    fn get(&self, id: &str) -> Result<Value, String> {
-        self.inner.get(id)
-    }
-    fn query(&self, t: &str, filter: &Value) -> Result<Value, String> {
-        self.inner.query(t, filter)
-    }
-    fn ends(&self, id: &str, end: &str, offset: u32, limit: u32) -> Result<Vec<String>, String> {
-        self.inner.ends(id, end, offset, limit)
-    }
-    fn order(&self, ops: &Value) -> Result<Value, String> {
-        self.inner.order(ops)
-    }
-    fn generator(&self, request: &Value) -> Result<Value, String> {
-        self.inner.generator(request)
-    }
-    fn may(&self, id: &str, art: &str) -> Result<bool, String> {
-        self.inner.may(id, art)
-    }
-    fn may_create(&self, target: &str, t: &str) -> bool {
-        self.inner.may_create(target, t)
-    }
-    fn me(&self) -> String {
-        self.inner.me()
-    }
-    fn now(&self) -> DateTime<Utc> {
-        self.inner.now()
-    }
-    fn as_carrier(&self, name: &str) -> Result<Box<dyn Host + '_>, String> {
-        self.inner.as_carrier(name)
-    }
-    fn call_data(&self, _op: &str, _params: &Value) -> Result<Value, String> {
-        Ok(self.answer.clone())
-    }
-    fn module_rooms(&self) -> Result<Value, String> {
-        self.inner.module_rooms()
-    }
-    fn room_children(&self, room: &str, limit: u32, cursor: &str) -> Result<Value, String> {
-        self.inner.room_children(room, limit, cursor)
-    }
-}
-
-#[test]
-fn a_doubtful_answer_of_tray_rooms_is_an_error_not_a_room() {
-    let k = series_in_rooms();
-    let view = json!({ "rooms": ["h-tasks", "r1"] });
-    for answer in [
-        json!({}),
-        json!({ "trayRooms": "h-tasks" }),
-        json!({ "trayRooms": ["h-tasks", "r9"] }),
-        json!({ "trayRooms": [1] }),
-    ] {
-        let h = Answering {
-            inner: k.handle("worker", declared("complete")),
-            answer: answer.clone(),
-        };
-        assert_eq!(
-            err(next_room(&h, &view).map(|r| json!(r)))["error_id"],
-            "tasks.internal",
-            "{answer}"
-        );
-    }
-    let h = Answering {
-        inner: k.handle("worker", declared("complete")),
-        answer: json!({ "trayRooms": ["h-tasks"] }),
-    };
-    assert_eq!(next_room(&h, &view).unwrap(), Some("r1".to_string()));
-}
-
-#[test]
-fn rooms_may_come_as_objects() {
-    let k = series_in_rooms();
-    let h = k.handle("worker", declared("complete"));
-    assert_eq!(
-        next_room(
-            &h,
-            &json!({ "rooms": [{ "id": "h-tasks" }, { "id": "r1" }] })
-        )
-        .unwrap(),
-        Some("r1".to_string())
-    );
-}
-
-#[test]
-fn a_free_room_found_only_in_the_second_chunk() {
-    let k = series_in_rooms();
-    // 50 tray rooms sort before the ordinary room r1
-    for i in 0..50 {
-        let id = format!("a{i:02}");
-        k.add_room(&id, "tasks", Some(ROOM_TRAYS));
-        k.placements
-            .borrow_mut()
-            .get_mut("t1")
-            .unwrap()
-            .push((id, String::new()));
-    }
-    k.request("worker", "complete", &json!({ "id": "t1" }))
-        .unwrap();
-    assert_eq!(
-        k.placements_of("new-1"),
-        placed(&[("r1", ""), ("h-tasks", "rule:tasks:assigned")])
-    );
-    assert_eq!(k.data_calls.borrow().len(), 2);
-}
-
-#[test]
-fn an_actor_assigned_only_below_root_sees_only_its_room() {
-    let k = series_in_rooms();
-    k.assign("w3", "worker", "r1");
-    let h = k.handle("w3", declared("advance"));
-    let view = h.get("t1").unwrap();
-    assert_eq!(view["rooms"], json!(["r1"]));
-    assert_eq!(next_room(&h, &view).unwrap(), Some("r1".to_string()));
-    assert_eq!(
-        *k.data_calls.borrow(),
-        vec![("w3", TRAY_ROOMS_OP.to_string())]
-    );
-}
-
-#[test]
-fn the_holder_sees_its_tray_room_but_creates_nothing_there() {
-    let k = series_in_rooms();
-    let h = k.handle("h", declared("advance"));
-    let view = h.get("t1").unwrap();
-    assert_eq!(view["rooms"], json!(["h-tasks"]));
-    assert_eq!(
-        err(next_room(&h, &view).map(|r| json!(r)))["error_id"],
-        "tasks.no_room"
-    );
-    assert!(k.data_calls.borrow().is_empty());
-}
-
-#[test]
-fn without_a_room_completing_leaves_the_successor_pending_and_advance_names_it() {
-    let k = series_in_rooms();
-    // the owner of the new generator may create tasks only below tasks-trays
-    k.assign("w5", "reader", ROOT);
-    k.assign("w5", "worker", ROOM_TRAYS);
-    k.request("w5", "adoptSeries", &json!({ "id": "t1" }))
-        .unwrap();
-    let r = k.request("w5", "complete", &json!({ "id": "t1" })).unwrap();
-    assert_eq!(
-        r,
-        json!({ "id": "t1", "changed": true, "next": null, "pending": true })
-    );
-    assert_eq!(k.attr("t1", "status"), "done");
-    let e = err(k.request("w5", "advance", &json!({ "series": "t1" })));
-    assert_eq!(e["error_id"], "tasks.no_room");
-    assert_eq!(e["status"], 422);
-    assert!(k.occurrences("t1").is_empty());
-}
-
-#[test]
-fn tray_rooms_follows_parent_rooms_and_reveals_nothing_unreadable() {
-    let k = series_in_rooms();
-    k.give_tray("e");
-    // a room below a tray room is a tray room too
-    k.add_room("h-sub", "sub", Some("h-tasks"));
-    let r = k
-        .request("worker", "trayRooms", &json!({ "rooms": ["h-sub", "r1"] }))
-        .unwrap();
-    assert_eq!(r, json!({ "trayRooms": ["h-sub"] }));
-    // h asks about another holder's watch room: it cannot read it, so nothing is said
-    assert_eq!(
-        k.request("h", "trayRooms", &json!({ "rooms": ["e-watch"] }))
-            .unwrap(),
-        json!({ "trayRooms": [] })
-    );
-    assert_eq!(
-        k.request("h", "trayRooms", &json!({ "rooms": [] }))
-            .unwrap(),
-        json!({ "trayRooms": [] })
-    );
-    // an object that is no room ends with a neutral error
-    let e = err(k.request("worker", "trayRooms", &json!({ "rooms": ["t1"] })));
-    assert_eq!(e["error_id"], "tasks.internal");
-    assert_eq!(e["params"], json!({}));
 }
 
 // ---------- trays ----------
@@ -3566,47 +3454,16 @@ fn a_failed_order_fails_the_operation_even_when_swallowed() {
 }
 
 #[test]
-fn tray_rooms_gives_up_on_deep_rooms_and_fails_on_a_bad_module_room() {
-    let k = series_in_rooms();
-    // a room deeper than trayRooms follows counts as a tray room, so it is never chosen; the
-    // others are still decided
-    let mut parent = "r1".to_string();
-    for i in 1..=33 {
-        let id = format!("d{i:02}");
-        k.add_room(&id, "deep", Some(&parent));
-        parent = id;
-    }
-    let r = k
-        .request(
-            "worker",
-            "trayRooms",
-            &json!({ "rooms": ["d33", "d07", "h-tasks"] }),
-        )
-        .unwrap();
-    assert_eq!(r, json!({ "trayRooms": ["d33", "h-tasks"] }));
-    // the module's room shows no parent
-    k.objects.borrow_mut().get_mut(ROOM_TRAYS).unwrap()["references"] = json!({});
-    let e = err(k.request("worker", "trayRooms", &json!({ "rooms": ["r1"] })));
-    assert_eq!(e["error_id"], "tasks.internal");
-    assert_eq!(e["params"], json!({}));
-}
-
-#[test]
-fn rooms_that_show_their_parent_as_rooms_are_understood() {
-    let mut k = series_in_rooms();
-    k.rooms_shape = true;
-    k.add_room("h-sub", "sub", Some("h-tasks"));
-    let r = k
-        .request(
-            "worker",
-            "trayRooms",
-            &json!({ "rooms": ["h-sub", "h-tasks", "r1", ROOT] }),
-        )
-        .unwrap();
-    assert_eq!(r, json!({ "trayRooms": ["h-sub", "h-tasks"] }));
-    k.request("worker", "complete", &json!({ "id": "t1" }))
-        .unwrap();
-    assert_eq!(k.rooms_of("new-1"), vec!["r1", "h-tasks"]);
+fn room_views_name_their_parent_in_either_shape() {
+    // from kernel 0.12 a room view names its parent in `rooms`; older kernels show the end
+    assert_eq!(
+        room_parent(&json!({ "rooms": ["r1"] })).unwrap(),
+        Some("r1".to_string())
+    );
+    assert_eq!(
+        room_parent(&json!({ "references": { "parent": ["r1"] } })).unwrap(),
+        Some("r1".to_string())
+    );
     // a room view with two parents is no shape this code knows
     let two = json!({ "id": "x", "rooms": ["r1", "r2"] });
     assert_eq!(
@@ -3622,17 +3479,16 @@ fn rooms_that_show_their_parent_as_rooms_are_understood() {
 
 #[test]
 fn without_a_room_the_hook_on_done_completes_and_leaves_the_successor_pending() {
+    // the owner may create nowhere any more and sets the task done itself
     let k = series_in_rooms();
-    k.assign("w5", "reader", ROOT);
-    k.assign("w5", "worker", ROOM_TRAYS);
-    k.request("w5", "adoptSeries", &json!({ "id": "t1" }))
-        .unwrap();
+    only_reader(&k, "worker");
+    k.assign("worker", "writer", "r1");
     k.order_as(
-        "w5",
+        "worker",
         &json!([{ "op": "update", "id": "t1", "types": { TASK: { "status": "done" } } }]),
     )
     .unwrap();
-    let r = k.hook("w5", "onDone", &json!({ "id": "t1" })).unwrap();
+    let r = k.hook("worker", "onDone", &json!({ "id": "t1" })).unwrap();
     assert_eq!(
         r,
         json!({ "id": "t1", "changed": true, "next": null, "pending": true })
@@ -3695,25 +3551,6 @@ fn an_oversized_task_is_skipped() {
         json!({ "escalated": ["b-small"], "skipped": [{ "id": "a-huge", "reason": "oversized" }], "truncated": false })
     );
     assert_eq!(k.attr("a-huge", "escalatedAt"), Value::Null);
-}
-
-#[test]
-fn a_doubt_about_rooms_leaves_the_successor_pending() {
-    let k = series_in_rooms();
-    // the module's room shows no parent: trayRooms fails, completing still succeeds
-    k.objects.borrow_mut().get_mut(ROOM_TRAYS).unwrap()["references"] = json!({});
-    let r = k
-        .request("worker", "complete", &json!({ "id": "t1" }))
-        .unwrap();
-    assert_eq!(
-        r,
-        json!({ "id": "t1", "changed": true, "next": null, "pending": true })
-    );
-    assert_eq!(k.attr("t1", "status"), "done");
-    // the generator's run names the error
-    let e = err(k.request("worker", "advance", &json!({ "series": "t1" })));
-    assert_eq!(e["error_id"], "tasks.internal");
-    assert!(k.occurrences("t1").is_empty());
 }
 
 #[test]
@@ -4550,6 +4387,7 @@ fn teardown_passes_over_an_oversized_holder() {
 // ---------- setParent ----------
 
 fn set_parent_as(k: &Kernel, who: &'static str, id: &str, parent: Value) -> Result<Value, String> {
+    k.rooms_from_above.set(true);
     k.request(who, "setParent", &json!({ "id": id, "parent": parent }))
 }
 

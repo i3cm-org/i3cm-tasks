@@ -29,8 +29,12 @@ The kernel's documentation explains the concepts these pages build on:
 
 ## State
 
-These pages describe the branch `main` (module version 0.5.0, built against kernel 0.11). The
-adaptation to kernel 0.12 (rooms and placements instead of conditional rights) is planned and in
-progress: its module code and the type `tasks:Tray` are on `main`, but the module declaration
-does not use them yet; [architecture.md](architecture.md#planned-in-progress-kernel-012)
-summarises it.
+These pages describe module version 0.6.0, an interim version for the kernel 0.12 (not released
+yet; the latest release is 0.5.0, for the kernel 0.11). Its profiles carry no conditions, which
+the kernel 0.12 refuses, but it does not yet place tasks in rooms per assignee: assigning a task
+gives no access in this version
+([tenant-admin](tenant-admin/README.md#interim-version-060),
+[decision 0012](decisions/0012-interim-version-without-placement-rules.md)). The rest of the
+adaptation to kernel 0.12 (rooms and placements instead of conditional rights) is in progress:
+its module code and the type `tasks:Tray` are in the repository, but the module declaration does
+not use them yet; [architecture.md](architecture.md#planned-in-progress-the-next-version-for-kernel-012) summarises it.
