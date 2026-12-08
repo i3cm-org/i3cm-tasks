@@ -40,6 +40,7 @@ completing a task (often an assignee) may not be allowed to create tasks at all.
 
 ## Consequences
 
-A series never sees more than its owner. A deactivated owner, or one who loses the right to create
-tasks, stops the series: its generator rests with a notice for tenant administrators until someone
-adopts it. Each series costs one generator and one light read per hour.
+A series never sees more than its owner. A deactivated or deleted owner stops the series: its
+generator rests with a notice for tenant administrators until someone adopts it. An owner who lacks
+the right to create the next occurrence leaves it pending; the generator stays active and continues
+once the right is there (from version 0.6.0; see the operations guide). Each series costs one generator and one light read per hour.
