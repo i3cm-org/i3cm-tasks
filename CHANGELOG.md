@@ -16,9 +16,10 @@ test instances and demonstrations, not for tenants whose people work on their ta
   `tasks:assignee` or `tasks:escalation` that was made **at a room** rather than in the root room:
   under 0.6.0 such an assignment gives every task in that room and below it.
 - Do not assign profiles at the module room `tasks` while 0.6.0 is installed (see series below).
-- **Upgrading from 0.5 on a server with kernel 0.12.0:** install 0.6.0 together with the kernel
-  (it comes with the kernel image as a mandatory module), so that tasks 0.5 never starts on kernel
-  0.12.0. If a server did run kernel 0.12.0 with tasks 0.5, the kernel left tasks out, and also
+- **Upgrading from 0.5 on a server with kernel 0.12.0:** install the signed 0.6.0 package explicitly
+  (`i3cm-server module install tasks-0.6.0.tar.gz`) before, or right at, the first start on kernel
+  0.12.0. The kernel image 0.12.0 does not bundle 0.6.0 (it brings an older `tasks`), and a 0.5 you
+  installed by hand would be kept; either way the series would come to rest. If a server did run kernel 0.12.0 with tasks 0.5, the kernel left tasks out, and also
   every module that requires `tasks`. Meanwhile the schedule `schedule:escalate` (and the schedules
   of those modules) was deleted; installing 0.6.0 creates it anew, without its old run log. The
   generators of the series (and other generators that call those modules) failed every hour and,
@@ -98,8 +99,9 @@ test instances and demonstrations, not for tenants whose people work on their ta
 
 ### For developers
 
-- New errors: `tasks.no_room` (422), `tasks.parent_not_writable` (422); `advance` answers both
-  with `pending` and `reason` instead.
+- New reasons in pending answers: `"reason": "parent_not_writable"` (in `complete`, `onDone`,
+  `adoptSeries` and `advance`) and `"reason": "no_room"` (in `advance`; the other three answer
+  `"pending": true` without a reason for that case). No caller sees an error for them.
 - The type `tasks:Tray` and the code for trays, migration and repair are in the repository but
   not declared or dispatched; they belong to the next version.
 - `test/module.test.mjs` checks the module declaration; the CI runs it.

@@ -315,8 +315,8 @@ caller may read and write.
 | `tasks.bad_params` | 400 | a required parameter is missing, or `complete` got more than `id` |
 | `tasks.not_a_task` | 404 | the object is not a task |
 | `tasks.unsupported_rrule` | 422 | the rule has parts the module does not support (`params`: `part`, `reason`) |
-| `tasks.no_room` | 422 | there is no room the next occurrence of a series may be created in (internal: completing and `advance` turn it into `pending` with `reason: "no_room"`) |
-| `tasks.parent_not_writable` | 422 | the next occurrence cannot be hung under the parent task, which the identity may read but not write (internal: completing and `advance` turn it into `pending` with `reason`; `params`: `parent`) |
+| `tasks.no_room` | 422 | there is no room the next occurrence of a series may be created in (internal: `complete`, `onDone` and `adoptSeries` turn it into `"pending": true` without a reason, `advance` into `pending` with `reason: "no_room"`) |
+| `tasks.parent_not_writable` | 422 | the next occurrence cannot be hung under the parent task, which the identity may read but not write (internal: `complete`, `onDone`, `adoptSeries` and `advance` turn it into `pending` with `reason: "parent_not_writable"`; `params`: `parent`) |
 | `tasks.series_needs_create` | 422 | starting or adopting a series without the right to create a task beside the template (`params`: `series`) |
 | `tasks.series_needs_person` | 422 | a drone account starts or adopts a series (`params`: `series`) |
 | `tasks.not_a_template` | 422 | `adoptSeries` on a task without a rule, or on an occurrence |

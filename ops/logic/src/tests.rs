@@ -3119,7 +3119,7 @@ fn an_occurrence_in_two_rooms_gets_a_successor_in_one() {
 }
 
 #[test]
-fn without_any_right_to_create_the_successor_stays_pending_every_hour() {
+fn without_any_right_to_create_the_successor_stays_pending() {
     // the owner loses the right to create; someone who works in r1 completes
     let k = series_in_rooms();
     k.assign("w3", "worker", "r1");

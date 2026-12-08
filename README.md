@@ -59,8 +59,9 @@ task will give access ([decision 0012](docs/decisions/0012-interim-version-witho
 2. On the kernel 0.12 the rights on a task reach its subtasks, also in rooms where the person has no
    rights.
 
-**Upgrading from 0.5:** install 0.6.0 together with the kernel 0.12.0 image. If a server ran kernel
-0.12.0 with tasks 0.5, series generators (also those of modules that require `tasks`) came to rest
+**Upgrading from 0.5:** install the signed 0.6.0 package explicitly before, or right at, the first
+start on kernel 0.12.0; the kernel image does not bundle it. If a server ran kernel 0.12.0 with
+tasks 0.5, series generators (also those of modules that require `tasks`) came to rest
 after three hours: resume them after installing 0.6.0 ([CHANGELOG](CHANGELOG.md)).
 
 **Giving access by hand:** a tenant administrator creates a room, places the tasks in it and assigns
@@ -161,8 +162,10 @@ instead of failing on them:
 - **Completing by someone other than the owner** under a frozen template answers `"pending": true`;
   the owner's generator ends the series at its next run.
 - **When the next occurrence stays pending** (`"pending": true`): the owner may not create it, there
-  is no room for it (`"reason": "no_room"`), or the parent task may be read but not written
-  (`"reason": "parent_not_writable"`). `advance` answers these cases with success, so the generator
+  is no room for it, or the parent task may be read but not written. The answer names
+  `"reason": "parent_not_writable"` for the parent; for the missing room only `advance` adds
+  `"reason": "no_room"`, while `complete`, `onDone` and `adoptSeries` answer `"pending": true`
+  alone. `advance` answers these cases with success, so the generator
   stays active and creates the successor at its first run after the rights fit. Only refusals the
   module cannot foresee are errors. The kernel rests a generator after three failed runs in a row,
   until a tenant administrator resumes it (`POST /v1/generators/{id}/resume`; missed runs are not

@@ -35,9 +35,9 @@ how the module is built is in [../architecture.md](../architecture.md).
 - **Kernel version.** The module requires the module `base` (the kernel). The released 0.5.0 is built
   and checked against the kernel 0.11 line. 0.6.0 is made for the kernel 0.12: the CI builds it and
   checks its catalog against the kernel tag `v0.12.0`; that it loads and runs on a server is
-  verified by a server test on a test instance, not by the CI. Use the version of
-  `tasks` that the kernel image of your release bundles, or a newer `tasks` release made for the same
-  kernel line.
+  verified by a server test on a test instance, not by the CI. The kernel image 0.12.0 bundles an
+  older `tasks` that does not fit it; install the signed 0.6.0 package explicitly
+  ([Upgrading from 0.5 to 0.6.0](#upgrading-from-05-to-060)).
 - **Versions.** The latest release is 0.5.0. The repository holds 0.6.0, an interim version for the
   kernel 0.12, not released yet: it loads on the kernel 0.12, but assigning a task gives no access in
   it ([Interim version 0.6.0](#interim-version-060)). i3cm is not stable before 1.0: pin exact versions
@@ -46,8 +46,9 @@ how the module is built is in [../architecture.md](../architecture.md).
 ## Installing and upgrading
 
 **The bundled version.** At start the server copies the mandatory modules from the image into the
-modules directory when they are missing or came from an older image. A new kernel image therefore
-brings a new `tasks` without any step of yours.
+modules directory when they are missing or came from an older image. A new kernel image brings the
+`tasks` it bundles without any step of yours; check which version that is. The kernel image 0.12.0
+bundles an older `tasks` than 0.6.0, so install 0.6.0 yourself (below).
 
 **A newer version than the bundled one.** Install the signed package like any module (details in the
 kernel's [tenants-and-modules.md](https://github.com/i3cm-org/i3cm-base/blob/main/docs/operator/tenants-and-modules.md#installing-modules)):
@@ -66,7 +67,8 @@ package again.
 tenant to the installed version: the module's profiles get the rights of the new version, a missing
 module room or carrier is created, and the carrier keeps its profile. The current versions declare no
 lifecycle hooks (`activate`, `upgrade`): an upgrade migrates no data, and all tasks, deadlines and
-series stay as they are. The series generators of existing series (see below) keep running.
+series stay as they are. The series generators of existing series (see below) keep running, except
+after tasks 0.5 ran on the kernel 0.12.0: see [Upgrading from 0.5 to 0.6.0](#upgrading-from-05-to-060).
 
 ## Interim version 0.6.0
 
@@ -88,8 +90,10 @@ module sync creates `tasks-trays` also in tenants where the module is already ac
 
 ## Upgrading from 0.5 to 0.6.0
 
-Install 0.6.0 together with the kernel 0.12.0, which bundles it, so that tasks 0.5 never starts on
-that kernel. If it did, the kernel left out tasks 0.5 and every module that requires `tasks`:
+Install the signed 0.6.0 package explicitly, before or right at the first start on the kernel 0.12.0
+(`i3cm-server module install tasks-0.6.0.tar.gz`, in force after the next start). The kernel image
+0.12.0 does not bundle 0.6.0, and a 0.5 you installed by hand would be kept; either way tasks would
+not load on that kernel and its series would come to rest. If that happened, the kernel left out tasks 0.5 and every module that requires `tasks`:
 
 - `schedule:escalate` (and the schedules of those modules) was deleted; installing 0.6.0 creates it
   anew and active, without its earlier run log. Nothing was escalated meanwhile.
@@ -103,9 +107,10 @@ failures.
 
 ## Testing on a server
 
-0.6.0 is checked by the CI against the kernel's catalog only; whether it loads and behaves on the
-kernel 0.12.0 is shown on a test instance. Install it once in a new tenant and once over a tenant
-that ran 0.5, then check:
+0.6.0 is checked by the CI only against the catalog of the kernel tag `v0.12.0`; whether it loads
+and behaves is shown on a test instance running the kernel 0.12.0, the release it is made for.
+Install the signed package explicitly, once in a new tenant and once over a tenant that ran 0.5,
+then check:
 
 - **Loading:** the module loads without `module.conditions_unsupported`; the room `tasks-trays`
   exists in both tenants; the tenant records version 0.6.0; `complete`, `advance` and `escalate`
@@ -253,22 +258,25 @@ of each series generator catches up on what is due.
 ## Planned (in progress)
 
 The following is decided for the next version of the module for the kernel 0.12 and is **not** part
-of the current releases or of 0.6.0:
+of 0.6.0:
 
 - Access for assignees and escalation targets through rooms the module keeps per account or group
-  (module room `tasks-trays`), instead of rights with conditions, which the kernel 0.12 no longer
-  accepts in packages. Anyone who may write a task can grant access to it by assigning, limited to the
-  rights they hold. See decision [0010](../decisions/0010-assignee-access-through-trays.md).
+  in the module room `tasks-trays` (trays), filled by placement rules of the kernel. Anyone who may
+  write a task can grant access to it by assigning, limited to the rights they hold. See decision
+  [0010](../decisions/0010-assignee-access-through-trays.md).
 - On upgrade, the module's migration only attaches the trays of existing accounts and groups. The
   kernel then recomputes the placements of existing tasks in the background, in batches, after the
   upgrade hooks; until it has finished, the new access does not yet reach every existing task. In
-  normal operation an order that would move too many placements is reported as oversized.
+  normal operation an order that would move too many placements is reported as oversized, and the
+  escalation budget also counts the placements an escalation causes in trays.
 - A daily repair schedule run as `tasks:system` removes tray rooms of accounts and groups that no
   longer exist and tray rooms left empty. Deleting an account or group that holds trays ends its tray
   links and is not blocked by them.
-- Escalation and series change: a cost budget per run with skipped and truncated results, frozen tasks
-  skipped and reported, series ending when their template or parent is frozen, and a room choice for
-  the next occurrence ([0011](../decisions/0011-escalation-and-series-under-rooms.md)).
+- The next occurrence of a series is created by the kernel in the same ordinary rooms and under the
+  same parent as the completed one, without the module choosing a room
+  ([0013](../decisions/0013-next-occurrence-in-the-same-rooms.md)).
+- A series that waits for a successor is marked on its template, with the reason, and listed in a
+  view of waiting series.
 
 That version will require the kernel 0.12 (declared through `requires`) and will be described here
 when it is released.
