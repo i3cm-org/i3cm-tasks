@@ -59,6 +59,10 @@ task will give access ([decision 0012](docs/decisions/0012-interim-version-witho
 2. On the kernel 0.12 the rights on a task reach its subtasks, also in rooms where the person has no
    rights.
 
+**Upgrading from 0.5:** install 0.6.0 together with the kernel 0.12.0 image. If a server ran kernel
+0.12.0 with tasks 0.5, series generators (also those of modules that require `tasks`) came to rest
+after three hours: resume them after installing 0.6.0 ([CHANGELOG](CHANGELOG.md)).
+
 **Giving access by hand:** a tenant administrator creates a room, places the tasks in it and assigns
 `tasks:assignee` to the person at that room (`POST /v1/assignments` with `room`). Giving
 `tasks:reader` or `tasks:worker` instead opens all tasks.
@@ -131,7 +135,11 @@ Details for tenant administrators: [Interim version 0.6.0](docs/tenant-admin/REA
   [the room of the next occurrence](docs/developer/operations.md#the-room-of-the-next-occurrence).
 - **Escalation:** every hour overdue tasks and deadlines against us whose reminder date has come
   get `escalatedAt`, and their `escalateTo` targets become assignees
-  ([operations.md](docs/developer/operations.md#escalate)).
+  ([operations.md](docs/developer/operations.md#escalate)). On kernel 0.12.0 a run fails as a
+  whole while another account holds a lock on an overdue task; after three such runs
+  `schedule:escalate` rests until a tenant administrator resumes it
+  (`POST /v1/generators/{id}/resume`). Kernel 0.12.1 is to count such conflicts no longer as
+  failures.
 
 ## Frozen tasks
 
@@ -148,14 +156,18 @@ instead of failing on them:
   can no longer be completed; the generator's next hourly run ends the series.
 - **A frozen completed occurrence** still gets its successor; it is only not marked `advancedAt`.
 - **A frozen open occurrence** (template and parent not frozen) can never be completed: the series
-  stands still, and its generator runs every hour without effect until the rule is emptied or the
-  template frozen.
+  stands still, and its generator runs without effect until the rule is emptied or the template
+  frozen.
 - **Completing by someone other than the owner** under a frozen template answers `"pending": true`;
   the owner's generator ends the series at its next run.
 - **When the next occurrence stays pending** (`"pending": true`): the owner may not create it, there
-  is no room for it (`tasks.no_room`), or the parent task may be read but not written (`"reason":
-  "parent_not_writable"`). The generator reports it every hour until the rights change or someone
-  adopts the series.
+  is no room for it (`"reason": "no_room"`), or the parent task may be read but not written
+  (`"reason": "parent_not_writable"`). `advance` answers these cases with success, so the generator
+  stays active and creates the successor at its first run after the rights fit. Only refusals the
+  module cannot foresee are errors. The kernel rests a generator after three failed runs in a row,
+  until a tenant administrator resumes it (`POST /v1/generators/{id}/resume`; missed runs are not
+  made up), and at once when its owner account is deactivated or deleted (then another account takes
+  the series over with `adoptSeries`; resuming does not help).
 - **Known gap until the kernel can create an object under the same parent as another:** if the
   acting identity cannot read the parent task of an occurrence, the module does not see it; the
   successor is created without that parent, and a frozen parent of that kind does not end the

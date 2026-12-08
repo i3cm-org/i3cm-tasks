@@ -16,6 +16,16 @@ test instances and demonstrations, not for tenants whose people work on their ta
   `tasks:assignee` or `tasks:escalation` that was made **at a room** rather than in the root room:
   under 0.6.0 such an assignment gives every task in that room and below it.
 - Do not assign profiles at the module room `tasks` while 0.6.0 is installed (see series below).
+- **Upgrading from 0.5 on a server with kernel 0.12.0:** install 0.6.0 together with the kernel
+  (it comes with the kernel image as a mandatory module), so that tasks 0.5 never starts on kernel
+  0.12.0. If a server did run kernel 0.12.0 with tasks 0.5, the kernel left tasks out, and also
+  every module that requires `tasks`. Meanwhile the schedule `schedule:escalate` (and the schedules
+  of those modules) was deleted; installing 0.6.0 creates it anew, without its old run log. The
+  generators of the series (and other generators that call those modules) failed every hour and,
+  after three failed runs, came to rest. After installing 0.6.0, as tenant administrator in every
+  tenant: list the generators (`GET /v1/generators`) and resume each resting one of `tasks` and of
+  the modules that require it (`POST /v1/generators/{id}/resume`). Kernel 0.12.1 is to skip such
+  runs instead of counting them as failures.
 
 ### Access and profiles
 
@@ -34,6 +44,11 @@ test instances and demonstrations, not for tenants whose people work on their ta
 - New module room `tasks-trays`, created by the module sync also in tenants where the module is
   already active. The module declares its colour (`color`), which the current kernel ignores.
 
+### Views
+
+- New view "Escalated to me" (`escalatedToMe`): the tasks whose escalation targets include the
+  account or one of its groups.
+
 ### Operations
 
 - `onDone` is marked `hookOnly`: only its hook runs it; direct calls are refused with
@@ -44,8 +59,15 @@ test instances and demonstrations, not for tenants whose people work on their ta
 
 - The next occurrence is created in a room of the completed one that the acting identity reads
   and may create tasks in; otherwise in the module room `tasks`, if it may create a task beside
-  the completed one; otherwise it stays pending (`"pending": true`) and the generator reports
-  `tasks.no_room` every hour. The module reads no rooms on its own account.
+  the completed one; otherwise it stays pending (`"pending": true`). The module reads no rooms on
+  its own account.
+- `advance` answers the cases the module tells before writing with success, `"pending": true` and a
+  `reason` (`no_room`, `parent_not_writable`), no longer with an error: the generator does not count
+  them as failed runs, stays active and creates the successor at the first run after the rights
+  fit. Only refusals the module cannot foresee stay errors; the kernel rests a generator after
+  three failed runs in a row (resume it with `POST /v1/generators/{id}/resume`) and at once when
+  its owner account is deactivated or deleted (then another account takes the series over with
+  `adoptSeries`).
 - Known gaps until the kernel can create an object in the same rooms and under the same parent as
   another: successors of identities that read no rooms (an ordinary worker) move to `tasks` and
   stay there in later versions; completing fails with `rights.denied` for someone who may create
@@ -53,27 +75,36 @@ test instances and demonstrations, not for tenants whose people work on their ta
   a room the occurrence has only through its parent may be chosen; a parent task the identity
   cannot read is left out of the successor.
 - A parent task the identity may read but not write leaves the successor pending
-  (`"reason": "parent_not_writable"`; `advance` answers `tasks.parent_not_writable`, 422). The
-  parent is never dropped for that reason.
+  (`"reason": "parent_not_writable"`). The parent is never dropped for that reason.
 
 ### Frozen tasks
 
 - Escalation leaves frozen tasks out (`_frozen = false` in its filters): they are neither
   escalated nor named. A task frozen during a run is skipped with the reason `frozen`.
 - Escalation counts a cost budget per run, looks at no more than 2,000 candidates and answers
-  `{"escalated", "skipped", "truncated"}`.
+  `{"escalated", "skipped", "truncated"}`. An error of a run names the task in `params.task`.
+- On kernel 0.12.0 a run of `escalate` fails as a whole when someone holds a lock on an overdue
+  task; after three such hours `schedule:escalate` rests until resumed. Kernel 0.12.1 is to count
+  such conflicts no longer as failures.
 - A series ends, with `"seriesEnded": true, "frozen": true`, when its template or the parent task of
   its current occurrence is frozen; a done occurrence that is not frozen gets `advancedAt`. A frozen
   completed occurrence still gets its successor, without the mark.
+- Freezing a parent freezes the occurrence with it, so it can no longer be completed; the
+  generator's next run ends the series. A parent frozen just while a successor is being created
+  makes the kernel refuse the order with `object.frozen` and abort it, completing included; the
+  next run of the generator ends the series.
+- An open current occurrence that is frozen (template and parent not frozen) can never be
+  completed: the series stands still while its generator runs without effect.
 
 ### For developers
 
-- New errors: `tasks.no_room` (422), `tasks.parent_not_writable` (422).
+- New errors: `tasks.no_room` (422), `tasks.parent_not_writable` (422); `advance` answers both
+  with `pending` and `reason` instead.
 - The type `tasks:Tray` and the code for trays, migration and repair are in the repository but
   not declared or dispatched; they belong to the next version.
 - `test/module.test.mjs` checks the module declaration; the CI runs it.
 
 ## 0.5.0
 
-Tasks, deadlines as a facet, eleven views, the calendar page, series from recurrence rules and
+Tasks, deadlines as a facet, ten views, the calendar page, series from recurrence rules and
 hourly escalation, built for the kernel 0.11 line.

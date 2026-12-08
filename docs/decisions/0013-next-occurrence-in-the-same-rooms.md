@@ -23,7 +23,8 @@ not read must not be revealed to it, also not by the module acting on its own ac
    acting identity in each room and on the parent without naming either. The module chooses no room
    and reads no parent.
 2. If the answer is no, no order is tried: completing leaves the successor pending, and the
-   generator's run reports an error every hour. The successor is never created elsewhere or without
+   generator's run succeeds with the reason, so the generator stays active and creates the
+   successor once the rights fit. The successor is never created elsewhere or without
    its parent for that reason.
 3. If the completed occurrence lies in no ordinary room any more (only in trays or through its
    parent), the successor is created in the module room `tasks`, under the same parent.

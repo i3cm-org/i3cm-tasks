@@ -191,7 +191,7 @@ Decided in [0010](decisions/0010-assignee-access-through-trays.md),
 - The next occurrence is created by the kernel "in the same rooms" and "under the same parent" as the
   completed one, checked with the rights of the acting identity, without the module reading or naming
   rooms or the parent; if the completed one lies in no ordinary room any more, in `tasks`. Where that
-  is refused, completing leaves it pending and `advance` answers with an error.
+  is refused, completing and `advance` leave it pending with the reason; the generator stays active.
 - Deleting an account or group that holds trays ends its tray links; the daily repair removes tray
   rooms left empty.
 
