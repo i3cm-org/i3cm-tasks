@@ -8,7 +8,7 @@ read the entry of every version you skip.
 0.6.0 loads on the kernel 0.12, which refuses rights with conditions. It is an interim version:
 **assigning a task or naming an escalation target gives nobody access to it yet.** It is meant for
 test instances and demonstrations, not for tenants whose people work on their tasks only through
-`tasks:assignee` or `tasks:escalation`. The CI builds and checks it against kernel tag `v0.12.0`.
+`tasks:assignee` or `tasks:escalation`. The CI builds and checks it against kernel tag `v0.12.6`.
 
 ### Before you install
 
@@ -84,6 +84,10 @@ test instances and demonstrations, not for tenants whose people work on their ta
   escalated nor named. A task frozen during a run is skipped with the reason `frozen`.
 - Escalation counts a cost budget per run, looks at no more than 2,000 candidates and answers
   `{"escalated", "skipped", "truncated"}`. An error of a run names the task in `params.task`.
+- Escalation asks only for write on `tasks:Task` (`write@tasks:Task`); on the kernel 0.12
+  `may(id, "write")` asks for every type of the object: a task that also carries a type of another module (a project step, for example) is
+  escalated without any right of `tasks:system` on that type. A task the module's account may not
+  write is skipped with `not_writable`.
 - On kernel 0.12.0 a run of `escalate` fails as a whole when someone holds a lock on an overdue
   task; after three such hours `schedule:escalate` rests until resumed. Kernel 0.12.1 is to count
   such conflicts no longer as failures.

@@ -34,9 +34,9 @@ how the module is built is in [../architecture.md](../architecture.md).
   development instance.
 - **Kernel version.** The module requires the module `base` (the kernel). The released 0.5.0 is built
   and checked against the kernel 0.11 line. 0.6.0 is made for the kernel 0.12: the CI builds it and
-  checks its catalog against the kernel tag `v0.12.0`; that it loads and runs on a server is
-  verified by a server test on a test instance, not by the CI. The kernel image 0.12.0 bundles an
-  older `tasks` that does not fit it; install the signed 0.6.0 package explicitly
+  checks its catalog against the kernel tag `v0.12.6`; that it loads and runs on a server is
+  verified by a server test on a test instance, not by the CI. The kernel images 0.12.0 and 0.12.6
+  bundle an older `tasks` that does not fit them; install the signed 0.6.0 package explicitly
   ([Upgrading from 0.5 to 0.6.0](#upgrading-from-05-to-060)).
 - **Versions.** The latest release is 0.5.0. The repository holds 0.6.0, an interim version for the
   kernel 0.12, not released yet: it loads on the kernel 0.12, but assigning a task gives no access in
@@ -107,8 +107,8 @@ failures.
 
 ## Testing on a server
 
-0.6.0 is checked by the CI only against the catalog of the kernel tag `v0.12.0`; whether it loads
-and behaves is shown on a test instance running the kernel 0.12.0, the release it is made for.
+0.6.0 is checked by the CI only against the catalog of the kernel tag `v0.12.6`; whether it loads
+and behaves is shown on a test instance running a kernel of the 0.12 line it is made for.
 Install the signed package explicitly, once in a new tenant and once over a tenant that ran 0.5,
 then check:
 

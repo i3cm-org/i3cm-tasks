@@ -1024,7 +1024,11 @@ impl<'a> As<'a> {
             match op["op"].as_str().unwrap() {
                 "update" => {
                     let id = op["id"].as_str().unwrap();
-                    self.check_write(id)?;
+                    // assumed: the kernel asks write on each type the update writes, not on every
+                    // type of the object (`may(id, "write@ns:Type")` answers for one of them)
+                    for t in op["types"].as_object().unwrap().keys() {
+                        self.check_write_type(id, Some(t))?;
+                    }
                     let mut objects = k.objects.borrow_mut();
                     let o = objects.get_mut(id).ok_or_else(not_found)?;
                     for (t, values) in op["types"].as_object().unwrap() {
@@ -2845,6 +2849,56 @@ fn an_escalated_task_lies_in_both_rooms_of_the_target() {
         ])
     );
     assert!(e.may("t", "write").unwrap());
+}
+
+#[test]
+fn a_task_with_a_facet_of_another_module_is_escalated() {
+    // the carrier has no right on the other module's type, only on tasks:Task
+    let k = world();
+    k.give_tray("e");
+    k.add_task(
+        "t",
+        "r1",
+        json!({ "status": "open", "eligible": true }),
+        json!({ "escalateTo": ["e"] }),
+    );
+    {
+        let mut objects = k.objects.borrow_mut();
+        let t = objects.get_mut("t").unwrap();
+        t["parts"]
+            .as_array_mut()
+            .unwrap()
+            .push(json!({ "type": "projects:Step", "attributes": {} }));
+    }
+    let system = k.who(SYSTEM);
+    assert!(!system.may("t", "write").unwrap());
+    assert!(system.may("t", "write@tasks:Task").unwrap());
+    let r = k.request(SYSTEM, "escalate", &json!({})).unwrap();
+    assert_eq!(
+        r,
+        json!({ "escalated": ["t"], "skipped": [], "truncated": false })
+    );
+    assert_eq!(k.refs("t", "assignees"), json!(["e"]));
+
+    // with the facet still there, a task part the identity may not write is skipped
+    let k = world();
+    k.give_tray("e");
+    k.add_task(
+        "t",
+        "r1",
+        json!({ "status": "open", "eligible": true }),
+        json!({ "escalateTo": ["e"] }),
+    );
+    k.objects.borrow_mut().get_mut("t").unwrap()["parts"]
+        .as_array_mut()
+        .unwrap()
+        .push(json!({ "type": "projects:Step", "attributes": {} }));
+    // an account that reads tasks but writes none
+    let r = k.request("reader", "escalate", &json!({})).unwrap();
+    assert_eq!(
+        r,
+        json!({ "escalated": [], "skipped": [{ "id": "t", "reason": "not_writable" }], "truncated": false })
+    );
 }
 
 #[test]

@@ -1313,8 +1313,9 @@ pub const ESCALATE_TASKS: &str =
     "due < now() and status != 'done' and escalatedAt.empty() and _frozen = false";
 
 /// Why a task cannot be escalated now, as far as can be told before writing: gone since the query,
-/// frozen, or not writable for the handle's identity. Locks are not shown in the view nor in `may`,
-/// so a lock held by someone else aborts the run.
+/// frozen, or its task part not writable for the handle's identity. Only `tasks:Task` is asked: a
+/// facet of another module on the same object needs no right of ours. Locks are not shown in the
+/// view nor in `may`, so a lock held by someone else aborts the run.
 fn escalation_blocker(
     host: &dyn Host,
     view: &Value,
@@ -1323,7 +1324,7 @@ fn escalation_blocker(
     if is_frozen(view) {
         return Ok(Some("frozen"));
     }
-    match host.may(id, "write") {
+    match host.may(id, &format!("write@{TASK}")) {
         Ok(true) => Ok(None),
         Ok(false) => Ok(Some("not_writable")),
         Err(e) if is_not_found(&e) => Ok(Some("gone")),
