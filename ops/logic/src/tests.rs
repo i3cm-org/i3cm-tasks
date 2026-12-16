@@ -2879,6 +2879,26 @@ fn a_task_with_a_facet_of_another_module_is_escalated() {
         json!({ "escalated": ["t"], "skipped": [], "truncated": false })
     );
     assert_eq!(k.refs("t", "assignees"), json!(["e"]));
+
+    // with the facet still there, a task part the identity may not write is skipped
+    let k = world();
+    k.give_tray("e");
+    k.add_task(
+        "t",
+        "r1",
+        json!({ "status": "open", "eligible": true }),
+        json!({ "escalateTo": ["e"] }),
+    );
+    k.objects.borrow_mut().get_mut("t").unwrap()["parts"]
+        .as_array_mut()
+        .unwrap()
+        .push(json!({ "type": "projects:Step", "attributes": {} }));
+    // an account that reads tasks but writes none
+    let r = k.request("reader", "escalate", &json!({})).unwrap();
+    assert_eq!(
+        r,
+        json!({ "escalated": [], "skipped": [{ "id": "t", "reason": "not_writable" }], "truncated": false })
+    );
 }
 
 #[test]
