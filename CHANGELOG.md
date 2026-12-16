@@ -3,7 +3,7 @@
 Notable changes per version of the `tasks` module, newest first. i3cm is not stable before 1.0;
 read the entry of every version you skip.
 
-## 0.6.0 — interim version for the kernel 0.12 (unreleased)
+## 0.6.0 — interim version for the kernel 0.12 (2026-12-16)
 
 0.6.0 loads on the kernel 0.12, which refuses rights with conditions. It is an interim version:
 **assigning a task or naming an escalation target gives nobody access to it yet.** It is meant for
