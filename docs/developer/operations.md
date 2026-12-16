@@ -295,7 +295,8 @@ runs.
 **Frozen tasks are no candidates:** a frozen overdue task or deadline is neither escalated nor named
 in the answer, in any run. What can be told before writing is skipped and named instead: a task gone
 since the query (`gone`), one frozen between the query and the order (`frozen`), one the identity
-may not write (`not_writable`), one too large for any run (`oversized`). Any other refusal ends the
+may not write (`not_writable`; only `write@tasks:Task` is asked, so a type of another module on the
+same task needs no right of the module's account), one too large for any run (`oversized`). Any other refusal ends the
 run with the kernel's error and `params.task`; nothing is escalated then. Such a failed run counts
 for the kernel: after three in a row `schedule:escalate` rests until a tenant administrator resumes
 it. On kernel 0.12.0 a lock another account holds on an overdue task is such a refusal (module code
