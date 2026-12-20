@@ -169,9 +169,9 @@ Checked by `checkRule` on create, update, attach and detach ([operations](operat
 
 - on an object that carries another module's type, only the carrier of one of those modules (from
   kernel 0.12.9 also its drones) attaches or detaches `tasks:Task` (`tasks.part_reserved`, since
-  0.7.0-alpha.12); on an object of `dms` and `tpl`, either. A person's own task about such an
-  object is a `tasks:Task` object of its own that refers to it with `concerns`;
-
+  0.7.0-alpha.12); on an object that carries types of `dms` and `tpl`, the carrier of either
+  module may. A person's own task about such an object is a `tasks:Task` object of its own that
+  refers to it with `concerns`;
 - attaching to an existing object without a role and without an assignee is refused
   (`tasks.no_responsible`); objects created together with the task are not checked for this;
 - a role that is not a profile name is refused on every write; when the order writes the role, it

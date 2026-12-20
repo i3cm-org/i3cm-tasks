@@ -132,7 +132,10 @@ end of the link, on the end state. The whole order is refused when:
   also a drone of one): `tasks.part_reserved` (`params`: `id`, `modules`; since 0.7.0-alpha.12).
   The carrier of any module whose type the object carries counts, e.g. `tpl` on a `dms:Document`
   or `dms` on a `mail:Mail`; it is recognised as for `tasks.role_reserved`. The same holds for
-  detaching (below). Checked before anything else, in every phase that sees the attach. A task of
+  detaching (below). Checked before anything else, in every phase that sees the attach: an order
+  that attaches the task first and the other module's type in a later operation passes the
+  `after` call and is caught at commit only from kernel 0.12.9 on. The object's types count as the
+  identity sees them. A task of
   one's own about such an object is a `tasks:Task` object of its own that refers to it with
   `concerns`;
 - `tasks:Task` was attached to an existing object with neither a `role` nor an assignee:
