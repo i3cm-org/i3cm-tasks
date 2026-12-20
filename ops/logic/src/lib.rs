@@ -1138,9 +1138,10 @@ fn role_namespace(role: &str) -> Option<&str> {
 }
 
 /// A task with a responsible role belongs to a process of another module: the role is a profile
-/// name; when the order writes it (`written`), of a module whose type the object carries. The task is neither a series nor a subtask, nor the
-/// whole of subtasks. A series would not carry the module's type on, and `parent` is `@partOf`: the
-/// module's object would become part of another task, or other tasks part of it.
+/// name; when the order writes it (`written`), of a module whose type the object carries. The task
+/// is neither a series nor a subtask, nor the whole of subtasks. A series would not carry the
+/// module's type on, and `parent` is `@partOf`: the module's object would become part of another
+/// task, or other tasks part of it.
 fn check_role(
     host: &dyn Host,
     view: &Value,

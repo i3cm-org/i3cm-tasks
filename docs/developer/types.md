@@ -108,15 +108,21 @@ The task part grants nothing; rights come only from profiles.
 ```ts
 export const module = { name: "dms", requires: ["base", "tasks"], version: "…" };
 export const profiles: ProfileDef[] = [
+  // the responsible role of the process
   { name: "channelOwner", rights: [
     { sign: "+", art: ["read", "write"], types: ["tasks:Task", "dms:Channel"], room: "dms" } ] },
+  // the module's own account: attaches, updates and detaches the task
+  { name: "system", rights: [
+    { sign: "+", art: ["read", "create", "write", "delete"], types: ["tasks:Task"], room: "dms" } ] },
 ];
+export const carriers: CarrierDef[] = [ { name: "system", profiles: ["system"] } ];
 ```
 
 ### Where the task shows
 
 The views of this module show an attached task like any other: `mine` when the person is among the
-`assignees`, the views by date when `due` (or `deferredTo`, `followUpAt`) is set. No view lists tasks
+`assignees`, the views by date when `due` or `deferredTo` is set (`followUps` shows only tasks that are
+`waiting`). No view lists tasks
 by role yet; a person who holds the role finds them only when they are also assigned or have a date.
 Set `due` or an assignee, or let the module bring its own view filtered on `role`. A filter by the
 profiles a person holds is planned together with the kernel.

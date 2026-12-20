@@ -29,7 +29,8 @@ tasks with `tasks:assignee` alone.
 
 **Tasks of other modules (0.7.0-alpha.1).** A module can attach a task to one of its objects and name
 a responsible role: one of its own profiles, such as `mail:processOwner`. Whoever holds that profile
-receives that module's tasks, and the profile, not `tasks`, gives them access. Assign it like any
+is responsible for that module's tasks, and the profile, not `tasks`, gives them access; no view of
+`tasks` lists tasks by role yet ([Where the task shows](../developer/types.md#where-the-task-shows)). Assign it like any
 profile of that module; the module's documentation names it.
 
 | Profile | Grants (0.6.0) | Give it to |
