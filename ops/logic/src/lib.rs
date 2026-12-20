@@ -1126,9 +1126,9 @@ pub fn check_rule(host: &dyn Host, params: &Value) -> Result<Value, String> {
     }
     // the task part of another module's object hung under a task would make that object a part of
     // the task's whole (rights over the whole); refused when an order creates, attaches or links
-    // it, so that objects of earlier versions are not stuck on every update
+    // it there, so that objects of earlier versions are not stuck on updates or new subtasks
     if role.is_none()
-        && !events(params).all(|op| op["op"] == "update")
+        && hangs_under_parent(params)
         && let (Some(parent), Some(foreign)) = (first_end(&view, "parent"), foreign_type(&view))
     {
         return Err(error_with(
@@ -1166,10 +1166,20 @@ fn events(params: &Value) -> impl Iterator<Item = &Value> {
         .chain(single)
 }
 
-/// Whether the order writes `due` or `dueDate` on the task (also `null`): only then is it held to
-/// carry not both.
-/// A type of another module the object carries, as far as the view shows it (`types`, else the
-/// readable `parts`).
+/// Whether the order puts this task under a parent: creates or attaches it, or links its own end
+/// `parent` (not a subtask under it, which the kernel reports to the parent as `subtasks`).
+fn hangs_under_parent(params: &Value) -> bool {
+    let triggers = params["triggers"].as_array();
+    let single = triggers.is_none().then_some(params);
+    triggers.into_iter().flatten().chain(single).any(|t| {
+        matches!(t["op"]["op"].as_str(), Some("create" | "attach"))
+            || (t["on"] == "link" && t["end"] == "parent")
+            || (t["on"].is_null() && t["op"].is_null())
+    })
+}
+
+/// A type of another module the object carries (not `tasks` nor `base`), as far as the view shows
+/// it (`types`, else the readable `parts`).
 fn foreign_type(view: &Value) -> Option<String> {
     let listed = view["types"]
         .as_array()
@@ -1184,7 +1194,7 @@ fn foreign_type(view: &Value) -> Option<String> {
     listed
         .chain(parts)
         .filter_map(Value::as_str)
-        .find(|t| !t.starts_with("tasks:"))
+        .find(|t| !t.starts_with("tasks:") && !t.starts_with("base:"))
         .map(String::from)
 }
 

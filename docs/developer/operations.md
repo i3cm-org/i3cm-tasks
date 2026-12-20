@@ -101,10 +101,10 @@ under a parent (since 0.7.0-alpha.5; for the task at each end of the link), on t
   identity may read it) has a `role`: `tasks.role_not_allowed` (`params`: `id`, `with`:
   `recurrence`, `parent` or `subtasks`; `with: "parent"` and `parent` when the parent has the role);
 - the order creates, attaches or links the task under a parent, and the object carries a type of
-  another module (as far as the identity's view of it shows): `tasks.part_not_allowed` (`params`:
+  another module (neither `tasks` nor `base`; as far as the identity's view of it shows): `tasks.part_not_allowed` (`params`:
   `id`, `type`, `parent`; since 0.7.0-alpha.5). Through `parent` the object would become a part of
-  the parent's whole and be read and deleted with it. Orders that only update such an object are
-  not held to it;
+  the parent's whole and be read and deleted with it. Orders that only update such an object, or
+  link a subtask under it, are not held to it;
 - `tasks:Task` was attached to an existing object with neither a `role` nor an assignee:
   `tasks.no_responsible` (`params`: `id`). Objects created together with the task are not checked
   for this. The attach is looked for among all events of the order (`triggers`).

@@ -12,7 +12,7 @@ read the entry of every version you skip.
 - New refusal `tasks.part_not_allowed` (422): an order that creates, attaches or links a task under a
   parent on an object that carries another module's type, with or without a role. Hung under a
   task, the object would become a part of its whole (read and deleted with it). Orders that only
-  update such an object pass.
+  update such an object, or link a subtask under it, pass; types of `base` do not count.
 
 ## 0.7.0-alpha.4 — tasks due on a day carry only dueDate (2026-12-20)
 
