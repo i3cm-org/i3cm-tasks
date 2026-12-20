@@ -3,6 +3,19 @@
 Notable changes per version of the `tasks` module, newest first. i3cm is not stable before 1.0;
 read the entry of every version you skip.
 
+## 0.7.0-alpha.8 — attaching again starts a fresh run; attached tasks are not closed (2026-12-20)
+
+- Fix for kernels before 0.12.9: a `tasks:Task` detached and attached again brought back its old
+  values (`doneAt`, `escalatedAt`, an old due date, `status: done`). After an attach `checkRule`
+  now clears, as the carrier of `tasks`, every attribute of the task's run that the attach did not
+  write, and opens a task brought back closed when the attach names no status. A role brought back
+  is cleared only when the module's carrier attaches; `description` and references stay. Modules
+  that want a value on the new run write it in the attach itself.
+- New refusal `tasks.status_reserved` (422): a task with a `role` is not set to `done` or
+  `cancelled`, by anyone, `complete` included. An attached task ends only when its module detaches
+  it; people work on it and the module offers its own operation to accept a state. Tasks closed on
+  earlier versions are not stuck: only writing `status` is checked.
+
 ## 0.7.0-alpha.7 — a module's carrier is recognised in the hook (2026-12-20)
 
 - Fix: a carrier does not see `base:Registered` on its own account, so on alpha.6 every write of

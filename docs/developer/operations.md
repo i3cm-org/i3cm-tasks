@@ -107,6 +107,12 @@ under a parent (since 0.7.0-alpha.5; for the task at each end of the link), on t
   be read counts as no carrier. Any write of `role` counts, also of the value it has: clients that send
   whole parts leave `role` out unless they change it. A tenant administrator cannot change the role
   either; the module's own operations do;
+- the operation sets `status` of a task with a `role` to `done` or `cancelled`:
+  `tasks.status_reserved` (`params`: `id`, `status`; since 0.7.0-alpha.8). An attached task ends
+  only when the module detaches it, once its cause is gone; people work on it (`in_progress`,
+  `waiting`, notes) and the module offers its own operation to accept a state. This holds for
+  everyone, the module's carrier and `complete` included. Tasks closed earlier are not stuck: only
+  a write of `status` is held to it;
 - the task has a `role` and a `recurrence`, a `parent` or subtasks, or its parent task (when the
   identity may read it) has a `role`: `tasks.role_not_allowed` (`params`: `id`, `with`:
   `recurrence`, `parent` or `subtasks`; `with: "parent"` and `parent` when the parent has the role);
@@ -130,6 +136,14 @@ the operation; the checks on the end state (a rule, a role with a series, parent
 parent with a role, someone responsible) stay at commit, because a later operation of the same
 order may still settle them. Consequences:
 
+- **Attaching again** (until kernel 0.12.9): a `tasks:Task` that was detached and is attached again
+  brings back its old values. After an attach `checkRule` first clears, as the carrier of `tasks`,
+  what the attach did not write of the task's run (`due`, `dueDate`, `deferredTo`, `followUpAt`,
+  `plannedAt`, `doneAt`, `waitingFor`, `origin`, `recurrence`, `advancedAt`, `escalatedAt`) and
+  opens a task brought back `done` or `cancelled` when the attach names no status, then checks. A
+  role brought back is cleared only when the module's own carrier attaches; `description` and the
+  references (assignees, `concerns`, `parent`, `escalateTo`) are left as they are. Values another
+  hook wrote between the attach and `checkRule` are cleared as well; write them in the attach.
 - `due` and `dueDate` must be settled within the operation that writes one of them: write
   `due: null` or `dueDate: null` in the same update, not in a later operation of the order.
 - `tasks.no_responsible` needs to see the attach and is checked from kernel 0.12.9 on; on earlier
@@ -382,6 +396,7 @@ caller may read and write.
 | `tasks.unsupported_rrule` | 422 | the rule has parts the module does not support (`params`: `part`, `reason`) |
 | `tasks.no_room` | 422 | there is no room the next occurrence of a series may be created in (internal: `complete`, `onDone` and `adoptSeries` turn it into `"pending": true` without a reason, `advance` into `pending` with `reason: "no_room"`) |
 | `tasks.due_and_due_date` | 422 | an order wrote `due` or `dueDate`, and the task carries both; clear one in the same order (`params`: `id`) |
+| `tasks.status_reserved` | 422 | a task with a `role` set to `done` or `cancelled` (`params`: `id`, `status`) |
 | `tasks.role_reserved` | 422 | `role` of another module's object written by someone other than that module's carrier (`params`: `id`) |
 | `tasks.role_invalid` | 422 | `role` is not a profile name of a module whose type the object carries (`params`: `id`, `role`) |
 | `tasks.role_not_allowed` | 422 | a task with a `role` has a rule, a parent or subtasks, or a subtask is hung under it (`params`: `id`, `with`; `parent` in the second case) |

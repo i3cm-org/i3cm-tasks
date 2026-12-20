@@ -5763,3 +5763,169 @@ fn the_carrier_is_recognised_through_the_modules_own_carrier_inside_the_hook() {
         "tasks.role_reserved"
     );
 }
+
+#[test]
+fn attaching_again_does_not_bring_back_the_old_run() {
+    let k = Kernel::with(vec![
+        attached(
+            "rec",
+            "dms:Record",
+            json!({ "subject": "new message", "status": "done", "doneAt": "2026-12-01T10:00:00Z",
+                "escalatedAt": "2026-12-02T10:00:00Z", "due": "2026-12-01T09:00:00Z", "role": "dms:intakeResponsible" }),
+            json!({}),
+        ),
+        carrier("dms-carrier", "dms"),
+    ]);
+    let c = k.handle("dms-carrier", declared("checkRule"));
+    let attach = json!({ "phase": "after", "on": "create", "type": TASK, "id": "rec",
+        "op": { "op": "attach", "id": "rec", "types": { TASK: { "subject": "new message", "role": "dms:intakeResponsible", "dueDate": "2026-12-24" } } } });
+    {
+        let mut o = k.objects.borrow_mut();
+        o.get_mut("rec").unwrap()["parts"][1]["attributes"]["dueDate"] = json!("2026-12-24");
+    }
+    assert!(check_rule(&c, &attach).is_ok());
+    let t = k.objects.borrow()["rec"]["parts"][1]["attributes"].clone();
+    assert_eq!(t["status"], "open");
+    assert!(t.get("doneAt").is_none_or(Value::is_null));
+    assert!(t.get("escalatedAt").is_none_or(Value::is_null));
+    // the old time is gone, the day the attach wrote stays: no refusal for both dates
+    assert!(t.get("due").is_none_or(Value::is_null));
+    assert_eq!(t["dueDate"], "2026-12-24");
+    assert_eq!(t["role"], "dms:intakeResponsible");
+    // an update is no attach: nothing is reset
+    let update = after(
+        "rec",
+        json!({ "op": "update", "id": "rec", "types": { TASK: { "status": "done" } } }),
+    );
+    k.objects.borrow_mut().get_mut("rec").unwrap()["parts"][1]["attributes"]["escalatedAt"] =
+        json!("2026-12-03T10:00:00Z");
+    assert!(check_rule(&c, &update).is_ok());
+    assert_eq!(
+        k.objects.borrow()["rec"]["parts"][1]["attributes"]["escalatedAt"],
+        "2026-12-03T10:00:00Z"
+    );
+}
+
+#[test]
+fn a_first_attach_writes_nothing_and_the_commit_call_resets_nothing() {
+    let k = Kernel::with(vec![
+        attached(
+            "fresh",
+            "dms:Record",
+            json!({ "subject": "s", "status": "open", "role": "dms:intakeResponsible" }),
+            json!({}),
+        ),
+        attached(
+            "closed",
+            "dms:Record",
+            json!({ "subject": "s", "status": "done", "doneAt": "2026-12-01T10:00:00Z" }),
+            json!({}),
+        ),
+        carrier("dms-carrier", "dms"),
+    ]);
+    let c = k.handle("dms-carrier", declared("checkRule"));
+    let attach = |id: &str, values: Value| {
+        json!({ "phase": "after", "on": "create", "type": TASK, "id": id,
+            "op": { "op": "attach", "id": id, "types": { TASK: values } } })
+    };
+    let before = k.objects.borrow()["fresh"].clone();
+    assert!(
+        check_rule(
+            &c,
+            &attach(
+                "fresh",
+                json!({ "subject": "s", "status": "open", "role": "dms:intakeResponsible" })
+            )
+        )
+        .is_ok()
+    );
+    assert_eq!(k.objects.borrow()["fresh"], before);
+    // a status the attach writes stays, so does what it writes of the run
+    assert!(
+        check_rule(
+            &c,
+            &attach(
+                "closed",
+                json!({ "subject": "s", "status": "done", "doneAt": "2026-12-01T10:00:00Z" })
+            )
+        )
+        .is_ok()
+    );
+    assert_eq!(
+        k.objects.borrow()["closed"]["parts"][1]["attributes"]["status"],
+        "done"
+    );
+    // the commit call does not reset
+    let commit = json!({ "phase": "commit", "on": "create", "type": TASK, "id": "closed",
+        "triggers": [{ "op": { "op": "attach", "id": "closed", "types": { TASK: { "subject": "s" } } } }] });
+    let _ = check_rule(&c, &commit);
+    assert_eq!(
+        k.objects.borrow()["closed"]["parts"][1]["attributes"]["status"],
+        "done"
+    );
+}
+
+#[test]
+fn a_role_brought_back_is_cleared_only_when_the_modules_carrier_attaches() {
+    let k = Kernel::with(vec![
+        attached(
+            "rec",
+            "dms:Record",
+            json!({ "subject": "s", "status": "open", "role": "dms:intakeResponsible" }),
+            json!({ "assignees": ["p1"] }),
+        ),
+        carrier("dms-carrier", "dms"),
+        other("p1"),
+    ]);
+    let attach = json!({ "phase": "after", "on": "create", "type": TASK, "id": "rec",
+        "op": { "op": "attach", "id": "rec", "types": { TASK: { "subject": "s" } } } });
+    let role = || k.objects.borrow()["rec"]["parts"][1]["attributes"]["role"].clone();
+    // a person attaching leaves it: only the module writes the role
+    assert!(check_rule(&k.handle("caller", declared("checkRule")), &attach).is_ok());
+    assert_eq!(role(), "dms:intakeResponsible");
+    assert!(check_rule(&k.handle("dms-carrier", declared("checkRule")), &attach).is_ok());
+    assert!(role().is_null());
+}
+
+#[test]
+fn a_task_with_a_role_is_not_closed_by_anyone() {
+    let k = Kernel::with(vec![
+        attached(
+            "rec",
+            "dms:Record",
+            json!({ "subject": "s", "status": "done", "role": "dms:intakeResponsible" }),
+            json!({}),
+        ),
+        carrier("dms-carrier", "dms"),
+    ]);
+    let writes = |status: &str| {
+        after(
+            "rec",
+            json!({ "op": "update", "id": "rec", "types": { TASK: { "status": status } } }),
+        )
+    };
+    for who in ["caller", "dms-carrier"] {
+        let c = k.handle(who, declared("checkRule"));
+        assert_eq!(
+            err_id(check_rule(&c, &writes("done"))),
+            "tasks.status_reserved"
+        );
+    }
+    k.objects.borrow_mut().get_mut("rec").unwrap()["parts"][1]["attributes"]["status"] =
+        json!("cancelled");
+    assert_eq!(
+        err_id(check_rule(&k.who("caller"), &writes("cancelled"))),
+        "tasks.status_reserved"
+    );
+    // working on it stays open, and a task closed before is not stuck on other writes
+    k.objects.borrow_mut().get_mut("rec").unwrap()["parts"][1]["attributes"]["status"] =
+        json!("waiting");
+    assert!(check_rule(&k.who("caller"), &writes("waiting")).is_ok());
+    k.objects.borrow_mut().get_mut("rec").unwrap()["parts"][1]["attributes"]["status"] =
+        json!("done");
+    let note = after(
+        "rec",
+        json!({ "op": "update", "id": "rec", "types": { TASK: { "subject": "t" } } }),
+    );
+    assert!(check_rule(&k.who("caller"), &note).is_ok());
+}
