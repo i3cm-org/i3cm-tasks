@@ -3,6 +3,13 @@
 Notable changes per version of the `tasks` module, newest first. i3cm is not stable before 1.0;
 read the entry of every version you skip.
 
+## Unreleased
+
+- Documentation: the operator guide and the README describe the upgrade from 0.5 and locks on
+  overdue tasks as the kernel 0.12.1 and later handle them (runs of a module that is not loaded are
+  skipped, conflicts count as no failure, nothing rests); the behaviour of the kernel 0.12.0 stays
+  described as such.
+
 ## 0.7.0-alpha.2 — views for tasks by role, escalation without tray costs (2026-12-20)
 
 - New views `open` (every task that is not done, by status) and `roles` (open tasks with a role, by
