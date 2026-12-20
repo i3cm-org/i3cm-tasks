@@ -127,6 +127,8 @@ test("onDone and checkRule are for hooks only, only checkRule impersonates, none
 test("the module's account reads no rooms", () => {
   const system = block(moduleTs, "profiles").match(/name:\s*"system"[\s\S]*?\] \},/);
   assert.ok(system, "the profile system is declared");
+  // checkRule tells a module's carrier by base:Registered, read as the carrier of tasks
+  assert.match(system[0], /"base:Registered"/);
   assert.doesNotMatch(system[0], /"base:Room"/);
 });
 
