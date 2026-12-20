@@ -31,6 +31,7 @@ escalation).
 | `doneAt?` | `DateTime` | Set when the task is completed, cleared when it is set back from `done`. A task created as `done` gets none |
 | `waitingFor?` | `string` | Whom or what the task waits for while its status is `waiting` |
 | `origin?` | `string` | Where the task came from (a mail, a meeting, a module) |
+| `role?` | `string`, `@indexed` | Responsible role of a task another module attaches to an object of its process: a profile name `<ns>:<name>` of that module (since 0.7.0-alpha.1; see [Tasks from other modules](#tasks-from-other-modules)) |
 | `recurrence?` | `Recurrence` | RFC 5545 rule of a series, only on its template; only the [supported subset](operations.md#supported-rules) is accepted |
 | `advancedAt?` | `DateTime`, `@indexed` | On an occurrence: when the next occurrence was created after it, or the series ended with it. Guards against creating the next one twice |
 | `escalatedAt?` | `DateTime`, `@indexed` | When the task was escalated; empty means not escalated. Emptying it arms escalation again |
@@ -60,6 +61,92 @@ attributes and can be written by anyone with write on the task.
 | Occurrence | empty (a rule set here starts nothing) | the template | empty | empty |
 
 The template is itself the first task of the series; `COUNT` counts it.
+
+## Tasks from other modules
+
+Since 0.7.0-alpha.1. A module whose process needs a person (a decision, a release, or work its
+drones gave up on) does not create a task object of its own. It attaches `tasks:Task` to the object
+that is still unfinished. There is one state: the module's own attributes say what is open; the
+task part says who should act and carries the message.
+
+### What the module writes
+
+- `subject`: the message, one line the module keeps up to date (for example "Channel failing since
+  2026-12-18; 3 deliveries refused");
+- `status: "open"`;
+- `role`: the name of one of its own profiles that stands for the responsible role of the process,
+  `<ns>:<name>` with the namespace in lower case letters, digits and `-` and the name in letters,
+  digits, `_` and `-` (for example `mail:processOwner`); a blank role counts as none;
+- optionally `description`, `due`, `assignees` and `escalateTo`.
+
+Attaching, with an assignee in the same order, and taking the task off again:
+
+```json
+[{"op": "attach", "id": "<object>", "type": "tasks:Task",
+  "values": {"subject": "Channel failing since 2026-12-18", "status": "open", "role": "dms:channelOwner"}},
+ {"op": "link", "reference": "tasks:Task.assignees", "from": "<object>", "to": "<account or group>"}]
+```
+
+```json
+[{"op": "detach", "id": "<object>", "type": "tasks:Task"}]
+```
+
+### Rights
+
+The task part grants nothing; rights come only from profiles.
+
+- The module lists `tasks` in `requires`; then its profiles may name `tasks:Task`.
+- Its own account needs `read`, `create` (to attach), `write` and `delete` (to detach) on
+  `tasks:Task` in the rooms where its objects lie.
+- The profile that stands for the role gives `read` and `write` on `tasks:Task`, and what the module
+  wants to show of its own types, in those rooms. The tenant decides who holds it. Writing only the
+  task part needs `write` on `tasks:Task`, not on the module's type.
+- Assignees and escalation targets are only named: in the interim version they read the object only
+  through a profile they hold (see [README](../../README.md)). Holders of `tasks:reader` and
+  `tasks:worker`, which act from the root room, read or write the task part of attached tasks too.
+
+```ts
+export const module = { name: "dms", requires: ["base", "tasks"], version: "…" };
+export const profiles: ProfileDef[] = [
+  // the responsible role of the process
+  { name: "channelOwner", rights: [
+    { sign: "+", art: ["read", "write"], types: ["tasks:Task", "dms:Channel"], room: "dms" } ] },
+  // the module's own account: attaches, updates and detaches the task
+  { name: "system", rights: [
+    { sign: "+", art: ["read", "create", "write", "delete"], types: ["tasks:Task"], room: "dms" } ] },
+];
+export const carriers: CarrierDef[] = [ { name: "system", profiles: ["system"] } ];
+```
+
+### Where the task shows
+
+The views of this module show an attached task like any other: `mine` when the person is among the
+`assignees`, the views by date when `due` or `deferredTo` is set (`followUps` shows only tasks that are
+`waiting`). No view lists tasks
+by role yet; a person who holds the role finds them only when they are also assigned or have a date.
+Set `due` or an assignee, or let the module bring its own view filtered on `role`. A filter by the
+profiles a person holds is planned together with the kernel.
+
+### What `tasks` checks, and what is left to the module
+
+Checked by `checkRule` on create, update and attach ([operations](operations.md#checkrule-commit-hook)):
+
+- attaching to an existing object without a role and without an assignee is refused
+  (`tasks.no_responsible`); objects created together with the task are not checked for this;
+- a role that is not a profile name is refused on every write; when the order writes the role, it
+  must also be a profile of a module whose type the object carries, as the writer sees the object
+  (`tasks.role_invalid`); whether the profile exists is not checked;
+- a task with a role has no `recurrence`, no `parent` and no subtasks (`tasks.role_not_allowed`).
+
+Conventions the module keeps, not enforced:
+
+- It ends the task by detaching it once nothing is open on its own attributes, and does not set
+  `done`. Anyone with `write` on the task part can still set `done`; the module then either detaches
+  the task or sets it back to `open` with a new message.
+- A role cleared or an assignee unlinked later is not checked again, nor is a `parent` linked later
+  (the hook does not run on links).
+- A frozen object cannot get a type: attach the task to the object in which the module keeps the
+  state of its processing instead.
 
 ## `tasks:Tray` (planned)
 

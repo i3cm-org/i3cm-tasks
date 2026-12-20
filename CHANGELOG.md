@@ -3,6 +3,21 @@
 Notable changes per version of the `tasks` module, newest first. i3cm is not stable before 1.0;
 read the entry of every version you skip.
 
+## 0.7.0-alpha.1 — tasks from other modules' processes (unreleased)
+
+A pre-release for the modules that attach tasks to their objects. Everything 0.6.0 says about
+access and installing still holds.
+
+- New attribute `role` on `tasks:Task`: the responsible role, as the name of a profile of the module
+  that attaches the task (`mail:processOwner`). See
+  [Tasks from other modules](docs/developer/types.md#tasks-from-other-modules).
+- `checkRule` also runs when `tasks:Task` is attached to an existing object and refuses
+  `tasks.no_responsible` (no role, no assignee), `tasks.role_invalid` (the role is no profile name of
+  a module whose type the object carries) and `tasks.role_not_allowed` (a task with a role as a
+  series, a subtask or the parent of subtasks).
+- The role gives no access by itself: the module's profile for the role does. No view lists tasks
+  by role yet; they show in `mine` for assignees and in the views by date.
+
 ## 0.6.0 — interim version for the kernel 0.12 (2026-12-16)
 
 0.6.0 loads on the kernel 0.12, which refuses rights with conditions. It is an interim version:

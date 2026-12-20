@@ -1,7 +1,7 @@
 import type { ProfileDef, OperationDef, HookDef, ScheduleDef, CarrierDef, FilterDef } from "@i3cm/lib";
 
 /** Mandatory module: delivered with the base and active in every tenant from its creation. */
-export const module = { name: "tasks", requires: ["base"], mandatory: true, version: "0.6.0" };
+export const module = { name: "tasks", requires: ["base"], mandatory: true, version: "0.7.0-alpha.1" };
 /** `tasks`: the module's room for tasks. `tasks-trays`: reserved for the rooms the module will keep
  *  per assignee and escalation target; this version places nothing there. */
 export const rooms: string[] = ["tasks", "tasks-trays"];
@@ -39,7 +39,7 @@ export const filters: Record<string, FilterDef> = {
  * runs `advance` hourly: it creates the next occurrence once the current one is done (the owner of
  * the generator gets it at once on completing, unless the task carries a deadline). Leaving
  * `@seriesRoot` removes the generator (`onSeriesEnd`). `adoptSeries` lets someone take over a
- * series. `checkRule` refuses a rule the module cannot run. `escalate` marks overdue tasks and
+ * series. `checkRule` refuses a rule the module cannot run and checks the responsible role. `escalate` marks overdue tasks and
  * deadlines against us whose reminder date has come and adds `escalateTo` to the assignees.
  */
 export const operations: OperationDef[] = [
@@ -47,7 +47,7 @@ export const operations: OperationDef[] = [
   { name: "onDone", hookOnly: true },
   { name: "onSeriesStart" }, { name: "onSeriesEnd" }, { name: "checkRule" }, { name: "escalate" },
 ];
-/** `checkRule` runs once at the end of every order that creates or updates a task. */
+/** `checkRule` runs once at the end of every order that creates, updates or attaches a task. */
 export const hooks: HookDef[] = [
   { type: "tasks:Task", on: "update", phase: "after", op: "onDone" },
   { type: "tasks:Task", on: "create", phase: "commit", op: "checkRule" },
