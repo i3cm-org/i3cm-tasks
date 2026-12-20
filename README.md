@@ -143,8 +143,9 @@ Details for tenant administrators: [Interim version 0.6.0](docs/tenant-admin/REA
 - **Escalation:** every hour overdue tasks and deadlines against us whose reminder date has come
   get `escalatedAt`, and their `escalateTo` targets become assignees
   ([operations.md](docs/developer/operations.md#escalate)). A lock another account holds on an
-  overdue task makes the run write nothing; on kernel 0.12.1 and later that counts as no failure
-  and the run is repeated later (on kernel 0.12.0 three such runs rested `schedule:escalate` until
+  overdue task makes the run write nothing; from kernel 0.12.1 that counts as no failure, and
+  the next hourly run (from 0.12.5 already a later pass of the same hour) escalates the task (on
+  kernel 0.12.0 three such runs rested `schedule:escalate` until
   a tenant administrator resumed it).
 
 ## Frozen tasks

@@ -35,20 +35,21 @@ how the module is built is in [../architecture.md](../architecture.md).
 - **Kernel version.** The module requires the module `base` (the kernel). The released 0.5.0 is built
   and checked against the kernel 0.11 line. 0.6.0 is made for the kernel 0.12: the CI builds it and
   checks its catalog against the kernel tag `v0.12.6`; that it loads and runs on a server is
-  verified by a server test on a test instance, not by the CI. The kernel images 0.12.0 and 0.12.6
+  verified by a server test on a test instance, not by the CI. The kernel images up to 0.12.7
   bundle an older `tasks` that does not fit them; install the signed 0.6.0 package explicitly
   ([Upgrading from 0.5 to 0.6.0](#upgrading-from-05-to-060)).
-- **Versions.** The latest release is 0.5.0. The repository holds 0.6.0, an interim version for the
-  kernel 0.12, not released yet: it loads on the kernel 0.12, but assigning a task gives no access in
-  it ([Interim version 0.6.0](#interim-version-060)). i3cm is not stable before 1.0: pin exact versions
+- **Versions.** The latest release is 0.6.0 (2026-12-16), an interim version for the kernel 0.12;
+  the pre-releases 0.7.0-alpha.1 and 0.7.0-alpha.2 add tasks other modules attach. 0.6.0 loads on
+  the kernel 0.12, but assigning a task gives no access in it
+  ([Interim version 0.6.0](#interim-version-060)). i3cm is not stable before 1.0: pin exact versions
   of the kernel and of the module, and read the release notes before an upgrade.
 
 ## Installing and upgrading
 
 **The bundled version.** At start the server copies the mandatory modules from the image into the
 modules directory when they are missing or came from an older image. A new kernel image brings the
-`tasks` it bundles without any step of yours; check which version that is. The kernel image 0.12.0
-bundles an older `tasks` than 0.6.0, so install 0.6.0 yourself (below).
+`tasks` it bundles without any step of yours; check which version that is. The kernel images up to
+0.12.7 bundle an older `tasks` than 0.6.0, so install 0.6.0 yourself (below).
 
 **A newer version than the bundled one.** Install the signed package like any module (details in the
 kernel's [tenants-and-modules.md](https://github.com/i3cm-org/i3cm-base/blob/main/docs/operator/tenants-and-modules.md#installing-modules)):
@@ -97,9 +98,10 @@ does not load on the kernel 0.12 (`module.conditions_unsupported` for the profil
 `tasks:assignee`); the kernel leaves it out, and every module that requires `tasks`, until 0.6.0 is
 installed.
 
-**Kernel 0.12.1 and later** (checked on 0.12.6): while tasks is left out, its runs are logged as
-`skipped` and count as no failure. `schedule:escalate` and the series generators are kept and stay
-active; nothing rests and nothing is deleted. Nothing is escalated and no occurrence is created
+**Kernel 0.12.1 and later:** while tasks is left out, its runs are logged as `skipped` and count as
+no failure. `schedule:escalate` and the series generators are kept and stay active; nothing rests
+and nothing is deleted. A server test on 0.12.6 showed this for the schedule and the series
+generators of `tasks`; for modules that require `tasks` the kernel's release notes say the same. Nothing is escalated and no occurrence is created
 meanwhile. After installing 0.6.0 the next run of `schedule:escalate` escalates what became overdue,
 and completing a current occurrence creates its successor again. Nothing to resume.
 
@@ -168,7 +170,8 @@ then check:
   shows tasks not loaded (`module.conditions_unsupported`), and the runs of `schedule:escalate` and
   of the series generators are `skipped` without failures. After installing 0.6.0, the next run of
   `schedule:escalate` escalates the overdue tasks of before, and an occurrence of 0.5 can be
-  completed and gets its successor. Generators of modules that require `tasks` show the same.
+  completed and gets its successor. Generators of modules that require `tasks` should show the same
+(not part of this test).
 
 ## The module's account: `tasks:system`
 
@@ -230,8 +233,9 @@ result and error). For module generators the kernel keeps a notice for the tenan
 (`GET /v1/generators/notices`); after three failures in a row the generator rests until it is resumed
 (`POST /v1/generators/{id}/resume`). Typical causes:
 
-- `version.changed` in a series run: the template or task changed during the run. It counts as a
-  failure (the kernel does not repeat it); the next run usually succeeds and resets the count.
+- `version.changed` in a series run: the template or task changed during the run. On kernel 0.12.0
+  it counted as a failure; from 0.12.1 such a conflict counts as none, and from 0.12.5 the kernel
+  runs the occurrence again while it is still due, otherwise the next run picks it up.
 - A series generator rests at once because its owner was deactivated or deleted: resuming does not
   help. Someone with the right to write the template takes the series over with the operation
   `adoptSeries`, which replaces the generator by an active one in their identity (see
@@ -248,7 +252,8 @@ result and error). For module generators the kernel keeps a notice for the tenan
 - `schedule:escalate` rests: check that `tasks:system` is active, then resume it. On kernel 0.12.0 a
   run failed as a whole while someone held a lock on an overdue task, so a lock held for three
   hours rested the escalation of the whole tenant until it was resumed. From kernel 0.12.1 such
-  conflicts count as no failure, and from 0.12.5 the run is simply repeated later.
+  conflicts count as no failure; from 0.12.5 the kernel runs the occurrence again while it is still
+  due, otherwise the next hourly run escalates the task.
 
 The module writes no log lines of its own. Answers of runs (for example the ids a run of `escalate`
 escalated) appear in the generator's run log.

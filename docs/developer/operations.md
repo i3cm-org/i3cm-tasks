@@ -137,8 +137,9 @@ Run hourly by the series generator in the owner's identity, with `{"series": "<t
   false, "next": null, "pending": true, "reason"}` with `reason` `no_room` or
   `parent_not_writable`. The kernel does not count them as failed runs, so the generator stays
   active and creates the successor at its first run after the rights fit.
-- Refusals the module cannot foresee stay errors (for example `rights.denied` from gap 2 below, a
-  lock, `version.changed`, a timeout). The kernel rests a generator after three failed runs in a
+- Refusals the module cannot foresee stay errors (for example `rights.denied` from gap 2 below or a
+  timeout; a lock or `version.changed` counted as such only on kernel 0.12.0, from 0.12.1 they are
+  conflicts that count as no failure). The kernel rests a generator after three failed runs in a
   row, until a tenant administrator resumes it (`POST /v1/generators/{id}/resume`; missed runs are
   not made up), and at once when its owner account is deactivated or deleted (then another account
   takes the series over with `adoptSeries`; resuming does not help).
@@ -317,7 +318,8 @@ on the same task needs no right of the module's account), one too large for any 
 run with the kernel's error and `params.task`; nothing is escalated then. Such a failed run counts
 for the kernel: after three in a row `schedule:escalate` rests until a tenant administrator resumes
 it. A lock another account holds on an overdue task is such a refusal (module code cannot see locks), but
-the kernel counts it as no failure from 0.12.1 and repeats the run later from 0.12.5; on kernel
+the kernel counts it as no failure from 0.12.1 and from 0.12.5 runs the occurrence again while it
+is still due (otherwise the next hourly run takes the task); on kernel
 0.12.0 it counted.
 
 Answer `{"escalated": [ids], "skipped": [{"id", "reason"}], "truncated": true | false}`;
