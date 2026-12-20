@@ -37,7 +37,7 @@ flowchart TB
 
 | File | Content |
 |---|---|
-| `module.ts` | Name `tasks`, `requires: ["base"]`, `mandatory: true`, `version: "0.7.0-alpha.3"`; the rooms `tasks` and `tasks-trays`; the module colour (`color`, starting at entry 1 of the colour set the modules share; declared for the kernel to come, the current kernel ignores it); five profiles; the carrier `system`; the named filters `seriesRoot` and `open`; nine operations (`onDone` and `onDue` for hooks only), seven hooks, one schedule |
+| `module.ts` | Name `tasks`, `requires: ["base"]`, `mandatory: true`, `version: "0.7.0-alpha.4"`; the rooms `tasks` and `tasks-trays`; the module colour (`color`, starting at entry 1 of the colour set the modules share; declared for the kernel to come, the current kernel ignores it); five profiles; the carrier `system`; the named filters `seriesRoot` and `open`; eight operations (`onDone` for hooks only), five hooks, one schedule |
 | `types/tasks.ts` | `tasks:Task` and the facet `tasks:Deadline` ([types](developer/types.md)) |
 | `index.ts` | Re-exports the types, so other modules import them from `@i3cm/tasks` |
 | `aspects/tasks.ts` | Thirteen views ([ui](developer/ui.md#views)) |
@@ -62,8 +62,8 @@ operations declared today use none of them, nor `content`, `text` or uploads.
 
 | Mechanism | Declared in `module.ts` | What it does |
 |---|---|---|
-| Operations | `complete`, `adoptSeries` (for callers); `advance` (for the series generators); `escalate` (for the schedule); `onDone`, `onDue` (`hookOnly`), `checkRule`, `onSeriesStart`, `onSeriesEnd` (for the hooks) | Run in the caller's identity as one order: `POST /v1/modules/tasks/ops/{op}`; `onDone` and `onDue` only through their hooks |
-| Hooks | `onDone` after every update of a task; `onDue` after every create and update of a task; `checkRule` at commit of every create and update of a task; `onSeriesStart` / `onSeriesEnd` when a task enters or leaves `@seriesRoot` | Run in the identity of the order that triggered them |
+| Operations | `complete`, `adoptSeries` (for callers); `advance` (for the series generators); `escalate` (for the schedule); `onDone` (`hookOnly`), `checkRule`, `onSeriesStart`, `onSeriesEnd` (for the hooks) | Run in the caller's identity as one order: `POST /v1/modules/tasks/ops/{op}`; `onDone` only through its hook |
+| Hooks | `onDone` after every update of a task; `checkRule` at commit of every create and update of a task; `onSeriesStart` / `onSeriesEnd` when a task enters or leaves `@seriesRoot` | Run in the identity of the order that triggered them |
 | Schedule | `escalate`, `FREQ=HOURLY` | Runs per tenant as the module's carrier `tasks:system` |
 | Generators | none declared; created at run time by `onSeriesStart` and `adoptSeries`, one per series, named `series:<template id>` | Run `advance` hourly in the identity of the series owner |
 | Named filter | `seriesRoot`: `recurrence.exists()` on `tasks:Task` | Drives the filter hooks |
@@ -108,10 +108,10 @@ sets `status` to `done` or `cancelled`. `complete` writes `status` and `doneAt` 
 otherwise the after hook `onDone` adds `doneAt`. Opening a closed task again clears `doneAt` (also
 `onDone`). Both paths then look at the series the task belongs to.
 
-**Due on a day.** A write of `dueDate` makes the after hook `onDue` set `due` to noon UTC of that
-day; a write of another `due` without it, or of a `due` not at noon UTC with it,
-clears `dueDate`. Views, the calendar and escalation read
-`dueDate` where the day matters (overdue from the next day on, shown without a time).
+**Due on a day.** A task carries `due` (a time) or `dueDate` (a day), never both (`checkRule`).
+Views, the calendar and escalation read both: a task due on a day is overdue from the next day on
+and shown without a time; the views by due day group it under "—" until the kernel can group by
+either of two attributes.
 
 **Series, next occurrence.**
 

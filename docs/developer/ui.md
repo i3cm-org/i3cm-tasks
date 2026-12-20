@@ -10,10 +10,10 @@ browser code of `<tasks-calendar>` in `i3cm/ui/*.ts`. How the frame uses these i
 
 Each view (aspect) has an entry type, a filter (`where`) and a grouping (`groupBy`). "Open" means
 `status != 'done' and status != 'cancelled'`. Groups by day use `due.toString().substring(0, 10)`
-(the date part of the stored timestamp), by month `substring(0, 7)`; a task due on a day
-(`dueDate`) has its `due` at noon UTC of that day, so it stands in the group of that day. Views by
-due date treat such a task by its day: `upcoming` from today to seven days from today, `overdue`
-from the next day on.
+(the date part of the stored timestamp), by month `substring(0, 7)`. A task due on a day carries
+`dueDate` and no `due`: the views by due date find it by its day (`upcoming` from today to seven
+days from today, `overdue` from the next day on), but group it under "—" (no value) until the
+kernel can group by either of two attributes.
 
 | Aspect | Entry type | Shows | Grouped by |
 |---|---|---|---|
@@ -70,18 +70,16 @@ button "Calendar" (address `#p=tasks`) and contains the styles and one `<tasks-c
 
 | Kind | Source | Notes |
 |---|---|---|
-| `deadline` | `tasks:Task.due` of a task with the deadline facet | coloured by direction |
+| `deadline` | `tasks:Task.due` or `dueDate` of a task with the deadline facet | coloured by direction |
 | `reminder` | `tasks:Deadline.reminderAt` | coloured by direction |
-| `due` | `tasks:Task.due` of other tasks | |
+| `due` | `tasks:Task.due` or `dueDate` of other tasks | `dueDate`: on its day, without a time |
 | `planned` | `tasks:Task.plannedAt` | appointment |
 | `resubmission` | `tasks:Task.deferredTo` | |
 | `followUp` | `tasks:Task.followUpAt` | |
 
 Each kind can be hidden in the legend; closed tasks (done or cancelled) are hidden unless "Show done
-tasks" is ticked, and then shown as closed alike. Dates are read one day beyond both ends of the
-shown range, because the `due` of a task due on a day (noon UTC) lies outside the local range in
-zones far from UTC; an entry is kept when its day is in the range. Within a day, entries without a
-time come first. An entry shows its local time (unless midnight, or for a due date or deadline on a
+tasks" is ticked, and then shown as closed alike. `dueDate` is read as a source of its own, by the local
+days of the shown range. Within a day, entries without a time come first. An entry shows its local time (unless midnight, or for a due date or deadline on a
 day, which stands on its `dueDate` without a time) and its subject, and links to the object in the
 built-in view `_id` (`#a=_id&n=o:<id>`).
 
@@ -120,7 +118,7 @@ page title `Calendar` comes from `data-title` and is not translated.
 
 | File | Tests |
 |---|---|
-| `calendar.test.mjs` | `calendar-model.ts`: ranges across months and daylight saving time, list and batch requests, deadline detection, local day of late UTC dates, hiding done and cancelled tasks, tasks due on a day (their day, no time, range read one day wider), paging and truncation, grouping, stamps |
+| `calendar.test.mjs` | `calendar-model.ts`: ranges across months and daylight saving time, list and batch requests, deadline detection, local day of late UTC dates, hiding done and cancelled tasks, tasks due on a day (read from `dueDate` by day, no time, first in their day), paging and truncation, grouping, stamps |
 | `calendar-element.test.mjs` | `<tasks-calendar>` with the frame's minimal DOM (`installDom`, `settle` from the frame's `lib/testing.js`) and a fake `api`: month grid and links, error with hint, object address |
 | `frame-hook.mjs`, `frame-resolve.mjs` | resolve `@i3cm/ui` to the frame's `lib/i3cm-ui.js` from `I3CM_FRAME_UI` |
 

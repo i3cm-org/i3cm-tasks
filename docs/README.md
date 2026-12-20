@@ -30,7 +30,7 @@ The kernel's documentation explains the concepts these pages build on:
 ## State
 
 These pages describe module version 0.6.0, an interim version for the kernel 0.12 (released
-2026-12-16), and the pre-releases 0.7.0-alpha.1 to 0.7.0-alpha.3, which add tasks that other modules attach to
+2026-12-16), and the pre-releases 0.7.0-alpha.1 to 0.7.0-alpha.4, which add tasks that other modules attach to
 their objects ([Tasks from other modules](developer/types.md#tasks-from-other-modules)), the status
 `cancelled` and tasks due on a day (`dueDate`). 0.6.0's profiles carry no conditions, which
 the kernel 0.12 refuses, but it does not yet place tasks in rooms per assignee: assigning a task

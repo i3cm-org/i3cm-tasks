@@ -3,6 +3,19 @@
 Notable changes per version of the `tasks` module, newest first. i3cm is not stable before 1.0;
 read the entry of every version you skip.
 
+## Unreleased
+
+- Tasks due on a day carry only `dueDate`; `due` is no longer kept at noon UTC as a mirror, and the
+  hook `onDue` is gone. A task carries `due` or `dueDate`, never both: `checkRule` refuses a task
+  with both (422 `tasks.due_and_due_date`); to change the kind, clear the old attribute in the same
+  order. Filters of views and escalation read both; the calendar reads `dueDate` as a source of its
+  own (and no longer reads dates beyond the shown range). The views by due day (`due`, `upcoming`,
+  `overdue`, `escalatedToMe`) and the deadline book group tasks due on a day under "—" until the
+  kernel can group by either of two attributes. The next occurrence of a task due on a day gets
+  only `dueDate`.
+- Upgrading from 0.7.0-alpha.3: a task written with it carries `dueDate` and `due` at noon UTC; its
+  next change is refused until `due` is cleared (`due: null` in the same order).
+
 ## 0.7.0-alpha.3 — status cancelled, tasks due on a day (2026-12-20)
 
 - New status `cancelled` on `tasks:Task` ("Cancelled"): ends a task without a result. Like `done`

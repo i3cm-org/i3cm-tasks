@@ -5267,10 +5267,6 @@ fn without_trays_neither_subtasks_nor_the_targets_tasks_make_a_task_oversized() 
 
 // ---------- cancelled and due on a day ----------
 
-fn update_of(id: &str, values: Value) -> Value {
-    json!({ "id": id, "op": { "op": "update", "id": id, "types": { TASK: values } } })
-}
-
 #[test]
 fn cancelling_a_task_closes_it_and_the_series_goes_on() {
     let k = started();
@@ -5325,113 +5321,6 @@ fn a_cancelled_task_is_not_escalated() {
 }
 
 #[test]
-fn writing_a_due_day_puts_due_at_noon_utc_of_that_day() {
-    let k = Kernel::with(vec![task_view(
-        "t1",
-        json!({ "status": "open", "dueDate": "2026-12-24" }),
-    )]);
-    let r = on_due(
-        &k.who("caller"),
-        &update_of("t1", json!({ "dueDate": "2026-12-24" })),
-    )
-    .unwrap();
-    assert_eq!(r["changed"], true);
-    assert_eq!(k.attr("t1", "due"), "2026-12-24T12:00:00Z");
-    assert_eq!(k.attr("t1", "dueDate"), "2026-12-24");
-    // the hook's own update finds nothing left to do
-    let writes = k.writes();
-    let r = on_due(
-        &k.who("caller"),
-        &update_of("t1", json!({ "due": "2026-12-24T12:00:00Z" })),
-    )
-    .unwrap();
-    assert_eq!(r["changed"], false);
-    assert_eq!(k.writes(), writes);
-}
-
-#[test]
-fn a_new_day_wins_over_the_noon_of_the_former_day_written_with_it() {
-    // a form that sends every field after the day was changed
-    let k = Kernel::with(vec![task_view(
-        "t1",
-        json!({ "status": "open", "dueDate": "2026-12-28", "due": "2026-12-24T12:00:00Z" }),
-    )]);
-    on_due(
-        &k.who("caller"),
-        &update_of(
-            "t1",
-            json!({ "dueDate": "2026-12-28", "due": "2026-12-24T12:00:00Z" }),
-        ),
-    )
-    .unwrap();
-    assert_eq!(k.attr("t1", "due"), "2026-12-28T12:00:00Z");
-    assert_eq!(k.attr("t1", "dueDate"), "2026-12-28");
-}
-
-#[test]
-fn a_time_written_along_with_the_day_wins_and_clears_the_day() {
-    // a form that sends every field after the time was changed
-    let k = Kernel::with(vec![task_view(
-        "t1",
-        json!({ "status": "open", "dueDate": "2026-12-24", "due": "2026-12-24T08:00:00Z" }),
-    )]);
-    on_due(
-        &k.who("caller"),
-        &update_of(
-            "t1",
-            json!({ "dueDate": "2026-12-24", "due": "2026-12-24T08:00:00Z" }),
-        ),
-    )
-    .unwrap();
-    assert_eq!(k.attr("t1", "due"), "2026-12-24T08:00:00Z");
-    assert_eq!(k.attr("t1", "dueDate"), Value::Null);
-}
-
-#[test]
-fn both_written_unchanged_change_nothing() {
-    let k = Kernel::with(vec![task_view(
-        "t1",
-        json!({ "status": "open", "dueDate": "2026-12-24", "due": "2026-12-24T12:00:00Z" }),
-    )]);
-    let r = on_due(
-        &k.who("caller"),
-        &update_of(
-            "t1",
-            json!({ "dueDate": "2026-12-24", "due": "2026-12-24T12:00:00Z" }),
-        ),
-    )
-    .unwrap();
-    assert_eq!(r["changed"], false);
-    assert_eq!(k.writes(), 0);
-}
-
-#[test]
-fn a_day_written_with_an_empty_due_keeps_the_day() {
-    let k = Kernel::with(vec![task_view(
-        "t1",
-        json!({ "status": "open", "dueDate": "2026-12-24" }),
-    )]);
-    on_due(
-        &k.who("caller"),
-        &update_of("t1", json!({ "dueDate": "2026-12-24", "due": null })),
-    )
-    .unwrap();
-    assert_eq!(k.attr("t1", "dueDate"), "2026-12-24");
-    assert_eq!(k.attr("t1", "due"), "2026-12-24T12:00:00Z");
-}
-
-#[test]
-fn removing_the_due_date_removes_the_day() {
-    let k = Kernel::with(vec![task_view(
-        "t1",
-        json!({ "status": "open", "dueDate": "2026-12-24" }),
-    )]);
-    on_due(&k.who("caller"), &update_of("t1", json!({ "due": null }))).unwrap();
-    assert_eq!(k.attr("t1", "dueDate"), Value::Null);
-    assert_eq!(k.attr("t1", "due"), Value::Null);
-}
-
-#[test]
 fn completing_a_cancelled_occurrence_makes_it_done_without_a_second_successor() {
     let k = started();
     k.who("owner")
@@ -5451,91 +5340,56 @@ fn completing_a_cancelled_occurrence_makes_it_done_without_a_second_successor() 
 }
 
 #[test]
-fn writing_another_due_makes_the_task_due_at_that_time() {
-    let k = Kernel::with(vec![task_view(
-        "t1",
-        json!({ "status": "open", "dueDate": "2026-12-24", "due": "2026-12-23T16:00:00Z" }),
-    )]);
-    let r = on_due(
-        &k.who("caller"),
-        &update_of("t1", json!({ "due": "2026-12-23T16:00:00Z" })),
-    )
-    .unwrap();
-    assert_eq!(r["changed"], true);
-    assert_eq!(k.attr("t1", "dueDate"), Value::Null);
-    assert_eq!(k.attr("t1", "due"), "2026-12-23T16:00:00Z");
-}
-
-#[test]
-fn orders_without_dates_and_tasks_without_a_day_are_left_alone() {
+fn a_task_due_both_at_a_time_and_on_a_day_is_refused() {
     let k = Kernel::with(vec![
         task_view(
             "t1",
-            json!({ "status": "open", "dueDate": "2026-12-24", "due": "2026-12-20T09:00:00Z" }),
+            json!({ "status": "open", "dueDate": "2026-12-24", "due": "2026-12-24T09:00:00Z" }),
         ),
+        task_view("t2", json!({ "status": "open", "dueDate": "2026-12-24" })),
         task_view(
-            "t2",
-            json!({ "status": "open", "due": "2026-12-20T09:00:00Z" }),
+            "t3",
+            json!({ "status": "open", "due": "2026-12-24T09:00:00Z" }),
         ),
     ]);
     let c = k.who("caller");
+    let e = check_rule(&c, &json!({ "id": "t1" })).unwrap_err();
     assert_eq!(
-        on_due(&c, &update_of("t1", json!({ "status": "done" }))).unwrap()["changed"],
-        false
+        err_id(Err::<Value, String>(e.clone())),
+        "tasks.due_and_due_date"
     );
-    assert_eq!(
-        on_due(
-            &c,
-            &update_of("t2", json!({ "due": "2026-12-21T09:00:00Z" }))
-        )
-        .unwrap()["changed"],
-        false
-    );
-    assert_eq!(
-        on_due(&c, &update_of("t2", json!({ "dueDate": null }))).unwrap()["changed"],
-        false
-    );
-    assert_eq!(
-        on_due(&c, &json!({ "id": "t2" })).unwrap()["changed"],
-        false
-    );
-    assert_eq!(k.writes(), 0);
+    assert!(e.contains("\"status\":422"));
+    assert!(check_rule(&c, &json!({ "id": "t2" })).is_ok());
+    assert!(check_rule(&c, &json!({ "id": "t3" })).is_ok());
 }
 
-#[test]
-fn attaching_with_a_due_day_sets_due_too() {
-    let k = Kernel::with(vec![task_view(
-        "t1",
-        json!({ "status": "open", "dueDate": "2027-01-04" }),
-    )]);
-    let params = json!({ "id": "t1", "op": { "op": "attach", "id": "t1", "types": { TASK: { "status": "open", "dueDate": "2027-01-04" } } } });
-    assert_eq!(on_due(&k.who("caller"), &params).unwrap()["changed"], true);
-    assert_eq!(k.attr("t1", "due"), "2027-01-04T12:00:00Z");
-}
-
-#[test]
-fn the_successor_of_a_task_due_on_a_day_is_due_on_a_day() {
-    let k = monthly();
+fn with_due_day(k: Kernel, day: &str) -> Kernel {
     {
         let mut o = k.objects.borrow_mut();
         let t = o.get_mut("t1").unwrap()["parts"][0]["attributes"]
             .as_object_mut()
             .unwrap();
-        t.insert("dueDate".into(), json!("2026-11-02"));
-        t.insert("due".into(), json!("2026-11-02T12:00:00Z"));
+        t.remove("due");
+        t.insert("dueDate".into(), json!(day));
     }
-    let k = start(k);
+    k
+}
+
+#[test]
+fn the_successor_of_a_task_due_on_a_day_is_due_on_a_day_without_a_time() {
+    let k = start(with_due_day(monthly(), "2026-11-02"));
     let r = complete(&k.who("owner"), &json!({ "id": "t1" })).unwrap();
     assert_eq!(r["next"], "new-1");
+    assert_eq!(r["dueDate"], "2026-12-07");
     assert_eq!(k.attr("new-1", "dueDate"), "2026-12-07");
-    assert_eq!(k.attr("new-1", "due"), "2026-12-07T12:00:00Z");
-    // plannedAt moves by as much as the due date
+    assert_eq!(k.attr("new-1", "due"), Value::Null);
+    // plannedAt moves by as much as the day: from noon UTC of one day to noon UTC of the next
     assert_eq!(k.attr("new-1", "plannedAt"), "2026-12-04T09:00:00Z");
 }
 
 #[test]
-fn a_successor_from_a_rule_with_an_hour_still_falls_on_noon_of_its_day() {
-    let task = json!({ "subject": "S", "dueDate": "2026-11-02", "due": "2026-11-02T12:00:00Z" });
+fn a_successor_from_a_rule_with_an_hour_is_due_on_the_day_of_the_rules_date() {
+    let task = json!({ "subject": "S", "dueDate": "2026-11-02" });
     let due = DateTime::parse_from_rfc3339("2026-11-02T12:00:00Z")
         .unwrap()
         .with_timezone(&Utc);
@@ -5544,9 +5398,23 @@ fn a_successor_from_a_rule_with_an_hour_still_falls_on_noon_of_its_day() {
         .with_timezone(&Utc);
     let v = next_occurrence(task.as_object().unwrap(), None, Some(due), next);
     assert_eq!(v[TASK]["dueDate"], "2026-11-09");
-    assert_eq!(v[TASK]["due"], "2026-11-09T12:00:00Z");
+    assert!(v[TASK].get("due").is_none());
+}
+
+#[test]
+fn the_latest_occurrence_is_found_by_its_day_too() {
+    let k = with_due_day(monthly(), "2026-11-02");
+    let mut o1 = task_view("o1", json!({ "status": "done", "dueDate": "2026-12-07" }));
+    o1["references"] = json!({ "series": ["t1"] });
+    let mut o2 = task_view(
+        "o2",
+        json!({ "status": "open", "due": "2026-12-06T09:00:00Z" }),
+    );
+    o2["references"] = json!({ "series": ["t1"] });
+    k.objects.borrow_mut().insert("o1".into(), o1);
+    k.objects.borrow_mut().insert("o2".into(), o2);
     assert_eq!(
-        noon_of(NaiveDate::from_ymd_opt(2026, 3, 29).unwrap()),
-        DateTime::parse_from_rfc3339("2026-03-29T12:00:00Z").unwrap()
+        latest_occurrence(&k.who("owner"), "t1").unwrap(),
+        Some("o1".to_string())
     );
 }

@@ -25,4 +25,4 @@ New records start from [the template](0000-template.md).
 | [0011](0011-escalation-and-series-under-rooms.md) | Escalation counts a cost budget and skips what it may not write; the next occurrence chooses a room | accepted (planned, in progress) |
 | [0012](0012-interim-version-without-placement-rules.md) | An interim version loads on the kernel 0.12 before placement rules exist; assigning gives no access in it | accepted |
 | [0013](0013-next-occurrence-in-the-same-rooms.md) | The next occurrence of a series is created in the same rooms and under the same parent | accepted (planned) |
-| [0014](0014-cancelled-and-due-on-a-day.md) | A cancelled task is closed like a done one; a task due on a day keeps `due` at noon UTC | proposed |
+| [0014](0014-cancelled-and-due-on-a-day.md) | A cancelled task is closed like a done one; a task is due at a time or on a day | accepted |
