@@ -3,6 +3,15 @@
 Notable changes per version of the `tasks` module, newest first. i3cm is not stable before 1.0;
 read the entry of every version you skip.
 
+## 0.7.0-alpha.7 — a module's carrier is recognised in the hook (2026-12-20)
+
+- Fix: a carrier does not see `base:Registered` on its own account, so on alpha.6 every write of
+  `role`, also by the module's own carrier, was refused with `tasks.role_reserved`. `checkRule` now
+  reads the order's account as the carrier of `tasks` (`impersonates: ["system"]`); the profile
+  `tasks:system` gets read on `base:Registered` at `root`. `checkRule` is now `hookOnly`: no request
+  calls it, so the carrier's read serves only the hook.
+- `tasks.role_reserved` answers 422 (module code cannot answer 403; on alpha.6 it arrived as 400).
+
 ## 0.7.0-alpha.6 — checks on what was written run after the operation (2026-12-20)
 
 - Fix: on kernels before 0.12.9 commit hooks get no `op`, so `checkRule` at commit never saw what an
@@ -13,7 +22,7 @@ read the entry of every version you skip.
 - `due` and `dueDate` must be settled in the operation that writes one of them (`due: null` or
   `dueDate: null` in the same update).
 - `tasks.no_responsible` (attach without role or assignee) is only enforced from kernel 0.12.9 on.
-- New refusal `tasks.role_reserved` (403): on an object that carries another module's type, only
+- New refusal `tasks.role_reserved` (422): on an object that carries another module's type, only
   that module's carrier writes `role` (also `null`), and only a role of its own module. The holder
   of a role may work on the task but no longer hand it on by changing the role. Any write of
   `role` counts, also of an unchanged value: send `role` only to change it.

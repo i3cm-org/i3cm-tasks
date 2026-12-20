@@ -107,11 +107,16 @@ test("assignee and escalation act only at tasks-trays", () => {
   }
 });
 
-test("onDone is for hooks only, no operation impersonates or is a data source, setParent, trayRooms and hasParent are not declared", () => {
+test("onDone and checkRule are for hooks only, only checkRule impersonates, none is a data source, setParent, trayRooms and hasParent are not declared", () => {
   const ops = entries(moduleTs, "operations");
   assert.ok(ops.has("onDone"), "onDone is declared");
   assert.match(ops.get("onDone"), /hookOnly:\s*true/);
-  assert.doesNotMatch(block(moduleTs, "operations"), /\bimpersonates\b/);
+  // checkRule reads the order's account as the module's carrier; no request may call it
+  assert.match(ops.get("checkRule"), /hookOnly:\s*true/);
+  assert.match(ops.get("checkRule"), /impersonates:\s*\["system"\]/);
+  for (const [name, def] of ops) {
+    if (name !== "checkRule") assert.doesNotMatch(def, /\bimpersonates\b/, name);
+  }
   assert.doesNotMatch(block(moduleTs, "operations"), /\bdataSource\b/);
   for (const name of ["setParent", "trayRooms", "hasParent"]) {
     assert.equal(ops.has(name), false, `${name} is not declared`);

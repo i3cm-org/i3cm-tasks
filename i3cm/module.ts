@@ -1,7 +1,7 @@
 import type { ProfileDef, OperationDef, HookDef, ScheduleDef, CarrierDef, FilterDef } from "@i3cm/lib";
 
 /** Mandatory module: delivered with the base and active in every tenant from its creation. */
-export const module = { name: "tasks", requires: ["base"], mandatory: true, version: "0.7.0-alpha.6" };
+export const module = { name: "tasks", requires: ["base"], mandatory: true, version: "0.7.0-alpha.7" };
 /** `tasks`: the module's room for tasks. `tasks-trays`: reserved for the rooms the module will keep
  *  per assignee and escalation target; this version places nothing there. */
 export const rooms: string[] = ["tasks", "tasks-trays"];
@@ -22,9 +22,11 @@ export const profiles: ProfileDef[] = [
   /** Acts at tray rooms once the module keeps them; gives nothing before. */
   { name: "escalation", rights: [
     { sign: "+", art: ["read"], types: ["tasks:Task", "tasks:Deadline"], room: "tasks-trays" } ] },
-  /** Only for the module's account: what the worker may, and reading carriers to escalate to them. */
+  /** Only for the module's account: what the worker may, reading carriers to escalate to them, and
+   *  reading which module a carrier belongs to (`base:Registered`), so that only a module's carrier
+   *  sets the role of its objects. */
   { name: "system", includes: ["tasks:worker"], rights: [
-    { sign: "+", art: ["read"], types: ["base:Carrier"], room: "root" } ] },
+    { sign: "+", art: ["read"], types: ["base:Carrier", "base:Registered"], room: "root" } ] },
 ];
 /** The module's own account: escalates. */
 export const carriers: CarrierDef[] = [ { name: "system", profiles: ["system"] } ];
@@ -47,7 +49,7 @@ export const filters: Record<string, FilterDef> = {
 export const operations: OperationDef[] = [
   { name: "complete" }, { name: "advance" }, { name: "adoptSeries" },
   { name: "onDone", hookOnly: true },
-  { name: "onSeriesStart" }, { name: "onSeriesEnd" }, { name: "checkRule" }, { name: "escalate" },
+  { name: "onSeriesStart" }, { name: "onSeriesEnd" }, { name: "checkRule", hookOnly: true, impersonates: ["system"] }, { name: "escalate" },
 ];
 /** `checkRule` runs once at the end of every order that creates, updates or attaches a task, or
  *  links a task under a parent (at commit for both ends, `parent` and `subtasks`), on the end

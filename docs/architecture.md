@@ -37,7 +37,7 @@ flowchart TB
 
 | File | Content |
 |---|---|
-| `module.ts` | Name `tasks`, `requires: ["base"]`, `mandatory: true`, `version: "0.7.0-alpha.6"`; the rooms `tasks` and `tasks-trays`; the module colour (`color`, starting at entry 1 of the colour set the modules share; declared for the kernel to come, the current kernel ignores it); five profiles; the carrier `system`; the named filters `seriesRoot` and `open`; eight operations (`onDone` for hooks only), ten hooks, one schedule |
+| `module.ts` | Name `tasks`, `requires: ["base"]`, `mandatory: true`, `version: "0.7.0-alpha.7"`; the rooms `tasks` and `tasks-trays`; the module colour (`color`, starting at entry 1 of the colour set the modules share; declared for the kernel to come, the current kernel ignores it); five profiles; the carrier `system`; the named filters `seriesRoot` and `open`; eight operations (`onDone` for hooks only), ten hooks, one schedule |
 | `types/tasks.ts` | `tasks:Task` and the facet `tasks:Deadline` ([types](developer/types.md)) |
 | `index.ts` | Re-exports the types, so other modules import them from `@i3cm/tasks` |
 | `aspects/tasks.ts` | Thirteen views ([ui](developer/ui.md#views)) |
@@ -84,7 +84,7 @@ No profile carries a condition or a minus right; the kernel 0.12 refuses a packa
 | `tasks:worker` | includes `reader`; write, create, delete on both types in `root`; no place or remove |
 | `tasks:assignee` | read and write both types in `tasks-trays` |
 | `tasks:escalation` | read both types in `tasks-trays` |
-| `tasks:system` | includes `worker`; read `base:Carrier` in `root` (only for the module's carrier) |
+| `tasks:system` | includes `worker`; read `base:Carrier` and `base:Registered` in `root` (only for the module's carrier) |
 
 In this interim version nothing is placed in `tasks-trays`, so `assignee` and `escalation` give
 nothing in practice: assigning a task gives no access until the next version
