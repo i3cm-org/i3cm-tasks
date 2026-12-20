@@ -3,6 +3,17 @@
 Notable changes per version of the `tasks` module, newest first. i3cm is not stable before 1.0;
 read the entry of every version you skip.
 
+## 0.7.0-alpha.5 — checkRule on parent links (2026-12-20)
+
+- `checkRule` also runs when a task is linked under a parent (hooks on `link` at the ends `parent`
+  and `subtasks`). A task with a role can no longer be hung under a task, or get subtasks, by a
+  later link; before, only creating and updating were checked. Modules that attach tasks need no
+  check of their own for this.
+- New refusal `tasks.part_not_allowed` (422): an order that creates, attaches or links a task under a
+  parent on an object that carries another module's type, with or without a role. Hung under a
+  task, the object would become a part of its whole (read and deleted with it). Orders that only
+  update such an object, or link a subtask under it, pass; types of `base` do not count.
+
 ## 0.7.0-alpha.4 — tasks due on a day carry only dueDate (2026-12-20)
 
 - Tasks due on a day carry only `dueDate`; `due` is no longer kept at noon UTC as a mirror, and the

@@ -1124,6 +1124,21 @@ pub fn check_rule(host: &dyn Host, params: &Value) -> Result<Value, String> {
             ));
         }
     }
+    // the task part of another module's object hung under a task would make that object a part of
+    // the task's whole (rights over the whole); refused when an order creates, attaches or links
+    // it there, so that objects of earlier versions are not stuck on updates or new subtasks
+    if role.is_none()
+        && hangs_under_parent(params)
+        && let (Some(parent), Some(foreign)) = (first_end(&view, "parent"), foreign_type(&view))
+    {
+        return Err(error_with(
+            "tasks.part_not_allowed",
+            422,
+            "the task of another module's object cannot be hung under a task",
+            "Create a task of its own under the parent and refer to the object with concerns.",
+            json!({ "id": id, "type": foreign, "parent": parent }),
+        ));
+    }
     if events(params).any(|op| op["op"] == "attach")
         && role.is_none()
         && end_of(host, &view, id, "assignees")?.is_empty()
@@ -1149,6 +1164,38 @@ fn events(params: &Value) -> impl Iterator<Item = &Value> {
         .flatten()
         .map(|t| &t["op"])
         .chain(single)
+}
+
+/// Whether the order puts this task under a parent: creates or attaches it, or links its own end
+/// `parent` (not a subtask under it, which the kernel reports to the parent as `subtasks`).
+fn hangs_under_parent(params: &Value) -> bool {
+    let triggers = params["triggers"].as_array();
+    let single = triggers.is_none().then_some(params);
+    triggers.into_iter().flatten().chain(single).any(|t| {
+        matches!(t["op"]["op"].as_str(), Some("create" | "attach"))
+            || (t["on"] == "link" && t["end"] == "parent")
+            || (t["on"].is_null() && t["op"].is_null())
+    })
+}
+
+/// A type of another module the object carries (not `tasks` nor `base`), as far as the view shows
+/// it (`types`, else the readable `parts`).
+fn foreign_type(view: &Value) -> Option<String> {
+    let listed = view["types"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .map(|t| &t["type"]);
+    let parts = view["parts"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .map(|p| &p["type"]);
+    listed
+        .chain(parts)
+        .filter_map(Value::as_str)
+        .find(|t| !t.starts_with("tasks:") && !t.starts_with("base:"))
+        .map(String::from)
 }
 
 /// Whether the order writes `due` or `dueDate` on the task (also `null`): only then is it held to

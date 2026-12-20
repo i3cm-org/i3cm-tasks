@@ -1,7 +1,7 @@
 import type { ProfileDef, OperationDef, HookDef, ScheduleDef, CarrierDef, FilterDef } from "@i3cm/lib";
 
 /** Mandatory module: delivered with the base and active in every tenant from its creation. */
-export const module = { name: "tasks", requires: ["base"], mandatory: true, version: "0.7.0-alpha.4" };
+export const module = { name: "tasks", requires: ["base"], mandatory: true, version: "0.7.0-alpha.5" };
 /** `tasks`: the module's room for tasks. `tasks-trays`: reserved for the rooms the module will keep
  *  per assignee and escalation target; this version places nothing there. */
 export const rooms: string[] = ["tasks", "tasks-trays"];
@@ -49,11 +49,15 @@ export const operations: OperationDef[] = [
   { name: "onDone", hookOnly: true },
   { name: "onSeriesStart" }, { name: "onSeriesEnd" }, { name: "checkRule" }, { name: "escalate" },
 ];
-/** `checkRule` runs once at the end of every order that creates, updates or attaches a task. */
+/** `checkRule` runs once at the end of every order that creates, updates or attaches a task, or
+ *  links a task under a parent (either end of `parent`). */
 export const hooks: HookDef[] = [
   { type: "tasks:Task", on: "update", phase: "after", op: "onDone" },
   { type: "tasks:Task", on: "create", phase: "commit", op: "checkRule" },
   { type: "tasks:Task", on: "update", phase: "commit", op: "checkRule" },
+  { type: "tasks:Task", on: "link", end: "parent", phase: "commit", op: "checkRule" },
+  /** From the parent's end: catches a parent that carries a role. */
+  { type: "tasks:Task", on: "link", end: "subtasks", phase: "commit", op: "checkRule" },
   { filter: "@seriesRoot", on: "enter", op: "onSeriesStart" },
   { filter: "@seriesRoot", on: "leave", op: "onSeriesEnd" },
 ];

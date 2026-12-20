@@ -5424,3 +5424,95 @@ fn the_latest_occurrence_is_found_by_its_day_too() {
         Some("o1".to_string())
     );
 }
+
+#[test]
+fn linking_a_task_with_a_role_under_a_parent_is_refused_from_either_end() {
+    let k = Kernel::with(vec![
+        attached(
+            "channel",
+            "dms:Channel",
+            json!({ "subject": "s", "status": "open", "role": "dms:intakeResponsible" }),
+            json!({ "parent": ["mine"] }),
+        ),
+        {
+            let mut t = task_view("mine", json!({ "subject": "m", "status": "open" }));
+            t["references"] = json!({ "subtasks": ["channel"] });
+            t
+        },
+    ]);
+    let c = k.who("caller");
+    // the kernel runs the commit hook for the object at the end that was linked
+    let link = |id: &str, end: &str, other: &str| {
+        json!({ "phase": "commit", "on": "link", "type": TASK, "id": id, "end": end, "other": other,
+            "triggers": [{ "phase": "commit", "on": "link", "end": end, "other": other,
+                "op": { "op": "link", "reference": "tasks:Task.parent", "from": "channel", "to": "mine" } }] })
+    };
+    let child = check_rule(&c, &link("channel", "parent", "mine")).unwrap_err();
+    assert_eq!(
+        err_id(Err::<Value, String>(child.clone())),
+        "tasks.role_not_allowed"
+    );
+    assert!(child.contains("\"with\":\"parent\""));
+    // from the parent's end only a role on the parent counts, and this parent has none
+    assert!(check_rule(&c, &link("mine", "subtasks", "channel")).is_ok());
+}
+
+#[test]
+fn another_modules_object_cannot_be_hung_under_a_task_by_a_link() {
+    let k = Kernel::with(vec![
+        attached(
+            "record",
+            "dms:Record",
+            json!({ "subject": "s", "status": "open" }),
+            json!({ "parent": ["mine"], "assignees": ["p1"] }),
+        ),
+        {
+            let mut t = task_view("plain", json!({ "subject": "p", "status": "open" }));
+            t["references"] = json!({ "parent": ["mine"] });
+            t
+        },
+        task_view("mine", json!({ "subject": "m", "status": "open" })),
+        other("p1"),
+    ]);
+    let c = k.who("caller");
+    let link = |id: &str| {
+        json!({ "phase": "commit", "on": "link", "type": TASK, "id": id, "end": "parent", "other": "mine",
+            "triggers": [{ "phase": "commit", "on": "link", "end": "parent", "other": "mine",
+                "op": { "op": "link", "reference": "tasks:Task.parent", "from": id, "to": "mine" } }] })
+    };
+    let e = check_rule(&c, &link("record")).unwrap_err();
+    assert_eq!(
+        err_id(Err::<Value, String>(e.clone())),
+        "tasks.part_not_allowed"
+    );
+    assert!(e.contains("\"type\":\"dms:Record\""));
+    assert!(check_rule(&c, &link("plain")).is_ok());
+    // an object of an earlier version is not stuck on its updates
+    let update = json!({ "id": "record", "triggers": [{ "op": { "op": "update", "id": "record", "types": { TASK: { "status": "done" } } } }] });
+    assert!(check_rule(&c, &update).is_ok());
+    // nor when a subtask is linked under it (the kernel reports that to it as `subtasks`)
+    let sub = json!({ "phase": "commit", "on": "link", "type": TASK, "id": "record", "end": "subtasks", "other": "plain",
+        "triggers": [{ "phase": "commit", "on": "link", "end": "subtasks", "other": "plain",
+            "op": { "op": "link", "reference": "tasks:Task.parent", "from": "plain", "to": "record" } }] });
+    assert!(check_rule(&c, &sub).is_ok());
+    // creating or attaching it under a parent is refused like the link
+    let attach = json!({ "id": "record", "triggers": [{ "op": { "op": "attach", "id": "record", "types": { TASK: { "status": "open" } } } }] });
+    assert_eq!(err_id(check_rule(&c, &attach)), "tasks.part_not_allowed");
+}
+
+#[test]
+fn a_task_on_an_object_with_base_types_may_be_hung_under_a_task() {
+    let k = Kernel::with(vec![
+        attached(
+            "person",
+            "base:Person",
+            json!({ "subject": "s", "status": "open" }),
+            json!({ "parent": ["mine"], "assignees": ["p1"] }),
+        ),
+        task_view("mine", json!({ "subject": "m", "status": "open" })),
+        other("p1"),
+    ]);
+    let link = json!({ "id": "person", "on": "link", "end": "parent",
+        "triggers": [{ "on": "link", "end": "parent", "op": { "op": "link", "reference": "tasks:Task.parent", "from": "person", "to": "mine" } }] });
+    assert!(check_rule(&k.who("caller"), &link).is_ok());
+}
