@@ -74,8 +74,8 @@ const OPS: [Ctx; 12] = [
     },
     Ctx {
         op: "checkRule",
-        hook_only: false,
-        impersonates: false,
+        hook_only: true,
+        impersonates: true,
     },
     Ctx {
         op: "escalate",
@@ -5725,6 +5725,41 @@ fn an_account_the_hook_cannot_read_is_no_carrier() {
     );
     assert_eq!(
         err_id(check_rule(&k.who("ghost"), &role)),
+        "tasks.role_reserved"
+    );
+}
+
+#[test]
+fn the_carrier_is_recognised_through_the_modules_own_carrier_inside_the_hook() {
+    let mut k = Kernel::with(vec![
+        attached(
+            "chan",
+            "dms:Channel",
+            json!({ "subject": "s", "status": "open", "role": "dms:stockResponsible" }),
+            json!({}),
+        ),
+        carrier("dms-carrier", "dms"),
+    ]);
+    let role = after(
+        "chan",
+        json!({ "op": "update", "id": "chan", "types": { TASK: { "role": "dms:stockResponsible" } } }),
+    );
+    // a carrier does not see `base:Registered` on its own account; the carrier of tasks does
+    k.hidden
+        .insert("dms-carrier", ["dms-carrier".to_string()].into());
+    let hook = |who: &'static str| k.handle(who, declared("checkRule"));
+    assert!(check_rule(&hook("dms-carrier"), &role).is_ok());
+    // without the carrier of tasks (a handle that may not impersonate) it is not recognised
+    assert_eq!(
+        err_id(check_rule(&k.who("dms-carrier"), &role)),
+        "tasks.role_reserved"
+    );
+    assert_eq!(
+        err_id(check_rule(&hook("caller"), &role)),
+        "tasks.role_reserved"
+    );
+    assert_eq!(
+        err_id(check_rule(&hook("ghost"), &role)),
         "tasks.role_reserved"
     );
 }

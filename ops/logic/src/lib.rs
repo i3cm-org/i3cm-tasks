@@ -1308,7 +1308,7 @@ fn check_role_writer(
     }
     Err(error_with(
         "tasks.role_reserved",
-        403,
+        422,
         "the role of another module's object is set only by that module",
         "Work on the task (status, notes) and leave the role to the module; it hands the task on.",
         json!({ "id": id }),
@@ -1339,9 +1339,16 @@ fn foreign_namespaces(view: &Value) -> Vec<&str> {
 }
 
 /// The module whose carrier the order runs as: the account carries `base:Registered` with the key
-/// `<module>:<name>`. `None` for anyone else, or when the account cannot be read.
+/// `<module>:<name>`. `None` for anyone else, or when the account cannot be read. Read as this
+/// module's carrier, which reads `base:Registered`: a carrier does not see that part on its own
+/// account (kernels up to 0.12.8).
 fn carrier_module(host: &dyn Host) -> Option<String> {
-    let account = host.get(&host.me()).ok()?;
+    let me = host.me();
+    let account = match host.as_carrier("system") {
+        Ok(carrier) => carrier.get(&me).ok(),
+        Err(_) => None,
+    }
+    .or_else(|| host.get(&me).ok())?;
     let key = part(&account, "base:Registered").and_then(|r| text(r, "key").map(String::from))?;
     key.split_once(':').map(|(ns, _)| ns.to_string())
 }
