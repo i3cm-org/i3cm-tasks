@@ -15,8 +15,8 @@ own:
 - a **series** is a task with a `recurrence` rule (its template) that produces occurrences.
 
 "Overdue" is not a status; it is derived from `due` and the current time (views `overdue`, `due`;
-escalation). A task due on a day without a time carries the day in `dueDate`; it is overdue from
-the next day on, counted in the tenant's time zone (`today()`).
+escalation). A task due on a day without a time carries the day in `dueDate` instead; it is
+overdue from the next day on, counted in the tenant's time zone (`today()`).
 
 **Closed tasks.** A task ends `done` (completed) or `cancelled` (ended without a result; since
 0.7.0-alpha.3). Both close it: it leaves every view of open tasks and the calendar (unless asked
@@ -24,33 +24,32 @@ for), is not escalated, gets `doneAt`, and a series goes on with its next occurr
 cases. Setting a closed task back to `open`, `in_progress` or `waiting` opens it again and clears
 `doneAt`.
 
-**Due on a day** (since 0.7.0-alpha.3). Write `dueDate` (`"2026-12-24"`) for a task due on a day
-without a time. The module then keeps `due` at noon UTC of that day (`2026-12-24T12:00:00Z`), so
-everything that reads `due` (sorting, grouping by day, other modules) still finds the task on its
-day, in every zone from UTC-11 to UTC+11. Rules of the hook `onDue`:
+**Due on a day** (since 0.7.0-alpha.3; without a mirror in `due` since 0.7.0-alpha.4). A task is
+due either at a time (`due`) or on a day without a time (`dueDate`, `"2026-12-24"`), never both:
+`checkRule` refuses a task that carries both when an order writes `due` or `dueDate` (422 `tasks.due_and_due_date`). To turn one into the
+other, write the new attribute and `null` for the old one in the same order. A task due on a day is
+overdue from the next day on in the tenant's time zone. The next occurrence of a series of a task
+due on a day is due on a day too (the day, in UTC, of the date the rule gives; the rule counts
+from noon UTC of the former day).
 
-- an order that writes `dueDate` sets `due` to noon UTC of it, also when it writes a `due` at noon
-  UTC of another day along with it (a form that sends every field after the day was changed);
-- an order that writes another `due` without `dueDate`, or along with it a `due` that is not at noon
-  UTC (a form that sends every field after the time was changed), makes the task due at that time
-  and clears `dueDate`; writing `due: null` without `dueDate` clears both, with it `due` is set to
-  noon;
-- clearing `dueDate` keeps `due` (noon UTC of the former day) as a time.
-
-The next occurrence of a series of a task due on a day is due on a day too: the day of the date the
-rule gives, at noon UTC.
+The views by due day (`due`, `upcoming`, `overdue`, `escalatedToMe`) and the deadline book group by
+`due`; until the kernel can group by either of two attributes, tasks due on a day stand there under
+"—" (no value). The filters of the views and escalation, and the calendar, handle both.
 
 **For other modules.**
 
 - List open tasks with the named filter `@tasks:open`, not with `status != 'done'`: `cancelled` is
   closed too, and the filter follows if a closed status is added.
-- A task due on a day is overdue from the next day on. A module that tests only `due < now()` sees it
-  overdue at noon UTC of its own day. Copy the expression the module's views use:
-  `(dueDate.exists() and dueDate < today()) or (dueDate.empty() and due < now())`.
-- Show `dueDate` when it is set: `due` alone shows as a clock time (13:00 in Berlin), and in zones
-  from UTC+12 on noon UTC falls on the next local day.
-- A module that writes or moves `due` makes a task due on a day a task due at a time. One that copies
-  or moves tasks due on a day writes `dueDate`.
+- Read both dates: a task due on a day has no `due`. Overdue is
+  `dueDate < today() or due < now()` (a comparison with an absent value is false); due within
+  seven days is `(dueDate >= today() and dueDate <= today() + 7 days) or (due >= now() and due <
+  today() + 8 days)`.
+- Writing `due` on a task due on a day is refused unless the order also clears `dueDate`; a module
+  that copies or moves tasks writes whichever of the two the task carries.
+- `due.exists()`, and sorting or grouping by `due`, miss tasks due on a day. The answers of
+  `complete` and `advance` name `dueDate` instead of `due` for them.
+- A module that wrote both under 0.7.0-alpha.3 (`due` at noon UTC of `dueDate`) is refused (422)
+  when it writes a date again; write `due: null` along with `dueDate`.
 
 ### Attributes
 
@@ -59,8 +58,8 @@ rule gives, at noon UTC.
 | `subject` | `string`, `@indexed` | Subject; also the display name (`tasks-Task-name = { $subject }`) |
 | `description?` | `Text<"MD" \| "HTML">` | Description |
 | `status` | `Enum<"open" \| "in_progress" \| "waiting" \| "done" \| "cancelled">`, `@indexed` | Status. `done` and `cancelled` close the task (see Closed tasks above); "open" in views means neither of them |
-| `due?` | `DateTime`, `@indexed` | Due date, on every task; for a task with a deadline facet it is the deadline. With `dueDate`, noon UTC of that day, kept by the module |
-| `dueDate?` | `LocalDate`, `@indexed` | The day a task is due on, for a task due on a day without a time (since 0.7.0-alpha.3) |
+| `due?` | `DateTime`, `@indexed` | When a task is due at a time; for a task with a deadline facet it is the deadline. Not set together with `dueDate` |
+| `dueDate?` | `LocalDate`, `@indexed` | The day a task is due on, for a task due on a day without a time (since 0.7.0-alpha.3); for a task with a deadline facet it is the deadline. Not set together with `due` |
 | `deferredTo?` | `DateTime`, `@indexed` | Resubmission: the task is put aside until then |
 | `followUpAt?` | `DateTime`, `@indexed` | When to follow up on a task that waits for someone else |
 | `plannedAt?` | `DateTime`, `@indexed` | Appointment for doing the task |

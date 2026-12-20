@@ -16,9 +16,9 @@ export const KINDS: Kind[] = ["deadline", "reminder", "due", "planned", "resubmi
 export interface Entry {
   id: string;
   kind: Kind;
-  /** The date as the server gave it (RFC 3339). */
+  /** The date as the server gave it (RFC 3339, or `YYYY-MM-DD` for a day). */
   at: string;
-  /** The local day of `at`, `YYYY-MM-DD`; for a task due on a day, that day (`dueDate`). */
+  /** The local day of `at`, `YYYY-MM-DD`; for a task due on a day, `at` itself (`dueDate`). */
   day: string;
   /** A due date or deadline on a day without a time (`dueDate`): shown without a clock time. */
   allDay: boolean;
@@ -29,9 +29,11 @@ export interface Entry {
 }
 
 /** The dates the calendar reads: per type and attribute (all indexed) one list request, continued
- *  page by page. Due dates and deadlines come from the same source. */
-export const SOURCES: { type: string; attr: string; kind: Kind }[] = [
+ *  page by page. Due dates and deadlines come from the same sources; `day` marks an attribute that
+ *  holds a day (`YYYY-MM-DD`), read by the local days of the range. */
+export const SOURCES: { type: string; attr: string; kind: Kind; day?: boolean }[] = [
   { type: "tasks:Task", attr: "due", kind: "due" },
+  { type: "tasks:Task", attr: "dueDate", kind: "due", day: true },
   { type: "tasks:Deadline", attr: "reminderAt", kind: "reminder" },
   { type: "tasks:Task", attr: "plannedAt", kind: "planned" },
   { type: "tasks:Task", attr: "deferredTo", kind: "resubmission" },
@@ -95,26 +97,22 @@ const attrs = (o: ObjectView | undefined, type: string) => o?.parts?.find((p) =>
 const str = (v: unknown) => (typeof v === "string" ? v : null);
 
 /** All entries between `from` and `to` (exclusive) that the caller may read, sorted by day, then
- *  those on a day without a time first, then by date, kind and title. Dates are read one day
- *  beyond both ends, because a task due on a day has its `due` at noon UTC, which in zones far
- *  from UTC lies outside the local range; only entries whose day is in the range are kept. Tasks that are closed (done or cancelled) are left out unless `done` is set,
+ *  those on a day without a time first, then by date, kind and title. Tasks that are closed (done or cancelled) are left out unless `done` is set,
  *  as in the views.
  *  `truncated` says that a source had more rows than the calendar reads (`PAGE` × `MAX_PAGES`). */
 export async function load(api: Fetch, from: Date, to: Date, done = false): Promise<{ entries: Entry[]; truncated: boolean }> {
-  const DAY = 24 * 3600 * 1000;
   const first = dayKey(from), lastDay = dayKey(new Date(to.getTime() - 1000));
-  const start = stamp(new Date(from.getTime() - DAY));
-  const last = stamp(new Date(to.getTime() + DAY - 1000));
+  const start = stamp(from), last = stamp(new Date(to.getTime() - 1000));
   let truncated = false;
-  const found: { s: Summary; kind: Kind }[] = [];
+  const found: { s: Summary; kind: Kind; day: boolean }[] = [];
   for (const src of SOURCES) {
     let after: string | null = null;
     for (let page = 0; ; page++) {
       if (page === MAX_PAGES) { truncated = true; break; }
-      const q = new URLSearchParams({ attr: src.attr, from: start, to: last, limit: String(PAGE) });
+      const q = new URLSearchParams({ attr: src.attr, from: src.day ? first : start, to: src.day ? lastDay : last, limit: String(PAGE) });
       if (after) q.set("after", after);
       const rows = (await (await api(`/v1/types/${encodeURIComponent(src.type)}/objects?${q}`)).json()) as Summary[];
-      for (const s of rows) found.push({ s, kind: src.kind });
+      for (const s of rows) found.push({ s, kind: src.kind, day: src.day === true });
       if (rows.length < PAGE) break;
       after = rows[rows.length - 1].id;
     }
@@ -129,7 +127,7 @@ export async function load(api: Fetch, from: Date, to: Date, done = false): Prom
     for (const o of r.objects ?? []) objects.set(o.id, o);
   }
   const entries: Entry[] = [];
-  for (const { s, kind } of found) {
+  for (const { s, kind, day } of found) {
     const at = str(s.value);
     if (!at) continue;
     const o = objects.get(s.id);
@@ -140,15 +138,16 @@ export async function load(api: Fetch, from: Date, to: Date, done = false): Prom
     if ((status === "done" || status === "cancelled") && !done) continue;
     const hasDeadline = (s.types ?? []).includes("tasks:Deadline") || o.parts?.some((p) => p.type === "tasks:Deadline") === true;
     const k: Kind = kind === "due" && hasDeadline ? "deadline" : kind;
-    const dueDay = kind === "due" ? str(task.dueDate) : null;
     entries.push({
-      id: s.id, kind: k, at, day: dueDay ?? dayKey(new Date(at)), allDay: dueDay !== null,
+      id: s.id, kind: k, at, day: day ? at : dayKey(new Date(at)), allDay: day,
       title: str(task.subject) ?? s.displayName ?? s.id,
       status,
       direction: k === "deadline" || k === "reminder" ? str(attrs(o, "tasks:Deadline").direction) : null,
     });
   }
-  const shown = entries.filter((e) => e.day >= first && e.day <= lastDay);
+  // a task written by 0.7.0-alpha.3 carries `dueDate` and a copy in `due`: its day stands, once
+  const days = new Set(entries.filter((e) => e.allDay).map((e) => e.id));
+  const shown = entries.filter((e) => e.day >= first && e.day <= lastDay && !(days.has(e.id) && !e.allDay && (e.kind === "due" || e.kind === "deadline")));
   shown.sort((a, b) => a.day.localeCompare(b.day) || Number(b.allDay) - Number(a.allDay) || a.at.localeCompare(b.at) || KINDS.indexOf(a.kind) - KINDS.indexOf(b.kind) || a.title.localeCompare(b.title));
   return { entries: shown, truncated };
 }

@@ -131,9 +131,10 @@ Details for tenant administrators: [Interim version 0.6.0](docs/tenant-admin/REA
   button, or setting `status` to `done` in any other way; the task gets `doneAt`
   ([operations.md](docs/developer/operations.md#complete)). Setting `status` to `cancelled` ends a
   task without a result; it is closed like a done one (since 0.7.0-alpha.3).
-- **Due on a day:** `dueDate` (`"2026-12-24"`) for a task due on a day without a time; the module
-  keeps `due` at noon UTC of that day, and the task is overdue from the next day on in the tenant's
-  time zone ([types.md](docs/developer/types.md#taskstask); since 0.7.0-alpha.3).
+- **Due on a day:** `dueDate` (`"2026-12-24"`) instead of `due` for a task due on a day without a
+  time; a task carries one of them, never both. It is overdue from the next day on in the tenant's
+  time zone ([types.md](docs/developer/types.md#taskstask); since 0.7.0-alpha.3, without `due`
+  since 0.7.0-alpha.4).
 - **Series:** a rule in `recurrence` (a subset of RFC 5545) makes a task the template of a series;
   the next occurrence follows once the current one is done or cancelled; `adoptSeries` hands a series to
   another owner ([operations.md](docs/developer/operations.md#series)). In 0.6.0 the next

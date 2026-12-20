@@ -19,21 +19,21 @@ export const mine = aspect("mine", {
   nodes: { "tasks:Task": taskNode },
 });
 
-/** Due and overdue: open tasks with a due date, by due day. */
+/** Due and overdue: open tasks with a due date or day, by due day (tasks due on a day stand under "—" until views can group by either). */
 export const due = aspect("due", {
-  entry: { type: "tasks:Task", groupBy: ["due.toString().substring(0, 10)"], where: "due.exists() and status != 'done' and status != 'cancelled'" },
+  entry: { type: "tasks:Task", groupBy: ["due.toString().substring(0, 10)"], where: "(due.exists() or dueDate.exists()) and status != 'done' and status != 'cancelled'" },
   nodes: { "tasks:Task": taskNode },
 });
 
 /** Upcoming: open tasks due within the next seven days. */
 export const upcoming = aspect("upcoming", {
-  entry: { type: "tasks:Task", groupBy: ["due.toString().substring(0, 10)"], where: "((dueDate.exists() and dueDate >= today() and dueDate <= today() + 7 days) or (dueDate.empty() and due >= now() and due <= today() + 7 days)) and status != 'done' and status != 'cancelled'" },
+  entry: { type: "tasks:Task", groupBy: ["due.toString().substring(0, 10)"], where: "((dueDate >= today() and dueDate <= today() + 7 days) or (due >= now() and due < today() + 8 days)) and status != 'done' and status != 'cancelled'" },
   nodes: { "tasks:Task": taskNode },
 });
 
 /** Overdue: open tasks whose due date has passed (a task due on a day: from the next day on). */
 export const overdue = aspect("overdue", {
-  entry: { type: "tasks:Task", groupBy: ["due.toString().substring(0, 10)"], where: "((dueDate.exists() and dueDate < today()) or (dueDate.empty() and due < now())) and status != 'done' and status != 'cancelled'" },
+  entry: { type: "tasks:Task", groupBy: ["due.toString().substring(0, 10)"], where: "(dueDate < today() or due < now()) and status != 'done' and status != 'cancelled'" },
   nodes: { "tasks:Task": taskNode },
 });
 

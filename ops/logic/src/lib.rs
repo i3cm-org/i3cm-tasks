@@ -129,11 +129,15 @@ fn is_closed(task: &Map<String, Value>) -> bool {
     matches!(text(task, "status"), Some("done" | "cancelled"))
 }
 
-/// The `due` of a task due on a day without a time: noon UTC of that day, so that the day in UTC
-/// (by which views group) is the day itself, and it lies on that day in every zone from UTC-11 to
-/// UTC+11.
-pub fn noon_of(day: NaiveDate) -> DateTime<Utc> {
+/// Noon UTC of a day: where the module places a task due on a day when it needs a point in time
+/// (the rule of a series, ordering occurrences). Never written to the task.
+fn noon_of(day: NaiveDate) -> DateTime<Utc> {
     day.and_hms_opt(12, 0, 0).expect("noon exists").and_utc()
+}
+
+/// When a task is due: `due`, or noon UTC of `dueDate` for a task due on a day.
+fn due_point(task: &Map<String, Value>) -> Option<DateTime<Utc>> {
+    time(task.get("due")).or_else(|| day(task.get("dueDate")).map(noon_of))
 }
 
 fn day(v: Option<&Value>) -> Option<NaiveDate> {
@@ -385,7 +389,7 @@ fn create_next(host: &dyn Host, s: &Series) -> Result<Value, String> {
             return ended(mark);
         }
     }
-    let due = time(task.get("due"));
+    let due = due_point(task);
     let Some(next_due) = s.rule.next_after(due.unwrap_or(now)) else {
         return ended(mark);
     };
@@ -438,6 +442,9 @@ fn create_next(host: &dyn Host, s: &Series) -> Result<Value, String> {
             json!({}),
         )
     })?;
+    if day(task.get("dueDate")).is_some() {
+        return Ok(json!({ "next": next, "dueDate": next_due.date_naive().to_string() }));
+    }
     Ok(json!({ "next": next, "due": stamp(next_due) }))
 }
 
@@ -1084,6 +1091,17 @@ pub fn check_rule(host: &dyn Host, params: &Value) -> Result<Value, String> {
     let Some(task) = part(&view, TASK) else {
         return Ok(json!({ "ok": true }));
     };
+    // only an order that writes a date is held to it: a task written by 0.7.0-alpha.3 carries both,
+    // and the module's own writes (completing, escalating, advancing) must not get stuck on it
+    if writes_due(params) && time(task.get("due")).is_some() && day(task.get("dueDate")).is_some() {
+        return Err(error_with(
+            "tasks.due_and_due_date",
+            422,
+            "a task is due either at a time (due) or on a day (dueDate), not both",
+            "Clear one of them in the same order: due: null for a task due on a day, dueDate: null for one due at a time.",
+            json!({ "id": id }),
+        ));
+    }
     if let Some(rule) = task.get("recurrence").and_then(Value::as_str) {
         Rule::parse(rule.trim()).map_err(rule_error)?;
     }
@@ -1131,6 +1149,15 @@ fn events(params: &Value) -> impl Iterator<Item = &Value> {
         .flatten()
         .map(|t| &t["op"])
         .chain(single)
+}
+
+/// Whether the order writes `due` or `dueDate` on the task (also `null`): only then is it held to
+/// carry not both.
+fn writes_due(params: &Value) -> bool {
+    events(params).any(|op| {
+        let t = &op["types"][TASK];
+        t.get("due").is_some() || t.get("dueDate").is_some()
+    })
 }
 
 /// Whether the order writes `role` on the task: creating or attaching it with a role, or an update
@@ -1293,44 +1320,6 @@ pub fn on_done(host: &dyn Host, params: &Value) -> Result<Value, String> {
     }
 }
 
-/// Hook `onDue` (after create and update of a task): keeps `due` at noon UTC of `dueDate`. An order
-/// that writes `dueDate` sets `due` to that noon, unless it writes a `due` at another time than noon
-/// UTC along with it (a form that sends every field after the time was changed); an order that
-/// writes another `due` without `dueDate`, or such a time, makes the task due at that time and
-/// clears `dueDate`. Its own update writes exactly that noon,
-/// so the next call finds nothing to do, which ends the chain of hooks.
-pub fn on_due(host: &dyn Host, params: &Value) -> Result<Value, String> {
-    let Some(id) = params["id"].as_str() else {
-        return Ok(json!({ "changed": false }));
-    };
-    let written = &params["op"]["types"][TASK];
-    let writes_day = written.get("dueDate").is_some_and(|v| !v.is_null());
-    let writes_due = written.get("due").is_some();
-    if !writes_day && !writes_due {
-        return Ok(json!({ "id": id, "changed": false }));
-    }
-    let view = host.get(id)?;
-    let Some(task) = part(&view, TASK) else {
-        return Ok(json!({ "id": id, "changed": false }));
-    };
-    let Some(d) = day(task.get("dueDate")) else {
-        return Ok(json!({ "id": id, "changed": false }));
-    };
-    let noon = noon_of(d);
-    if time(task.get("due")) == Some(noon) {
-        return Ok(json!({ "id": id, "changed": false }));
-    }
-    // a noon UTC written along with the day is taken for the mirror of a former day
-    let timed = time(written.get("due")).is_some_and(|t| t != noon_of(t.date_naive()));
-    let values = if writes_day && !timed {
-        json!({ "due": stamp(noon) })
-    } else {
-        json!({ "dueDate": null })
-    };
-    host.order(&json!([{ "op": "update", "id": id, "types": { TASK: values } }]))?;
-    Ok(json!({ "id": id, "changed": true }))
-}
-
 /// Filter hook `onSeriesStart` (a task entered `@seriesRoot`): a template gets its generator in the
 /// identity of the order, which needs the right to create tasks there
 /// (`tasks.series_needs_create`). Occurrences (with `series`) are no templates and are left alone.
@@ -1475,7 +1464,7 @@ fn latest_occurrence(host: &dyn Host, template: &str) -> Result<Option<String>, 
     let mut best: Option<(Option<DateTime<Utc>>, String)> = None;
     for o in all_ends(host, template, "occurrences")? {
         let Ok(v) = host.get(&o) else { continue };
-        let due = part(&v, TASK).and_then(|t| time(t.get("due")));
+        let due = part(&v, TASK).and_then(due_point);
         if best.as_ref().is_none_or(|(d, _)| due >= *d) {
             best = Some((due, o));
         }
@@ -1484,10 +1473,10 @@ fn latest_occurrence(host: &dyn Host, template: &str) -> Result<Option<String>, 
 }
 
 /// Deadlines against us whose reminder date has come (or, without one, whose due date passed).
-pub const ESCALATE_DEADLINES: &str = "direction = 'against_us' and status != 'done' and status != 'cancelled' and escalatedAt.empty() and (reminderAt <= now() or (reminderAt.empty() and ((dueDate.exists() and dueDate < today()) or (dueDate.empty() and due < now())))) and _frozen = false";
+pub const ESCALATE_DEADLINES: &str = "direction = 'against_us' and status != 'done' and status != 'cancelled' and escalatedAt.empty() and (reminderAt <= now() or (reminderAt.empty() and (dueDate < today() or due < now()))) and _frozen = false";
 /// Overdue tasks; those with a deadline facet are left to `ESCALATE_DEADLINES`.
 /// A task due on a day is overdue from the next day on, in the tenant's time zone.
-pub const ESCALATE_TASKS: &str = "((dueDate.exists() and dueDate < today()) or (dueDate.empty() and due < now())) and status != 'done' and status != 'cancelled' and escalatedAt.empty() and _frozen = false";
+pub const ESCALATE_TASKS: &str = "(dueDate < today() or due < now()) and status != 'done' and status != 'cancelled' and escalatedAt.empty() and _frozen = false";
 
 /// Why a task cannot be escalated now, as far as can be told before writing: gone since the query,
 /// frozen, or its task part not writable for the handle's identity. Only `tasks:Task` is asked: a
@@ -1776,8 +1765,8 @@ pub fn escalate_with(host: &dyn Host, places: bool) -> Result<Value, String> {
 }
 
 /// The type parts of the next occurrence: `subject` and `description` (not the rule, which stays on
-/// the template), status `open`, the new `due` (and `dueDate`, for a task due on a day), `plannedAt`, `deferredTo` and a deadline's
-/// `reminderAt` shifted by the same distance (dropped when the completed task had no `due`), and
+/// the template), status `open`, the new `due` (or `dueDate`, for a task due on a day), `plannedAt`, `deferredTo` and a deadline's
+/// `reminderAt` shifted by the same distance (from noon UTC of `dueDate` for a task due on a day; dropped when the completed task had neither), and
 /// the deadline facet if the completed task carried one.
 pub fn next_occurrence(
     task: &Map<String, Value>,
@@ -1793,15 +1782,12 @@ pub fn next_occurrence(
         }
     }
     t.insert("status".into(), json!("open"));
-    // a task due on a day keeps being due on a day: the day of the next date, at noon UTC
-    let next_due = if day(task.get("dueDate")).is_some() {
-        let d = next_due.date_naive();
-        t.insert("dueDate".into(), json!(d.to_string()));
-        noon_of(d)
+    // a task due on a day keeps being due on a day: the day (UTC) of the next date, without `due`
+    if day(task.get("dueDate")).is_some() {
+        t.insert("dueDate".into(), json!(next_due.date_naive().to_string()));
     } else {
-        next_due
-    };
-    t.insert("due".into(), json!(stamp(next_due)));
+        t.insert("due".into(), json!(stamp(next_due)));
+    }
     if let Some(s) = shift {
         for k in ["plannedAt", "deferredTo"] {
             if let Some(v) = time(task.get(k)) {

@@ -224,7 +224,9 @@ date. The supported rules are listed under [supported rules](../developer/operat
   one, and a series goes on with its next occurrence.
 - **Due on a day:** a task can be due on a day instead of at a time ("Due day"). It is overdue and
   escalated from the next day on, in the tenant's time zone (`PUT /v1/tenant/time-zone`; without
-  one, the server's zone `I3CM_TIMEZONE`, else UTC).
+  one, the server's zone `I3CM_TIMEZONE`, else UTC). In "Due and overdue", "Due within 7 days", "Overdue",
+  "Escalated to me" and the deadline book such tasks stand under "—" (no date) for now; the calendar
+  shows them on their day.
 - **The page "Calendar"** (button in the header): due dates, deadlines with their direction, advance
   reminders, appointments, resubmissions and follow-ups by month or week, in the browser's time zone.
   It shows what the user may read, like the views.

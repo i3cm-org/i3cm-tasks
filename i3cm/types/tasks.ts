@@ -6,12 +6,10 @@ import { Carrier, Person, Room } from "@i3cm/base";
  * types of their own: a project is a task with subtasks, a checklist is an ordered list of
  * subtasks, a series is a task with a recurrence that later produces its occurrences.
  *
- * Dates: `due` is the due date of every task. A task due on a day without a time carries the day
- * in `dueDate`; its `due` is then noon UTC of that day, kept by the module, so that everything
- * reading `due` still finds the task on its day. `deferredTo` puts a task aside until that time
+ * Dates: a task is due at a time (`due`) or on a day without a time (`dueDate`), never both. `deferredTo` puts a task aside until that time
  * (resubmission), `followUpAt` is when to follow up on a task that waits for someone else,
  * `plannedAt` is an appointment for doing it. "Overdue" is not a status; it is derived from
- * `due` and the current time, for a task with `dueDate` from the day in the tenant's time zone.
+ * `due` and the current time, for a task with `dueDate` from the next day on in the tenant's time zone.
  *
  * A task ends `done` (completed) or `cancelled` (ended without a result). Both close it: it leaves
  * the views of open tasks and is not escalated. Closing a task (the operation `complete`, or
@@ -26,8 +24,8 @@ export class Task {
   @indexed status!: Enum<"open" | "in_progress" | "waiting" | "done" | "cancelled">;
   @indexed due?: DateTime;
   /**
-   * The day the task is due, for a task due on a day without a time. Writing it sets `due` to noon
-   * UTC of that day; writing another `due` without it, or a `due` not at noon UTC with it, clears it.
+   * The day the task is due, for a task due on a day without a time. A task carries either `due`
+   * or `dueDate`; an order that writes one of them leaving both set is refused.
    */
   @indexed dueDate?: LocalDate;
   @indexed deferredTo?: DateTime;
