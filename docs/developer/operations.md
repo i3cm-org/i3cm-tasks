@@ -71,6 +71,7 @@ generator.
 After every update of a task, in the identity of the order. Parameters from the kernel (`id`).
 Marked `hookOnly`: it cannot be called directly.
 
+- not `waiting` but with `waitingFor`: clears `waitingFor` (since 0.7.0-alpha.9);
 - closed (`done` or `cancelled`) without `doneAt`: sets `doneAt`, then runs the series step; an
   unusable rule does not block the status change (`"skipped": "tasks.unsupported_rrule"` in the
   answer);
@@ -138,11 +139,11 @@ order may still settle them. Consequences:
 
 - **Attaching again** (until kernel 0.12.9): a `tasks:Task` that was detached and is attached again
   brings back its old values. After an attach `checkRule` first clears, as the carrier of `tasks`,
-  what the attach did not write of the task's run (`due`, `dueDate`, `deferredTo`, `followUpAt`,
+  what the attach did not write of the task's run (`description`, `due`, `dueDate`, `deferredTo`, `followUpAt`,
   `plannedAt`, `doneAt`, `waitingFor`, `origin`, `recurrence`, `advancedAt`, `escalatedAt`) and
   opens a task brought back `done` or `cancelled` when the attach names no status, then checks. A
-  role brought back is cleared only when the module's own carrier attaches; `description` and the
-  references (assignees, `concerns`, `parent`, `escalateTo`) are left as they are. Values another
+  role brought back is cleared only when the module's own carrier attaches. References do not come
+  back: the kernel refuses to detach a type whose ends are still linked (`reference.type_lost`). Values another
   hook wrote between the attach and `checkRule` are cleared as well; write them in the attach.
 - `due` and `dueDate` must be settled within the operation that writes one of them: write
   `due: null` or `dueDate: null` in the same update, not in a later operation of the order.

@@ -5771,7 +5771,8 @@ fn attaching_again_does_not_bring_back_the_old_run() {
             "rec",
             "dms:Record",
             json!({ "subject": "new message", "status": "done", "doneAt": "2026-12-01T10:00:00Z",
-                "escalatedAt": "2026-12-02T10:00:00Z", "due": "2026-12-01T09:00:00Z", "role": "dms:intakeResponsible" }),
+                "escalatedAt": "2026-12-02T10:00:00Z", "due": "2026-12-01T09:00:00Z", "role": "dms:intakeResponsible",
+                "description": "old notes" }),
             json!({}),
         ),
         carrier("dms-carrier", "dms"),
@@ -5786,6 +5787,7 @@ fn attaching_again_does_not_bring_back_the_old_run() {
     assert!(check_rule(&c, &attach).is_ok());
     let t = k.objects.borrow()["rec"]["parts"][1]["attributes"].clone();
     assert_eq!(t["status"], "open");
+    assert!(t.get("description").is_none_or(Value::is_null));
     assert!(t.get("doneAt").is_none_or(Value::is_null));
     assert!(t.get("escalatedAt").is_none_or(Value::is_null));
     // the old time is gone, the day the attach wrote stays: no refusal for both dates
@@ -5928,4 +5930,26 @@ fn a_task_with_a_role_is_not_closed_by_anyone() {
         json!({ "op": "update", "id": "rec", "types": { TASK: { "subject": "t" } } }),
     );
     assert!(check_rule(&k.who("caller"), &note).is_ok());
+}
+
+#[test]
+fn waiting_for_is_cleared_once_the_task_waits_no_more() {
+    let k = Kernel::with(vec![
+        task_view(
+            "w",
+            json!({ "subject": "s", "status": "open", "waitingFor": "the customer" }),
+        ),
+        task_view(
+            "still",
+            json!({ "subject": "s", "status": "waiting", "waitingFor": "the customer" }),
+        ),
+    ]);
+    let c = k.who("caller");
+    on_done(&c, &json!({ "id": "w" })).unwrap();
+    assert!(k.objects.borrow()["w"]["parts"][0]["attributes"]["waitingFor"].is_null());
+    on_done(&c, &json!({ "id": "still" })).unwrap();
+    assert_eq!(
+        k.objects.borrow()["still"]["parts"][0]["attributes"]["waitingFor"],
+        "the customer"
+    );
 }
