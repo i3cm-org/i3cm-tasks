@@ -135,8 +135,9 @@ end of the link, on the end state. The whole order is refused when:
   object. The carrier of any module whose type the object carries counts, e.g. `tpl` on a
   `dms:Document` or `dms` on a `mail:Mail`; it is recognised as for `tasks.role_reserved`. An
   object whose types the identity sees are each writable for it, but not the whole object, carries
-  a type it cannot see and counts as another module's (`modules` then empty); how far the
-  kernel's `may` counts types the identity cannot read decides how much of this holds. The same
+  a type it cannot see and counts as another module's (`modules` then empty). The kernel's
+  `may(id, "write")` counts every explicit type of the object, also those the identity cannot read
+  (and, up to kernel 0.12.8 at least, those of inactive modules). The same
   holds for detaching (below). Checked before anything else, in every phase that sees the attach:
   an order that attaches the task first and the other module's type in a later operation passes
   the `after` call and is caught at commit only from kernel 0.12.9 on. A task of one's own about
