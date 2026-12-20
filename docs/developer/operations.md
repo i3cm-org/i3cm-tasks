@@ -12,7 +12,7 @@ code is in the kernel's
 | `advance` | the generator of each series, hourly | `advance` |
 | `escalate` | the schedule, hourly, as `tasks:system` | `escalate` |
 | `onDone` | hook only (`hookOnly`): `tasks:Task`, `update`, phase `after` | `on_done` |
-| `checkRule` | hook: `tasks:Task`, `create` (also `attach`), `update`, and `link` at the ends `parent` and `subtasks`, phase `commit` | `check_rule` |
+| `checkRule` | hook: `tasks:Task`, `create` (also `attach`), `update`, and `link` at the ends `parent` and `subtasks`, phase `commit`; also phase `after` on `create`, `update` and `link` at the end `parent` | `check_rule` |
 | `onSeriesStart` | filter hook: `@seriesRoot`, `enter` | `on_series_start` |
 | `onSeriesEnd` | filter hook: `@seriesRoot`, `leave` | `on_series_end` |
 
@@ -109,8 +109,21 @@ under a parent (since 0.7.0-alpha.5; for the task at each end of the link), on t
   `tasks.no_responsible` (`params`: `id`). Objects created together with the task are not checked
   for this. The attach is looked for among all events of the order (`triggers`).
 
-The hook does not run when only references change (`link`, `unlink`): a parent linked later is not
-checked. Answer `{"ok": true}`.
+Unlinking is not checked: it cannot break these rules. Answer `{"ok": true}`.
+
+**After each operation.** The checks that depend on what an operation wrote (both dates, the
+module of a written role, another module's object hung under a task) need the operation. Kernels
+before 0.12.9 give commit hooks only `{phase, on, type, id}` per event, without `op`, so the same
+operation `checkRule` also runs as an `after` hook on `create`, `update` and `link` at the end
+`parent`, where the kernel passes `op`. There it makes only those checks, on the state right after
+the operation; the checks on the end state (a rule, a role with a series, parent or subtasks, a
+parent with a role, someone responsible) stay at commit, because a later operation of the same
+order may still settle them. Consequences:
+
+- `due` and `dueDate` must be settled within the operation that writes one of them: write
+  `due: null` or `dueDate: null` in the same update, not in a later operation of the order.
+- `tasks.no_responsible` needs to see the attach and is checked from kernel 0.12.9 on; on earlier
+  kernels a task attached without a role or an assignee is not refused.
 
 ## Series
 

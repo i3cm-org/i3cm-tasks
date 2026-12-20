@@ -5516,3 +5516,108 @@ fn a_task_on_an_object_with_base_types_may_be_hung_under_a_task() {
         "triggers": [{ "on": "link", "end": "parent", "op": { "op": "link", "reference": "tasks:Task.parent", "from": "person", "to": "mine" } }] });
     assert!(check_rule(&k.who("caller"), &link).is_ok());
 }
+
+/// Parameters as kernel 0.12.8 gives a commit hook: `triggers` without the operation.
+fn commit_without_op(id: &str, on: &str) -> Value {
+    json!({ "phase": "commit", "on": on, "type": TASK, "id": id,
+        "triggers": [{ "phase": "commit", "on": on, "type": TASK, "id": id }] })
+}
+
+fn after(id: &str, op: Value) -> Value {
+    json!({ "phase": "after", "on": "update", "type": TASK, "id": id, "op": op })
+}
+
+#[test]
+fn the_checks_on_what_was_written_run_after_the_operation_where_the_kernel_gives_it() {
+    let k = Kernel::with(vec![
+        task_view(
+            "both",
+            json!({ "status": "open", "dueDate": "2026-12-24", "due": "2026-12-24T09:00:00Z" }),
+        ),
+        attached(
+            "chan",
+            "dms:Channel",
+            json!({ "subject": "s", "status": "open", "role": "mail:processOwner" }),
+            json!({}),
+        ),
+    ]);
+    let c = k.who("caller");
+    // the commit call cannot see what was written without the operation
+    assert!(check_rule(&c, &commit_without_op("both", "update")).is_ok());
+    let e = check_rule(
+        &c,
+        &after(
+            "both",
+            json!({ "op": "update", "id": "both", "types": { TASK: { "due": "2026-12-24T09:00:00Z" } } }),
+        ),
+    );
+    assert_eq!(err_id(e), "tasks.due_and_due_date");
+    let e = check_rule(
+        &c,
+        &after(
+            "chan",
+            json!({ "op": "update", "id": "chan", "types": { TASK: { "role": "mail:processOwner" } } }),
+        ),
+    );
+    assert_eq!(err_id(e), "tasks.role_invalid");
+    // an operation that writes neither passes after it, too
+    assert!(
+        check_rule(
+            &c,
+            &after(
+                "both",
+                json!({ "op": "update", "id": "both", "types": { TASK: { "status": "done" } } })
+            )
+        )
+        .is_ok()
+    );
+}
+
+#[test]
+fn after_an_operation_only_what_it_wrote_is_checked_the_end_state_at_commit() {
+    let k = Kernel::with(vec![
+        attached(
+            "series",
+            "mail:CutRecord",
+            json!({ "subject": "s", "status": "open", "role": "mail:processOwner", "recurrence": "FREQ=WEEKLY" }),
+            json!({}),
+        ),
+        attached(
+            "bare",
+            "mail:CutRecord",
+            json!({ "subject": "s", "status": "open" }),
+            json!({}),
+        ),
+    ]);
+    let c = k.who("caller");
+    let role = json!({ "op": "update", "id": "series", "types": { TASK: { "role": "mail:processOwner" } } });
+    // a later operation of the order may still clear the rule: not refused after the first one
+    assert!(check_rule(&c, &after("series", role)).is_ok());
+    assert_eq!(
+        err_id(check_rule(&c, &commit_without_op("series", "update"))),
+        "tasks.role_not_allowed"
+    );
+    // an assignee may still be linked later in the order
+    let attach = json!({ "phase": "after", "on": "create", "type": TASK, "id": "bare",
+        "op": { "op": "attach", "id": "bare", "types": { TASK: { "subject": "s" } } } });
+    assert!(check_rule(&c, &attach).is_ok());
+}
+
+#[test]
+fn another_modules_object_linked_under_a_task_is_refused_after_the_link() {
+    let k = Kernel::with(vec![
+        attached(
+            "record",
+            "dms:Record",
+            json!({ "subject": "s", "status": "open" }),
+            json!({ "parent": ["mine"] }),
+        ),
+        task_view("mine", json!({ "subject": "m", "status": "open" })),
+    ]);
+    let c = k.who("caller");
+    let link = json!({ "phase": "after", "on": "link", "type": TASK, "id": "record", "end": "parent", "other": "mine",
+        "reference": "tasks:Task.parent", "op": { "op": "link", "reference": "tasks:Task.parent", "from": "record", "to": "mine" } });
+    assert_eq!(err_id(check_rule(&c, &link)), "tasks.part_not_allowed");
+    // the commit call of kernel 0.12.8 does not know it was a link: nothing to hold it to
+    assert!(check_rule(&c, &commit_without_op("record", "link")).is_ok());
+}
