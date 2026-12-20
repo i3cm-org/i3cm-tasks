@@ -5709,3 +5709,22 @@ fn the_modules_own_writes_pass_after_the_operation() {
         "op": { "op": "create", "ref": "next", "types": { TASK: { "status": "open", "dueDate": "2026-12-31" } } } });
     assert!(check_rule(&c, &created).is_ok());
 }
+
+#[test]
+fn an_account_the_hook_cannot_read_is_no_carrier() {
+    let k = Kernel::with(vec![attached(
+        "chan",
+        "dms:Channel",
+        json!({ "subject": "s", "status": "open", "role": "dms:stockResponsible" }),
+        json!({}),
+    )]);
+    // "ghost" is not among the objects: reading the account fails
+    let role = after(
+        "chan",
+        json!({ "op": "update", "id": "chan", "types": { TASK: { "role": "dms:stockResponsible" } } }),
+    );
+    assert_eq!(
+        err_id(check_rule(&k.who("ghost"), &role)),
+        "tasks.role_reserved"
+    );
+}

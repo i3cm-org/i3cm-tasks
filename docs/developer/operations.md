@@ -102,7 +102,10 @@ under a parent (since 0.7.0-alpha.5; for the task at each end of the link), on t
   the order does not run as the carrier of that module, or sets a role of another module:
   `tasks.role_reserved` (403, `params`: `id`; since 0.7.0-alpha.6). Whoever holds the role works on
   the task (status, notes) but does not hand it on; the module does. The carrier is recognised by
-  `base:Registered` on the order's account (`<module>:<name>`);
+  `base:Registered` on the order's account (`<module>:<name>`); an account the hook cannot read
+  counts as no carrier. Any write of `role` counts, also of the value it has: clients that send
+  whole parts leave `role` out unless they change it. A tenant administrator cannot change the role
+  either; the module's own operations do;
 - the task has a `role` and a `recurrence`, a `parent` or subtasks, or its parent task (when the
   identity may read it) has a `role`: `tasks.role_not_allowed` (`params`: `id`, `with`:
   `recurrence`, `parent` or `subtasks`; `with: "parent"` and `parent` when the parent has the role);
