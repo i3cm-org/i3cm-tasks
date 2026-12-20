@@ -13,8 +13,15 @@ read the entry of every version you skip.
   `overdue`, `escalatedToMe`) and the deadline book group tasks due on a day under "—" until the
   kernel can group by either of two attributes. The next occurrence of a task due on a day gets
   only `dueDate`.
-- Upgrading from 0.7.0-alpha.3: a task written with it carries `dueDate` and `due` at noon UTC; its
-  next change is refused until `due` is cleared (`due: null` in the same order).
+- The answers of `complete` and `advance` name `dueDate` instead of `due` when the new occurrence is
+  due on a day.
+- `upcoming` takes timed tasks through the whole seventh day (`due < today() + 8 days`), as it does
+  tasks due on a day.
+- Upgrading from 0.7.0-alpha.3: a task written with it carries `dueDate` and `due` at noon UTC.
+  `checkRule` refuses that only for orders that write `due` or `dueDate`, so completing, escalating
+  and series go on; such a task counts as overdue from noon UTC of its day (by `due`), and the
+  calendar shows it once, on its day. Find them with `due.exists() and dueDate.exists()` and repair
+  them with `due: null`.
 
 ## 0.7.0-alpha.3 — status cancelled, tasks due on a day (2026-12-20)
 

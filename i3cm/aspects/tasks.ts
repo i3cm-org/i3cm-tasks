@@ -27,7 +27,7 @@ export const due = aspect("due", {
 
 /** Upcoming: open tasks due within the next seven days. */
 export const upcoming = aspect("upcoming", {
-  entry: { type: "tasks:Task", groupBy: ["due.toString().substring(0, 10)"], where: "((dueDate >= today() and dueDate <= today() + 7 days) or (due >= now() and due <= today() + 7 days)) and status != 'done' and status != 'cancelled'" },
+  entry: { type: "tasks:Task", groupBy: ["due.toString().substring(0, 10)"], where: "((dueDate >= today() and dueDate <= today() + 7 days) or (due >= now() and due < today() + 8 days)) and status != 'done' and status != 'cancelled'" },
   nodes: { "tasks:Task": taskNode },
 });
 

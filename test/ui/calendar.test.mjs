@@ -135,6 +135,17 @@ test("a task due on a day stands on that day, without a time, before the timed e
   ]);
 });
 
+test("a task of 0.7.0-alpha.3 with both dates stands once, on its day", async () => {
+  const api = fakeApi(({ method, body, query }) => {
+    if (method === "POST") return { objects: body.ids.map((id) => task(id, { subject: id, status: "open", dueDate: "2026-12-24", due: "2026-12-24T12:00:00Z" })) };
+    if (query.get("attr") === "dueDate") return [{ id: "x", types: ["tasks:Task"], value: "2026-12-24" }];
+    if (query.get("attr") === "due") return [{ id: "x", types: ["tasks:Task"], value: "2026-12-24T12:00:00Z" }];
+    return [];
+  });
+  const { from, to } = range("month", new Date(2026, 11, 1));
+  assert.deepEqual((await load(api, from, to)).entries.map((e) => [e.id, e.allDay]), [["x", true]]);
+});
+
 test("full pages are followed with after, at most MAX_PAGES, then the view says it is incomplete", async () => {
   let n = 0;
   const api = fakeApi(({ method, body, query }) => {

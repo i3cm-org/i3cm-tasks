@@ -46,6 +46,10 @@ The views by due day (`due`, `upcoming`, `overdue`, `escalatedToMe`) and the dea
   today() + 7 days)`.
 - Writing `due` on a task due on a day is refused unless the order also clears `dueDate`; a module
   that copies or moves tasks writes whichever of the two the task carries.
+- `due.exists()`, and sorting or grouping by `due`, miss tasks due on a day. The answers of
+  `complete` and `advance` name `dueDate` instead of `due` for them.
+- A module that wrote both under 0.7.0-alpha.3 (`due` at noon UTC of `dueDate`) is refused (422)
+  when it writes a date again; write `due: null` along with `dueDate`.
 
 ### Attributes
 

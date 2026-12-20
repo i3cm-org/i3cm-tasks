@@ -1091,7 +1091,9 @@ pub fn check_rule(host: &dyn Host, params: &Value) -> Result<Value, String> {
     let Some(task) = part(&view, TASK) else {
         return Ok(json!({ "ok": true }));
     };
-    if time(task.get("due")).is_some() && day(task.get("dueDate")).is_some() {
+    // only an order that writes a date is held to it: a task written by 0.7.0-alpha.3 carries both,
+    // and the module's own writes (completing, escalating, advancing) must not get stuck on it
+    if writes_due(params) && time(task.get("due")).is_some() && day(task.get("dueDate")).is_some() {
         return Err(error_with(
             "tasks.due_and_due_date",
             422,
@@ -1153,6 +1155,13 @@ fn events(params: &Value) -> impl Iterator<Item = &Value> {
 /// that names it. Only then is the role checked against the object's types, which the writer of
 /// the role reads; an assignee who reads only the task part and changes its status is not held to
 /// types they cannot see.
+fn writes_due(params: &Value) -> bool {
+    events(params).any(|op| {
+        let t = &op["types"][TASK];
+        t.get("due").is_some() || t.get("dueDate").is_some()
+    })
+}
+
 fn writes_role(params: &Value) -> bool {
     events(params).any(|op| op["types"][TASK].get("role").is_some())
 }
@@ -1755,7 +1764,7 @@ pub fn escalate_with(host: &dyn Host, places: bool) -> Result<Value, String> {
 
 /// The type parts of the next occurrence: `subject` and `description` (not the rule, which stays on
 /// the template), status `open`, the new `due` (or `dueDate`, for a task due on a day), `plannedAt`, `deferredTo` and a deadline's
-/// `reminderAt` shifted by the same distance (dropped when the completed task had no `due`), and
+/// `reminderAt` shifted by the same distance (from noon UTC of `dueDate` for a task due on a day; dropped when the completed task had neither), and
 /// the deadline facet if the completed task carried one.
 pub fn next_occurrence(
     task: &Map<String, Value>,

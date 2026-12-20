@@ -98,7 +98,8 @@ see [operations](developer/operations.md#series).
 
 **Create and assign.** A plain order (`POST /v1/objects` or `/v1/orders`) creates a `tasks:Task`
 and links `assignees` (carriers: persons, groups, agent accounts). No module code is needed for
-this except the commit hook `checkRule`, which accepts the order when the task has no rule. The
+this except the commit hook `checkRule`, which accepts the order when the task has no rule, no role and not both `due` and
+`dueDate`. The
 assignee sees the task in the view `mine` if it may read it; in this version assigning gives no
 access by itself. A subtask is created and hung under its parent in one order (`create` and a
 `link` of `parent`), which needs write on the parent.

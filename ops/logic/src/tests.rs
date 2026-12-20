@@ -5316,8 +5316,10 @@ fn a_cancelled_task_is_not_escalated() {
     let r = escalate(&k.who("system")).unwrap();
     assert_eq!(r["escalated"], json!(["b-task"]));
     assert_eq!(k.attr("a-task", "escalatedAt"), Value::Null);
-    assert!(ESCALATE_TASKS.contains("status != 'cancelled'"));
-    assert!(ESCALATE_DEADLINES.contains("status != 'cancelled'"));
+    for f in [ESCALATE_TASKS, ESCALATE_DEADLINES] {
+        assert!(f.contains("status != 'cancelled'"));
+        assert!(f.contains("dueDate < today() or due < now()"));
+    }
 }
 
 #[test]
@@ -5353,14 +5355,18 @@ fn a_task_due_both_at_a_time_and_on_a_day_is_refused() {
         ),
     ]);
     let c = k.who("caller");
-    let e = check_rule(&c, &json!({ "id": "t1" })).unwrap_err();
+    let writing = |id: &str, values: Value| json!({ "id": id, "op": { "op": "update", "id": id, "types": { TASK: values } } });
+    // an order that writes neither date leaves a task of 0.7.0-alpha.3 (both set) alone
+    assert!(check_rule(&c, &writing("t1", json!({ "status": "done" }))).is_ok());
+    assert!(check_rule(&c, &json!({ "id": "t1" })).is_ok());
+    let e = check_rule(&c, &writing("t1", json!({ "dueDate": "2026-12-24" }))).unwrap_err();
     assert_eq!(
         err_id(Err::<Value, String>(e.clone())),
         "tasks.due_and_due_date"
     );
     assert!(e.contains("\"status\":422"));
-    assert!(check_rule(&c, &json!({ "id": "t2" })).is_ok());
-    assert!(check_rule(&c, &json!({ "id": "t3" })).is_ok());
+    assert!(check_rule(&c, &writing("t2", json!({ "dueDate": "2026-12-24" }))).is_ok());
+    assert!(check_rule(&c, &writing("t3", json!({ "due": "2026-12-24T09:00:00Z" }))).is_ok());
 }
 
 fn with_due_day(k: Kernel, day: &str) -> Kernel {

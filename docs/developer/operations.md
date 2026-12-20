@@ -51,7 +51,7 @@ Answers and errors are JSON. Errors of the module carry `error_id`, `status`, `d
 | Answer keys | Meaning |
 |---|---|
 | `"next": null` | no series, or the task is not the current occurrence, or it was advanced already |
-| `"next": "<id>", "due": "<date>"` | the next occurrence was created at once |
+| `"next": "<id>", "due": "<date>"` | the next occurrence was created at once; for a task due on a day `"dueDate": "<day>"` instead of `due` |
 | `"next": null, "pending": true` | the generator creates it at its next hourly run, or once the rights fit |
 | `"next": null, "seriesEnded": true` | `COUNT` or `UNTIL` is used up; the generator was removed |
 | `"next": null, "seriesEnded": true, "frozen": true` | the template or the parent of the occurrence is frozen; the generator was removed ([frozen series](#frozen-series)) |
@@ -88,7 +88,9 @@ Once at the end of every order that creates or updates a task, or attaches `task
 existing object (the kernel runs the create hooks then, with `op.op` = `"attach"`), on the end
 state. The whole order is refused when:
 
-- the task carries both `due` and `dueDate`: `tasks.due_and_due_date` (422, `params`: `id`; since
+- the order writes `due` or `dueDate` and the task then carries both: `tasks.due_and_due_date`
+  (422, `params`: `id`; orders that write neither, such as completing or escalating, are not held
+  to it; since
   0.7.0-alpha.4);
 - the task has a `recurrence` that does not parse (blank counts as invalid):
   `tasks.unsupported_rrule` (`params`: `part`, `reason`);
@@ -137,7 +139,8 @@ Run hourly by the series generator in the owner's identity, with `{"series": "<t
   read fails with the kernel's error; a deleted template has lost its generator already
   (`onSeriesEnd`).
 - The current occurrence is not closed (done or cancelled), or already advanced: `{"series", "changed": false}`.
-- Otherwise the next occurrence is created: `{"series", "changed": true, "next", "due"}`, or
+- Otherwise the next occurrence is created: `{"series", "changed": true, "next", "due"}` (`dueDate`
+  instead of `due` for a task due on a day), or
   `"next": null, "seriesEnded": true` at the end of the rule.
 - Cases the module tells before writing are a success, not an error: `{"series", "changed":
   false, "next": null, "pending": true, "reason"}` with `reason` `no_room` or
@@ -171,7 +174,7 @@ Effect: a template without `current` (series from before `current` existed) gets
 occurrence with the latest `due`; the existing generator, if any, is removed and a new one created
 in the caller's identity; a current occurrence already closed gets its successor at once (unless it
 carries a deadline). Answer `{"series", "generator", "replaced", "current"}`, plus `next` and
-`due` (or `seriesEnded`) when a successor was created.
+`due` or `dueDate` (or `seriesEnded`) when a successor was created.
 
 ### Frozen series
 
@@ -211,8 +214,8 @@ current occurrence (a concurrent change fails with `version.changed`; the next r
 1. `create` in the room chosen [below](#the-room-of-the-next-occurrence):
    - `tasks:Task` with `subject`, `description`, `status: "open"`, the new `due` (for a task due
      on a day `dueDate` instead, see below); `plannedAt`
-     and `deferredTo` moved by the same distance as `due` (dropped if the completed task had no
-     `due`); nothing else is copied;
+     and `deferredTo` moved by the same distance as `due` (from noon UTC of `dueDate` for a task due
+     on a day; dropped if the completed task had neither); nothing else is copied;
    - if the completed task had a deadline facet: `tasks:Deadline` with `direction`, `effect`,
      `basis` and `reminderAt` moved like `due`.
 2. `link` `series` to the template.
@@ -350,7 +353,7 @@ caller may read and write.
 | `tasks.not_a_task` | 404 | the object is not a task |
 | `tasks.unsupported_rrule` | 422 | the rule has parts the module does not support (`params`: `part`, `reason`) |
 | `tasks.no_room` | 422 | there is no room the next occurrence of a series may be created in (internal: `complete`, `onDone` and `adoptSeries` turn it into `"pending": true` without a reason, `advance` into `pending` with `reason: "no_room"`) |
-| `tasks.due_and_due_date` | 422 | the task carries both `due` and `dueDate`; clear one in the same order (`params`: `id`) |
+| `tasks.due_and_due_date` | 422 | an order wrote `due` or `dueDate`, and the task carries both; clear one in the same order (`params`: `id`) |
 | `tasks.role_invalid` | 422 | `role` is not a profile name of a module whose type the object carries (`params`: `id`, `role`) |
 | `tasks.role_not_allowed` | 422 | a task with a `role` has a rule, a parent or subtasks, or a subtask is hung under it (`params`: `id`, `with`; `parent` in the second case) |
 | `tasks.no_responsible` | 422 | `tasks:Task` attached to an existing object without `role` and without assignees (`params`: `id`) |

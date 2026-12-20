@@ -145,7 +145,9 @@ export async function load(api: Fetch, from: Date, to: Date, done = false): Prom
       direction: k === "deadline" || k === "reminder" ? str(attrs(o, "tasks:Deadline").direction) : null,
     });
   }
-  const shown = entries.filter((e) => e.day >= first && e.day <= lastDay);
+  // a task written by 0.7.0-alpha.3 carries `dueDate` and a copy in `due`: its day stands, once
+  const days = new Set(entries.filter((e) => e.allDay).map((e) => e.id));
+  const shown = entries.filter((e) => e.day >= first && e.day <= lastDay && !(days.has(e.id) && !e.allDay && (e.kind === "due" || e.kind === "deadline")));
   shown.sort((a, b) => a.day.localeCompare(b.day) || Number(b.allDay) - Number(a.allDay) || a.at.localeCompare(b.at) || KINDS.indexOf(a.kind) - KINDS.indexOf(b.kind) || a.title.localeCompare(b.title));
   return { entries: shown, truncated };
 }
