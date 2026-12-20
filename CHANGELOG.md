@@ -15,6 +15,9 @@ read the entry of every version you skip.
   clears it. Such a task is overdue (views `overdue`, `upcoming`, escalation) from the next day on in
   the tenant's time zone, the calendar shows it on its day without a time, and the next occurrence
   of a series is due on a day too. The views show `dueDate` ("Due day").
+- The calendar reads dates one day beyond the shown range and keeps the entries whose day is in it,
+  so tasks due on a day are found in every zone; cancelled tasks shown on request look closed.
+- No migration: existing tasks keep their status and `due`, and get no `dueDate`.
 - Documentation: the operator guide and the README describe the upgrade from 0.5 and locks on
   overdue tasks as the kernel 0.12.1 and later handle them (runs of a module that is not loaded are
   skipped, conflicts count as no failure, nothing rests); the behaviour of the kernel 0.12.0 stays

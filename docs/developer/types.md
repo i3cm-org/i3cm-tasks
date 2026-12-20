@@ -29,14 +29,27 @@ without a time. The module then keeps `due` at noon UTC of that day (`2026-12-24
 everything that reads `due` (sorting, grouping by day, other modules) still finds the task on its
 day, in every zone from UTC-11 to UTC+11. Rules of the hook `onDue`:
 
-- an order that writes `dueDate` sets `due` to noon UTC of it, also when it writes another `due`
-  along with it;
-- an order that writes another `due` without `dueDate` makes the task due at that time and clears
-  `dueDate`;
+- an order that writes `dueDate` sets `due` to noon UTC of it, also when it writes a `due` at noon
+  UTC of another day along with it (a form that sends every field after the day was changed);
+- an order that writes another `due` without `dueDate`, or along with it a `due` that is not at noon
+  UTC (a form that sends every field after the time was changed), makes the task due at that time
+  and clears `dueDate`; writing `due: null` clears both;
 - clearing `dueDate` keeps `due` (noon UTC of the former day) as a time.
 
 The next occurrence of a series of a task due on a day is due on a day too: the day of the date the
 rule gives, at noon UTC.
+
+**For other modules.**
+
+- List open tasks with the named filter `@tasks:open`, not with `status != 'done'`: `cancelled` is
+  closed too, and the filter follows if a closed status is added.
+- A task due on a day is overdue from the next day on. A module that tests only `due < now()` sees it
+  overdue at noon UTC of its own day. Copy the expression the module's views use:
+  `(dueDate.exists() and dueDate < today()) or (dueDate.empty() and due < now())`.
+- Show `dueDate` when it is set: `due` alone shows as a clock time (13:00 in Berlin), and in zones
+  from UTC+12 on noon UTC falls on the next local day.
+- A module that writes or moves `due` makes a task due on a day a task due at a time. One that copies
+  or moves tasks due on a day writes `dueDate`.
 
 ### Attributes
 

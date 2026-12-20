@@ -8,7 +8,7 @@ In one paragraph: one type `tasks:Task` serves for to-dos and tasks alike, with 
 dates and subtasks; a weighted deadline is the facet `tasks:Deadline` on the same object; thirteen
 views list tasks by what matters now (mine, due, overdue, deadline book, resubmissions, ...); a
 calendar page shows all dates; tasks with a recurrence rule produce their next occurrence when the
-current one is done; overdue tasks are escalated every hour. The module's code is a WebAssembly
+current one is done or cancelled; overdue tasks are escalated every hour. The module's code is a WebAssembly
 component in `ops/`.
 
 | You want to | Read |

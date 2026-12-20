@@ -78,7 +78,10 @@ button "Calendar" (address `#p=tasks`) and contains the styles and one `<tasks-c
 | `followUp` | `tasks:Task.followUpAt` | |
 
 Each kind can be hidden in the legend; closed tasks (done or cancelled) are hidden unless "Show done
-tasks" is ticked. An entry shows its local time (unless midnight, or for a due date or deadline on a
+tasks" is ticked, and then shown as closed alike. Dates are read one day beyond both ends of the
+shown range, because the `due` of a task due on a day (noon UTC) lies outside the local range in
+zones far from UTC; an entry is kept when its day is in the range. Within a day, entries without a
+time come first. An entry shows its local time (unless midnight, or for a due date or deadline on a
 day, which stands on its `dueDate` without a time) and its subject, and links to the object in the
 built-in view `_id` (`#a=_id&n=o:<id>`).
 
@@ -117,7 +120,7 @@ page title `Calendar` comes from `data-title` and is not translated.
 
 | File | Tests |
 |---|---|
-| `calendar.test.mjs` | `calendar-model.ts`: ranges across months and daylight saving time, list and batch requests, deadline detection, local day of late UTC dates, hiding done tasks, paging and truncation, grouping, stamps |
+| `calendar.test.mjs` | `calendar-model.ts`: ranges across months and daylight saving time, list and batch requests, deadline detection, local day of late UTC dates, hiding done and cancelled tasks, tasks due on a day (their day, no time, range read one day wider), paging and truncation, grouping, stamps |
 | `calendar-element.test.mjs` | `<tasks-calendar>` with the frame's minimal DOM (`installDom`, `settle` from the frame's `lib/testing.js`) and a fake `api`: month grid and links, error with hint, object address |
 | `frame-hook.mjs`, `frame-resolve.mjs` | resolve `@i3cm/ui` to the frame's `lib/i3cm-ui.js` from `I3CM_FRAME_UI` |
 

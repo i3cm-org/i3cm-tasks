@@ -66,7 +66,8 @@ test("one list request per date with the range in UTC; ids read once in a batch"
   assert.equal(truncated, false);
   const lists = api.calls.filter((c) => c.method === "GET");
   assert.deepEqual(lists.map((c) => `${decodeURIComponent(c.path)}?${c.query.attr}`), SOURCES.map((s) => `/v1/types/${s.type}/objects?${s.attr}`));
-  assert.deepEqual(lists[0].query, { attr: "due", from: "2026-11-29T23:00:00Z", to: "2027-01-03T22:59:59Z", limit: String(PAGE) });
+  // one day beyond both ends of the local range, for tasks due on a day (noon UTC)
+  assert.deepEqual(lists[0].query, { attr: "due", from: "2026-11-28T23:00:00Z", to: "2027-01-04T22:59:59Z", limit: String(PAGE) });
   const batches = api.calls.filter((c) => c.method === "POST");
   assert.deepEqual(batches, [{ method: "POST", path: "/v1/objects/batch", query: {}, body: { ids: ["a"] } }]);
   assert.deepEqual(entries.map((e) => [e.kind, e.day, e.title]), [["planned", "2026-12-03", "S a"], ["due", "2026-12-07", "S a"]]);
@@ -129,6 +130,23 @@ test("a task due on a day stands on that day, without a time; other dates of it 
     ["d", "deadline", "2026-12-24", true],
     ["t", "due", "2026-12-24", true],
   ]);
+});
+
+test("dates read beyond the range are kept only when their day is in it; a day before its timed entries", async () => {
+  const api = fakeApi(({ method, body, query }) => {
+    if (method === "POST") return { objects: body.ids.map((id) => task(id, { subject: id, status: "open", ...(id.startsWith("day") ? { dueDate: id.slice(4) } : {}) })) };
+    if (query.get("attr") !== "due") return [];
+    return [
+      { id: "day-2026-11-29", types: ["tasks:Task"], value: "2026-11-29T12:00:00Z" },
+      { id: "day-2027-01-04", types: ["tasks:Task"], value: "2027-01-04T12:00:00Z" },
+      { id: "before", types: ["tasks:Task"], value: "2026-11-29T20:00:00Z" },
+      { id: "early", types: ["tasks:Task"], value: "2026-12-07T06:00:00Z" },
+      { id: "day-2026-12-07", types: ["tasks:Task"], value: "2026-12-07T12:00:00Z" },
+    ];
+  });
+  const { from, to } = range("month", new Date(2026, 11, 1));
+  const { entries } = await load(api, from, to);
+  assert.deepEqual(entries.map((e) => e.id), ["day-2026-12-07", "early"]);
 });
 
 test("full pages are followed with after, at most MAX_PAGES, then the view says it is incomplete", async () => {

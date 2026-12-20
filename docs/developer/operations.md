@@ -88,10 +88,11 @@ A task created closed runs no update hook and gets neither `doneAt` nor a next o
 After every create, attach and update of a task, in the identity of the order. Parameters from the
 kernel (`id`, `op`). Marked `hookOnly`. It keeps `due` at noon UTC of `dueDate`:
 
-- the order wrote `dueDate` (not null) and `due` is not noon UTC of it: sets `due` to that noon
-  (`"changed": true`), also when the order wrote another `due` along with it;
-- the order wrote `due` without `dueDate`, and `due` is not noon UTC of the task's `dueDate`: clears
-  `dueDate`, so the task is due at the time written;
+- the order wrote `dueDate` (not null), no `due` other than a noon UTC, and `due` is not noon UTC
+  of `dueDate`: sets `due` to that noon (`"changed": true`);
+- the order wrote `due` without `dueDate`, or along with it a `due` that is not at noon UTC, and
+  `due` is not noon UTC of the task's `dueDate`: clears `dueDate`, so the task is due at the time
+  written (with `due: null`, it has no due date at all);
 - otherwise nothing (`"changed": false`), also for an order that writes neither, and for a task
   without `dueDate`. Its own write is exactly that noon, so the next call finds nothing to do.
 
@@ -150,7 +151,7 @@ Run hourly by the series generator in the owner's identity, with `{"series": "<t
   answer `{"series", "changed": false, "seriesEnded": true}`. A template the owner can no longer
   read fails with the kernel's error; a deleted template has lost its generator already
   (`onSeriesEnd`).
-- The current occurrence is not done, or already advanced: `{"series", "changed": false}`.
+- The current occurrence is not closed (done or cancelled), or already advanced: `{"series", "changed": false}`.
 - Otherwise the next occurrence is created: `{"series", "changed": true, "next", "due"}`, or
   `"next": null, "seriesEnded": true` at the end of the rule.
 - Cases the module tells before writing are a success, not an error: `{"series", "changed":
@@ -183,7 +184,7 @@ series owner.
 
 Effect: a template without `current` (series from before `current` existed) gets it set to the
 occurrence with the latest `due`; the existing generator, if any, is removed and a new one created
-in the caller's identity; a current occurrence already done gets its successor at once (unless it
+in the caller's identity; a current occurrence already closed gets its successor at once (unless it
 carries a deadline). Answer `{"series", "generator", "replaced", "current"}`, plus `next` and
 `due` (or `seriesEnded`) when a successor was created.
 
@@ -193,7 +194,7 @@ A frozen object cannot be changed any more. For series that means:
 
 - **The template is frozen:** its `current` cannot move, so the series ends. `advance`, completing
   by the owner and `adoptSeries` remove the generator and answer `"next": null, "seriesEnded":
-  true, "frozen": true`; `adoptSeries` creates no generator then. A current occurrence that is done
+  true, "frozen": true`; `adoptSeries` creates no generator then. A current occurrence that is closed
   and not frozen itself gets `advancedAt` (the series ended with it).
 - **The parent task of the current occurrence is frozen:** a frozen whole takes no new parts, and a
   successor without the parent is not created. Freezing the parent freezes the occurrence with it,
@@ -223,7 +224,8 @@ One order, in the identity of whoever creates it, with `expectVersions` on the t
 current occurrence (a concurrent change fails with `version.changed`; the next run retries):
 
 1. `create` in the room chosen [below](#the-room-of-the-next-occurrence):
-   - `tasks:Task` with `subject`, `description`, `status: "open"`, the new `due`; `plannedAt`
+   - `tasks:Task` with `subject`, `description`, `status: "open"`, the new `due` (for a task due
+     on a day also `dueDate`, see below); `plannedAt`
      and `deferredTo` moved by the same distance as `due` (dropped if the completed task had no
      `due`); nothing else is copied;
    - if the completed task had a deadline facet: `tasks:Deadline` with `direction`, `effect`,
@@ -236,7 +238,8 @@ current occurrence (a concurrent change fails with `version.changed`; the next r
    advanced shows in `current` of the template).
 
 The new `due` is the first date of the rule strictly after the day of the completed task's `due`
-(or of now, without `due`), at the same time of day. If there is none (`UNTIL` passed, or nothing
+(or of now, without `due`), at the same time of day. A task due on a day (`dueDate`) gets a
+successor due on a day: `dueDate` is the day (UTC) of the rule's date, `due` noon UTC of it. If there is none (`UNTIL` passed, or nothing
 within 1,000 periods), or `COUNT` is reached (template plus occurrences), only `advancedAt` is
 written (not on a frozen task) and the generator removed.
 

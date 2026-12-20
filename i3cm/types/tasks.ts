@@ -27,7 +27,7 @@ export class Task {
   @indexed due?: DateTime;
   /**
    * The day the task is due, for a task due on a day without a time. Writing it sets `due` to noon
-   * UTC of that day; writing another `due` without it clears it.
+   * UTC of that day; writing another `due` without it, or a `due` not at noon UTC with it, clears it.
    */
   @indexed dueDate?: LocalDate;
   @indexed deferredTo?: DateTime;

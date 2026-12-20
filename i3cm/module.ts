@@ -39,7 +39,7 @@ export const filters: Record<string, FilterDef> = {
  * closed (done or cancelled) in any other way, and clears it when a closed task is opened again.
  * `onDue` keeps `due` at noon UTC of `dueDate`, and clears `dueDate` when another `due` is written. A template entering
  * `@seriesRoot` gets a generator in the identity of whoever set the rule (`onSeriesStart`), which
- * runs `advance` hourly: it creates the next occurrence once the current one is done (the owner of
+ * runs `advance` hourly: it creates the next occurrence once the current one is closed (done or cancelled) (the owner of
  * the generator gets it at once on completing, unless the task carries a deadline). Leaving
  * `@seriesRoot` removes the generator (`onSeriesEnd`). `adoptSeries` lets someone take over a
  * series. `checkRule` refuses a rule the module cannot run and checks the responsible role. `escalate` marks overdue tasks and

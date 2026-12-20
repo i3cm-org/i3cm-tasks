@@ -5350,7 +5350,27 @@ fn writing_a_due_day_puts_due_at_noon_utc_of_that_day() {
 }
 
 #[test]
-fn a_due_day_wins_over_a_due_written_with_it() {
+fn a_new_day_wins_over_the_noon_of_the_former_day_written_with_it() {
+    // a form that sends every field after the day was changed
+    let k = Kernel::with(vec![task_view(
+        "t1",
+        json!({ "status": "open", "dueDate": "2026-12-28", "due": "2026-12-24T12:00:00Z" }),
+    )]);
+    on_due(
+        &k.who("caller"),
+        &update_of(
+            "t1",
+            json!({ "dueDate": "2026-12-28", "due": "2026-12-24T12:00:00Z" }),
+        ),
+    )
+    .unwrap();
+    assert_eq!(k.attr("t1", "due"), "2026-12-28T12:00:00Z");
+    assert_eq!(k.attr("t1", "dueDate"), "2026-12-28");
+}
+
+#[test]
+fn a_time_written_along_with_the_day_wins_and_clears_the_day() {
+    // a form that sends every field after the time was changed
     let k = Kernel::with(vec![task_view(
         "t1",
         json!({ "status": "open", "dueDate": "2026-12-24", "due": "2026-12-24T08:00:00Z" }),
@@ -5363,7 +5383,56 @@ fn a_due_day_wins_over_a_due_written_with_it() {
         ),
     )
     .unwrap();
-    assert_eq!(k.attr("t1", "due"), "2026-12-24T12:00:00Z");
+    assert_eq!(k.attr("t1", "due"), "2026-12-24T08:00:00Z");
+    assert_eq!(k.attr("t1", "dueDate"), Value::Null);
+}
+
+#[test]
+fn both_written_unchanged_change_nothing() {
+    let k = Kernel::with(vec![task_view(
+        "t1",
+        json!({ "status": "open", "dueDate": "2026-12-24", "due": "2026-12-24T12:00:00Z" }),
+    )]);
+    let r = on_due(
+        &k.who("caller"),
+        &update_of(
+            "t1",
+            json!({ "dueDate": "2026-12-24", "due": "2026-12-24T12:00:00Z" }),
+        ),
+    )
+    .unwrap();
+    assert_eq!(r["changed"], false);
+    assert_eq!(k.writes(), 0);
+}
+
+#[test]
+fn removing_the_due_date_removes_the_day() {
+    let k = Kernel::with(vec![task_view(
+        "t1",
+        json!({ "status": "open", "dueDate": "2026-12-24" }),
+    )]);
+    on_due(&k.who("caller"), &update_of("t1", json!({ "due": null }))).unwrap();
+    assert_eq!(k.attr("t1", "dueDate"), Value::Null);
+    assert_eq!(k.attr("t1", "due"), Value::Null);
+}
+
+#[test]
+fn completing_a_cancelled_occurrence_makes_it_done_without_a_second_successor() {
+    let k = started();
+    k.who("owner")
+        .order(
+            &json!([{ "op": "update", "id": "t1", "types": { TASK: { "status": "cancelled" } } }]),
+        )
+        .unwrap();
+    assert_eq!(
+        on_done(&k.who("owner"), &json!({ "id": "t1" })).unwrap()["next"],
+        "new-1"
+    );
+    let r = complete(&k.who("owner"), &json!({ "id": "t1" })).unwrap();
+    assert_eq!(r["changed"], true);
+    assert_eq!(r["next"], Value::Null);
+    assert_eq!(k.attr("t1", "status"), "done");
+    assert_eq!(k.occurrences("t1"), vec!["new-1".to_string()]);
 }
 
 #[test]

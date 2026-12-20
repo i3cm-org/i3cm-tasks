@@ -150,7 +150,7 @@ then check:
   reason; a frozen one is neither escalated nor named; an unforeseen refusal ends the run with the
   error and `params.task`; a run of 100 overdue tasks stays within the kernel's 10 s.
 - **Frozen series:** a frozen template or a frozen parent ends the series with `seriesEnded` and
-  `frozen` and removes the generator; a frozen done occurrence gets its successor once, without
+  `frozen` and removes the generator; a frozen closed occurrence gets its successor once, without
   `advancedAt`.
 - **Frozen open occurrence:** an open current occurrence that is frozen (template and parent not
   frozen) cannot be completed; its generator runs without effect. Under a frozen template, someone
@@ -194,16 +194,18 @@ several main containers. Each run is an order of module code with the kernel's l
 | Generator | Runs as | Rule | What a run does |
 |---|---|---|---|
 | `schedule:escalate` | `tasks:system` | hourly | escalates open overdue tasks and due deadlines against us |
-| `series:<template id>`, one per series | the owner of the series | hourly | creates the next occurrence once the current one is done |
+| `series:<template id>`, one per series | the owner of the series | hourly | creates the next occurrence once the current one is closed (done or cancelled) |
 
 **Load of `escalate`.** Two paged queries per tenant and hour (100 hits per page) on indexed attributes
-(`due`, `reminderAt`, `status`, `escalatedAt`); then, per task found, one read and one order. A run
-handles at most 200 tasks; the rest follow in the next run. A task is escalated once, so the work per
+(`due`, `dueDate`, `reminderAt`, `status`, `escalatedAt`); then, per task found, one read. A run
+writes up to a cost budget of 400 (a task costs 1 plus 1 per target it links) and looks at no more
+than 2,000 candidates; the rest follow in the next run
+([operations.md](../developer/operations.md#escalate)). A task is escalated once, so the work per
 run is the number of tasks that became overdue since the last run, not the number of open tasks.
 
 **Load of the series generators.** One generator per series template, so their number grows with the
 number of series in a tenant. A run reads the template and its current occurrence and writes nothing
-unless that occurrence is done; most runs are such reads. Usually the next occurrence is created at
+unless that occurrence is closed; most runs are such reads. Usually the next occurrence is created at
 once when the owner completes a task, and the generator finds nothing to do. Module generators do not
 count against `I3CM_GENERATORS_PER_TENANT`. Ending a series (emptying the rule or deleting the template)
 removes its generator.

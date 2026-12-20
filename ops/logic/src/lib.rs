@@ -1294,8 +1294,10 @@ pub fn on_done(host: &dyn Host, params: &Value) -> Result<Value, String> {
 }
 
 /// Hook `onDue` (after create and update of a task): keeps `due` at noon UTC of `dueDate`. An order
-/// that writes `dueDate` sets `due` to that noon; one that writes another `due` without `dueDate`
-/// makes the task due at that time and clears `dueDate`. Its own update writes exactly that noon,
+/// that writes `dueDate` sets `due` to that noon, unless it writes a `due` at another time than noon
+/// UTC along with it (a form that sends every field after the time was changed); an order that
+/// writes another `due` without `dueDate`, or such a time, makes the task due at that time and
+/// clears `dueDate`. Its own update writes exactly that noon,
 /// so the next call finds nothing to do, which ends the chain of hooks.
 pub fn on_due(host: &dyn Host, params: &Value) -> Result<Value, String> {
     let Some(id) = params["id"].as_str() else {
@@ -1318,7 +1320,9 @@ pub fn on_due(host: &dyn Host, params: &Value) -> Result<Value, String> {
     if time(task.get("due")) == Some(noon) {
         return Ok(json!({ "id": id, "changed": false }));
     }
-    let values = if writes_day {
+    // a noon UTC written along with the day is taken for the mirror of a former day
+    let timed = writes_due && time(written.get("due")).is_none_or(|t| t != noon_of(t.date_naive()));
+    let values = if writes_day && !timed {
         json!({ "due": stamp(noon) })
     } else {
         json!({ "dueDate": null })

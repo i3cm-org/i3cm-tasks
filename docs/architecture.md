@@ -117,11 +117,11 @@ day; a write of another `due` without it clears `dueDate`. Views, the calendar a
 1. A rule is written into `recurrence`; at commit `checkRule` refuses rules the module cannot run.
 2. The task enters `@seriesRoot`; `onSeriesStart` creates a generator `series:<id>` in the
    identity of the order (the series owner), rule `FREQ=HOURLY`, target `tasks:advance`.
-3. When the current occurrence is done, the next one is created by the owner's `complete` or
+3. When the current occurrence is closed (done or cancelled), the next one is created by the owner's `complete` or
    status change at once (if the task carries no deadline), otherwise by the generator's next
    `advance` run, with the owner's rights.
 4. One order creates the occurrence, links `series`, copies assignees, concerns, parent and
-   escalation targets, moves the template's `current` to it and stamps `advancedAt` on the done
+   escalation targets, moves the template's `current` to it and stamps `advancedAt` on the closed
    task; it carries `expectVersions`, so it happens once.
 5. Emptying the rule or deleting the template leaves `@seriesRoot`; `onSeriesEnd` removes the
    generator. `UNTIL` and `COUNT` end the series the same way.

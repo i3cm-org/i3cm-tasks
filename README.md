@@ -162,7 +162,7 @@ instead of failing on them:
   frozen between the query and the order of a run appears under `skipped` with the reason `frozen`.
 - **A series ends when its template, or the parent task of its current occurrence, is frozen.** The
   generator is removed and the answer says `"seriesEnded": true, "frozen": true`, in the run of
-  the generator and, for a frozen template, when the owner completes. A done occurrence that is not
+  the generator and, for a frozen template, when the owner completes. A closed (done or cancelled) occurrence that is not
   frozen gets `advancedAt`. Freezing the parent freezes the occurrence with it, so that occurrence
   can no longer be completed; the generator's next hourly run ends the series.
 - **A frozen completed occurrence** still gets its successor; it is only not marked `advancedAt`.
