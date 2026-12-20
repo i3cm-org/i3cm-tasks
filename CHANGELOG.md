@@ -3,7 +3,7 @@
 Notable changes per version of the `tasks` module, newest first. i3cm is not stable before 1.0;
 read the entry of every version you skip.
 
-## 0.7.0-alpha.8 — attaching again starts a fresh run (2026-12-20)
+## 0.7.0-alpha.8 — attaching again starts a fresh run; attached tasks are not closed (2026-12-20)
 
 - Fix for kernels before 0.12.9: a `tasks:Task` detached and attached again brought back its old
   values (`doneAt`, `escalatedAt`, an old due date, `status: done`). After an attach `checkRule`
