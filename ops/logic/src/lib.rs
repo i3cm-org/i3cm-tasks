@@ -2724,9 +2724,12 @@ fn version_key(text: &str) -> Option<(u64, u64, u64, u64)> {
 ///   last one. A section ends after `ROLE_SERIES_PAGES` pages, `ROLE_SERIES_READS` tasks with a
 ///   role or `ROLE_SERIES_ORDERS` orders, whichever comes first, with `after` the last task it
 ///   finished; a section run twice finds nothing left to do.
-/// - A task the hook cannot read, or whose unlinking the kernel refuses, is named in `failed`
-///   (with the error) and left as it is, so that the upgrade itself goes through; the operator
-///   guide says how to repair it. Only a failing query of the tasks fails the hook.
+/// - A task the hook cannot read is named in `failed` (with the error) and left as it is. An
+///   unlinking the kernel refuses (such as `lock.held`) fails the whole section even though the
+///   hook catches it: the kernel (up to 0.12.8 at least) fails the outer order with any refused
+///   inner one. The sync then stays undone until the cause is gone and starts again at that task.
+///   Links to a task the carrier cannot see are not found and stay; `checkRule` does not see them
+///   either.
 ///
 /// Answers `{unlinked: [{id, ends}], failed: [{id, error}]}` for the section, with `more` and
 /// `state` while tasks are left.

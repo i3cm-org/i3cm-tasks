@@ -105,8 +105,11 @@ when the cause is gone, in an order that also removes the link.
 
 0.7.0-alpha.10 does not remove these links itself. From 0.7.0-alpha.11 the module's `upgrade`
 hook does (as `tasks:system`, in sections), so install 0.7.0-alpha.11 rather than 0.7.0-alpha.10.
-The sync's answer names the tasks it repaired (`unlinked`) and those the kernel refused
-(`failed`). To repair one of the latter, or a task on 0.7.0-alpha.10, a tenant administrator
+The sync's answer names the tasks it repaired (`unlinked`) and those it could not read
+(`failed`). If the kernel refuses an unlinking, most likely `lock.held` because someone holds a
+lock on the task, the whole section fails and the module's sync in that tenant stays undone
+(`module.upgrade_pending`) until the lock has expired; the next sync goes on where it stopped.
+To repair a task by hand, on 0.7.0-alpha.10 or one named in `failed`, a tenant administrator
 removes the link in an order, one operation per end the error names:
 
 ```json

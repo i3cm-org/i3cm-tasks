@@ -408,11 +408,16 @@ of such a task. The hook removes these links:
   the hook again with `state`), and for each task with a `role` unlinks the ends `series`,
   `occurrences`, `current` and `currentOf` in an order of its own. The tasks at the other end stay
   as they are (an occurrence loses its `series`). A section that runs twice finds nothing left;
-- a task the hook cannot read, or whose unlinking the kernel refuses, is named in `failed` with
-  its error and left as it is, so that the module sync goes through; the operator guide says how
-  to repair it by hand. Only a failing query of the tasks fails the hook. A frozen task keeps its
-  links (the kernel leaves out writes on frozen objects in a lifecycle hook) and may still be
-  named in `unlinked`; the sync's `frozenSkipped` names it.
+- a task the hook cannot read is named in `failed` with its error and left as it is. An unlinking
+  the kernel refuses (such as `lock.held` for a locked task) fails the whole section, although the
+  hook catches it: the kernel fails the outer order with any refused inner one. The module sync
+  then stays undone (the module answers `module.upgrade_pending`) until the cause is gone, and
+  the next sync goes on with that section;
+- a frozen task keeps its links (the kernel leaves out writes on frozen objects in a lifecycle
+  hook) and may still be named in `unlinked`; the sync's `frozenSkipped` names it. It cannot be
+  changed anyway;
+- a link to a task the carrier cannot see (hidden) is not found and stays; `checkRule` does not
+  see it either, so the task can still be changed.
 
 It answers `{unlinked: [{id, ends}], failed: [{id, error}]}` for its section, with `more: true`
 and `state: {after}` while tasks are left. Tasks without a role are not touched, series included.

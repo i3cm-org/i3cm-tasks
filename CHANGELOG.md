@@ -10,8 +10,9 @@ read the entry of every version you skip.
   0.7.0-alpha.9 let someone write by hand and which 0.7.0-alpha.10 refuses on every change of such a
   task. It works in sections well within the kernel's time limit (at most 10 orders each), can run
   twice, and ends at once for an upgrade from 0.7.0-alpha.11 or later; a tenant on 0.7.0-alpha.10
-  gets the scan too. A task it cannot read or unlink is reported in `failed` and left for an
-  administrator; the module sync goes through.
+  gets the scan too. A task it cannot read is reported in `failed` and left for an administrator.
+  An unlinking the kernel refuses (such as `lock.held`) fails the section and holds the module's
+  sync in that tenant until the cause is gone; the next sync goes on from there.
 
 ## 0.7.0-alpha.10 — a task with a role is no part of a series (2026-12-20)
 
