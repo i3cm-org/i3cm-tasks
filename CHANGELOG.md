@@ -3,7 +3,7 @@
 Notable changes per version of the `tasks` module, newest first. i3cm is not stable before 1.0;
 read the entry of every version you skip.
 
-## Unreleased
+## 0.7.0-alpha.3 — status cancelled, tasks due on a day (2026-12-20)
 
 - New status `cancelled` on `tasks:Task` ("Cancelled"): ends a task without a result. Like `done`
   it closes the task: it leaves the views of open tasks, the named filter `open` and the calendar
