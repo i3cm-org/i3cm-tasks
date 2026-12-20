@@ -5763,3 +5763,45 @@ fn the_carrier_is_recognised_through_the_modules_own_carrier_inside_the_hook() {
         "tasks.role_reserved"
     );
 }
+
+#[test]
+fn attaching_again_does_not_bring_back_the_old_run() {
+    let k = Kernel::with(vec![
+        attached(
+            "rec",
+            "dms:Record",
+            json!({ "subject": "new message", "status": "done", "doneAt": "2026-12-01T10:00:00Z",
+                "escalatedAt": "2026-12-02T10:00:00Z", "due": "2026-12-01T09:00:00Z", "role": "dms:intakeResponsible" }),
+            json!({}),
+        ),
+        carrier("dms-carrier", "dms"),
+    ]);
+    let c = k.handle("dms-carrier", declared("checkRule"));
+    let attach = json!({ "phase": "after", "on": "create", "type": TASK, "id": "rec",
+        "op": { "op": "attach", "id": "rec", "types": { TASK: { "subject": "new message", "role": "dms:intakeResponsible", "dueDate": "2026-12-24" } } } });
+    {
+        let mut o = k.objects.borrow_mut();
+        o.get_mut("rec").unwrap()["parts"][1]["attributes"]["dueDate"] = json!("2026-12-24");
+    }
+    assert!(check_rule(&c, &attach).is_ok());
+    let t = k.objects.borrow()["rec"]["parts"][1]["attributes"].clone();
+    assert_eq!(t["status"], "open");
+    assert!(t.get("doneAt").is_none_or(Value::is_null));
+    assert!(t.get("escalatedAt").is_none_or(Value::is_null));
+    // the old time is gone, the day the attach wrote stays: no refusal for both dates
+    assert!(t.get("due").is_none_or(Value::is_null));
+    assert_eq!(t["dueDate"], "2026-12-24");
+    assert_eq!(t["role"], "dms:intakeResponsible");
+    // an update is no attach: nothing is reset
+    let update = after(
+        "rec",
+        json!({ "op": "update", "id": "rec", "types": { TASK: { "status": "done" } } }),
+    );
+    k.objects.borrow_mut().get_mut("rec").unwrap()["parts"][1]["attributes"]["escalatedAt"] =
+        json!("2026-12-03T10:00:00Z");
+    assert!(check_rule(&c, &update).is_ok());
+    assert_eq!(
+        k.objects.borrow()["rec"]["parts"][1]["attributes"]["escalatedAt"],
+        "2026-12-03T10:00:00Z"
+    );
+}

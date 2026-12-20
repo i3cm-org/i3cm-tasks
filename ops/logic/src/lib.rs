@@ -1093,6 +1093,9 @@ pub fn check_rule(host: &dyn Host, params: &Value) -> Result<Value, String> {
     let Some(id) = params["id"].as_str() else {
         return Ok(json!({ "ok": true }));
     };
+    if !commit && params["op"]["op"] == "attach" {
+        reset_on_attach(host, id, &params["op"])?;
+    }
     let view = host.get(id)?;
     let Some(task) = part(&view, TASK) else {
         return Ok(json!({ "ok": true }));
@@ -1134,6 +1137,49 @@ pub fn check_rule(host: &dyn Host, params: &Value) -> Result<Value, String> {
         ));
     }
     Ok(json!({ "ok": true }))
+}
+
+/// Attributes of a task's run that an attach does not carry on: kernels before 0.12.9 bring back the
+/// values a detached `tasks:Task` had when it is attached again. `role` is left alone, because only
+/// the module's carrier writes it, and the module sets it in the attach.
+const RUN_STATE: [&str; 12] = [
+    "description",
+    "due",
+    "dueDate",
+    "deferredTo",
+    "followUpAt",
+    "plannedAt",
+    "doneAt",
+    "waitingFor",
+    "origin",
+    "recurrence",
+    "advancedAt",
+    "escalatedAt",
+];
+
+/// After `tasks:Task` is attached: clears what the attach did not write of the task's run, and sets
+/// `status` to `open` when the attach names none, as on a first attach.
+fn reset_on_attach(host: &dyn Host, id: &str, op: &Value) -> Result<(), String> {
+    let view = host.get(id)?;
+    let Some(task) = part(&view, TASK) else {
+        return Ok(());
+    };
+    let written = &op["types"][TASK];
+    let mut reset = Map::new();
+    for name in RUN_STATE {
+        if written.get(name).is_none() && task.get(name).is_some_and(|v| !v.is_null()) {
+            reset.insert(name.to_string(), Value::Null);
+        }
+    }
+    if written.get("status").is_none() && task.get("status").and_then(Value::as_str) != Some("open")
+    {
+        reset.insert("status".into(), json!("open"));
+    }
+    if reset.is_empty() {
+        return Ok(());
+    }
+    host.order(&json!([{ "op": "update", "id": id, "types": { TASK: reset } }]))?;
+    Ok(())
 }
 
 /// The checks of `checkRule` on the end state of the order: the rule, a role's limits, a parent
