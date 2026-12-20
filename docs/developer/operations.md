@@ -12,7 +12,7 @@ code is in the kernel's
 | `advance` | the generator of each series, hourly | `advance` |
 | `escalate` | the schedule, hourly, as `tasks:system` | `escalate` |
 | `onDone` | hook only (`hookOnly`): `tasks:Task`, `update`, phase `after` | `on_done` |
-| `checkRule` | hook: `tasks:Task`, `create` (also `attach`) and `update`, phase `commit` | `check_rule` |
+| `checkRule` | hook: `tasks:Task`, `create` (also `attach`), `update`, and `link` at the ends `parent` and `subtasks`, phase `commit` | `check_rule` |
 | `onSeriesStart` | filter hook: `@seriesRoot`, `enter` | `on_series_start` |
 | `onSeriesEnd` | filter hook: `@seriesRoot`, `leave` | `on_series_end` |
 
@@ -84,9 +84,9 @@ A task created closed runs no update hook and gets neither `doneAt` nor a next o
 
 ## `checkRule` (commit hook)
 
-Once at the end of every order that creates or updates a task, or attaches `tasks:Task` to an
-existing object (the kernel runs the create hooks then, with `op.op` = `"attach"`), on the end
-state. The whole order is refused when:
+Once at the end of every order that creates or updates a task, attaches `tasks:Task` to an
+existing object (the kernel runs the create hooks then, with `op.op` = `"attach"`), or links a task
+under a parent (since 0.7.0-alpha.5; for the task at each end of the link), on the end state. The whole order is refused when:
 
 - the order writes `due` or `dueDate` and the task then carries both: `tasks.due_and_due_date`
   (422, `params`: `id`; orders that write neither, such as completing or escalating, are not held

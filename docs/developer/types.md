@@ -179,8 +179,9 @@ Conventions the module keeps, not enforced:
 - It ends the task by detaching it once nothing is open on its own attributes, and does not set
   `done` or `cancelled`. Anyone with `write` on the task part can still set either; the module then
   either detaches the task or sets it back to `open` with a new message.
-- A role cleared or an assignee unlinked later is not checked again, nor is a `parent` linked later
-  (the hook does not run on links).
+- A role cleared or an assignee unlinked later is not checked again. A `parent` linked later is
+  (since 0.7.0-alpha.5): `checkRule` also runs when either end of `parent` is linked, so a task
+  with a role cannot be hung under a task, nor get subtasks, by any module or person.
 - A frozen object cannot get a type: attach the task to the object in which the module keeps the
   state of its processing instead.
 

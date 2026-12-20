@@ -5424,3 +5424,35 @@ fn the_latest_occurrence_is_found_by_its_day_too() {
         Some("o1".to_string())
     );
 }
+
+#[test]
+fn linking_a_task_with_a_role_under_a_parent_is_refused_from_either_end() {
+    let k = Kernel::with(vec![
+        attached(
+            "channel",
+            "dms:Channel",
+            json!({ "subject": "s", "status": "open", "role": "dms:intakeResponsible" }),
+            json!({ "parent": ["mine"] }),
+        ),
+        {
+            let mut t = task_view("mine", json!({ "subject": "m", "status": "open" }));
+            t["references"] = json!({ "subtasks": ["channel"] });
+            t
+        },
+    ]);
+    let c = k.who("caller");
+    // the kernel runs the commit hook for the object at the end that was linked
+    let link = |id: &str, end: &str, other: &str| {
+        json!({ "phase": "commit", "on": "link", "type": TASK, "id": id, "end": end, "other": other,
+            "triggers": [{ "phase": "commit", "on": "link", "end": end, "other": other,
+                "op": { "op": "link", "reference": "tasks:Task.parent", "from": "channel", "to": "mine" } }] })
+    };
+    let child = check_rule(&c, &link("channel", "parent", "mine")).unwrap_err();
+    assert_eq!(
+        err_id(Err::<Value, String>(child.clone())),
+        "tasks.role_not_allowed"
+    );
+    assert!(child.contains("\"with\":\"parent\""));
+    // from the parent's end the subtask is not its business: the parent has no role
+    assert!(check_rule(&c, &link("mine", "subtasks", "channel")).is_ok());
+}

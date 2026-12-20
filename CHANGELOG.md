@@ -3,6 +3,13 @@
 Notable changes per version of the `tasks` module, newest first. i3cm is not stable before 1.0;
 read the entry of every version you skip.
 
+## Unreleased
+
+- `checkRule` also runs when a task is linked under a parent (hooks on `link` at the ends `parent`
+  and `subtasks`). A task with a role can no longer be hung under a task, or get subtasks, by a
+  later link; before, only creating and updating were checked. Modules that attach tasks need no
+  check of their own for this.
+
 ## 0.7.0-alpha.4 — tasks due on a day carry only dueDate (2026-12-20)
 
 - Tasks due on a day carry only `dueDate`; `due` is no longer kept at noon UTC as a mirror, and the
