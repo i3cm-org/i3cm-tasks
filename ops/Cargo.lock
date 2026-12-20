@@ -207,7 +207,7 @@ dependencies = [
 
 [[package]]
 name = "tasks-logic"
-version = "0.7.0-alpha.9"
+version = "0.7.0-alpha.10"
 dependencies = [
  "chrono",
  "serde_json",
@@ -215,7 +215,7 @@ dependencies = [
 
 [[package]]
 name = "tasks-ops"
-version = "0.7.0-alpha.9"
+version = "0.7.0-alpha.10"
 dependencies = [
  "chrono",
  "serde_json",

@@ -39,7 +39,7 @@ how the module is built is in [../architecture.md](../architecture.md).
   bundle an older `tasks` that does not fit them; install the signed 0.6.0 package explicitly
   ([Upgrading from 0.5 to 0.6.0](#upgrading-from-05-to-060)).
 - **Versions.** The latest release is 0.6.0 (2026-12-16), an interim version for the kernel 0.12;
-  the pre-releases 0.7.0-alpha.1 to 0.7.0-alpha.9 add tasks other modules attach, the status
+  the pre-releases 0.7.0-alpha.1 to 0.7.0-alpha.10 add tasks other modules attach, the status
   `cancelled` and tasks due on a day. 0.6.0 loads on
   the kernel 0.12, but assigning a task gives no access in it
   ([Interim version 0.6.0](#interim-version-060)). i3cm is not stable before 1.0: pin exact versions

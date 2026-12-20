@@ -1,7 +1,7 @@
 import type { ProfileDef, OperationDef, HookDef, ScheduleDef, CarrierDef, FilterDef } from "@i3cm/lib";
 
 /** Mandatory module: delivered with the base and active in every tenant from its creation. */
-export const module = { name: "tasks", requires: ["base"], mandatory: true, version: "0.7.0-alpha.9" };
+export const module = { name: "tasks", requires: ["base"], mandatory: true, version: "0.7.0-alpha.10" };
 /** `tasks`: the module's room for tasks. `tasks-trays`: reserved for the rooms the module will keep
  *  per assignee and escalation target; this version places nothing there. */
 export const rooms: string[] = ["tasks", "tasks-trays"];
@@ -53,7 +53,8 @@ export const operations: OperationDef[] = [
   { name: "onSeriesStart" }, { name: "onSeriesEnd" }, { name: "checkRule", hookOnly: true, impersonates: ["system"] }, { name: "escalate" },
 ];
 /** `checkRule` runs once at the end of every order that creates, updates or attaches a task, or
- *  links a task under a parent (at commit for both ends, `parent` and `subtasks`), on the end
+ *  links a task under a parent or into a series (at commit for both ends, `parent` and `subtasks`,
+ *  `series` and `occurrences`), on the end
  *  state. It also runs after each create, update and link at `parent` for the checks that depend
  *  on what was written (kernels before 0.12.9 give commit hooks no operation). */
 export const hooks: HookDef[] = [
@@ -66,6 +67,9 @@ export const hooks: HookDef[] = [
   { type: "tasks:Task", on: "link", end: "parent", phase: "commit", op: "checkRule" },
   /** From the parent's end: catches a parent that carries a role. */
   { type: "tasks:Task", on: "link", end: "subtasks", phase: "commit", op: "checkRule" },
+  /** Both ends of a series: a task with a role is neither an occurrence nor a template. */
+  { type: "tasks:Task", on: "link", end: "series", phase: "commit", op: "checkRule" },
+  { type: "tasks:Task", on: "link", end: "occurrences", phase: "commit", op: "checkRule" },
   { filter: "@seriesRoot", on: "enter", op: "onSeriesStart" },
   { filter: "@seriesRoot", on: "leave", op: "onSeriesEnd" },
 ];

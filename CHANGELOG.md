@@ -3,6 +3,13 @@
 Notable changes per version of the `tasks` module, newest first. i3cm is not stable before 1.0;
 read the entry of every version you skip.
 
+## 0.7.0-alpha.10 — a task with a role is no part of a series (2026-12-20)
+
+- `checkRule` also runs at commit when a task is linked into a series (ends `series` and
+  `occurrences`) and refuses it for a task with a `role`: `tasks.role_not_allowed` with
+  `with: "series"` or `"occurrences"`. Before, only a rule, a parent or subtasks were refused, and
+  another task could be linked to an attached task as its occurrence by hand.
+
 ## 0.7.0-alpha.9 — waitingFor follows the status (2026-12-20)
 
 - `waitingFor` is cleared once a task is no longer `waiting` (`onDone`).
