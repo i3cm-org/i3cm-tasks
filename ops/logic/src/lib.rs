@@ -41,6 +41,10 @@ pub const CHUNK_COST: usize = 400;
 pub const OVERSIZED: usize = CHUNK_COST * 7 / 5;
 /// Cost of a target that has no tray yet: the hook sets one up in the same order.
 pub const TRAY_COST: usize = 20;
+/// Whether the module places tasks in the trays of their assignees. This version does not: it
+/// declares no placement rules and sets up no trays, so escalating costs one link per target.
+/// Turned on with the version that declares the rules; the cost model for it stays tested.
+pub const PLACES_IN_TRAYS: bool = false;
 /// Levels of subtasks that a placement of their whole reaches.
 pub const SUBTASK_DEPTH: usize = 4;
 /// Most candidates one run of `escalate` looks at, skipped ones included.
@@ -1566,7 +1570,7 @@ fn tray_placements(host: &dyn Host, holder: &str, limit: usize) -> Result<usize,
 }
 
 /// The order that escalates one task and its estimated cost: 1 for the task, and per target that
-/// is not yet an assignee 1 for its link and placement plus the subtasks that placement reaches,
+/// is not yet an assignee 1 for its link; with `places` also the subtasks its placement reaches,
 /// and for a target without a tray `TRAY_COST` plus the placements that tray causes (as in the
 /// migration). Counting stops just above `limit`; only the first write of a run counts up to
 /// `OVERSIZED` and so can tell an oversized task. The weights are estimates, to be measured on
@@ -1577,6 +1581,7 @@ fn plan_escalation(
     now: &str,
     limit: usize,
     first: bool,
+    places: bool,
 ) -> Result<Escalation, String> {
     let view = match host.get(id) {
         Ok(v) => v,
@@ -1604,15 +1609,19 @@ fn plan_escalation(
         ops.push(
             json!({ "op": "link", "reference": "tasks:Task.assignees", "from": id, "to": target }),
         );
-        let n = match subtasks {
-            Some(n) => n,
-            None => *subtasks.insert(subtask_count(host, id, limit)?),
-        };
-        // the link and the task's own placement in the target's room, and the subtasks it reaches
-        cost += 1 + n;
-        let has_tray = host.get(&target).is_ok_and(|v| part(&v, TRAY).is_some());
-        if !has_tray {
-            cost += TRAY_COST + tray_placements(host, &target, limit.saturating_sub(cost))?;
+        // the link
+        cost += 1;
+        if places {
+            let n = match subtasks {
+                Some(n) => n,
+                None => *subtasks.insert(subtask_count(host, id, limit)?),
+            };
+            // the task's own placement in the target's room, and the subtasks it reaches
+            cost += n;
+            let has_tray = host.get(&target).is_ok_and(|v| part(&v, TRAY).is_some());
+            if !has_tray {
+                cost += TRAY_COST + tray_placements(host, &target, limit.saturating_sub(cost))?;
+            }
         }
         if cost > limit {
             // the order is not complete: never write it
@@ -1641,6 +1650,12 @@ fn plan_escalation(
 /// run tries again. Answers `{escalated: [id, …], skipped: [{id, reason}, …], truncated}` with
 /// `reason` one of `gone`, `frozen`, `not_writable`, `oversized`.
 pub fn escalate(host: &dyn Host) -> Result<Value, String> {
+    escalate_with(host, PLACES_IN_TRAYS)
+}
+
+/// `escalate` with the cost model chosen: `places` counts the placements in trays (see
+/// `PLACES_IN_TRAYS`).
+pub fn escalate_with(host: &dyn Host, places: bool) -> Result<Value, String> {
     let now = stamp(host.now());
     let mut done: Vec<String> = vec![];
     let mut skipped = vec![];
@@ -1671,7 +1686,7 @@ pub fn escalate(host: &dyn Host) -> Result<Value, String> {
                 seen.push(id.to_string());
                 let first = done.is_empty();
                 let limit = if first { OVERSIZED } else { CHUNK_COST - spent };
-                let (ops, cost) = match plan_escalation(host, id, &now, limit, first)
+                let (ops, cost) = match plan_escalation(host, id, &now, limit, first, places)
                     .map_err(|e| with_param(e, "task", id))?
                 {
                     Escalation::Nothing => continue,

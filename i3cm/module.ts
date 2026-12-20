@@ -1,7 +1,7 @@
 import type { ProfileDef, OperationDef, HookDef, ScheduleDef, CarrierDef, FilterDef } from "@i3cm/lib";
 
 /** Mandatory module: delivered with the base and active in every tenant from its creation. */
-export const module = { name: "tasks", requires: ["base"], mandatory: true, version: "0.7.0-alpha.1" };
+export const module = { name: "tasks", requires: ["base"], mandatory: true, version: "0.7.0-alpha.2" };
 /** `tasks`: the module's room for tasks. `tasks-trays`: reserved for the rooms the module will keep
  *  per assignee and escalation target; this version places nothing there. */
 export const rooms: string[] = ["tasks", "tasks-trays"];
@@ -28,9 +28,11 @@ export const profiles: ProfileDef[] = [
 ];
 /** The module's own account: escalates. */
 export const carriers: CarrierDef[] = [ { name: "system", profiles: ["system"] } ];
-/** Templates of series: tasks with a recurrence rule (occurrences carry none). */
+/** `seriesRoot`: templates of series, tasks with a recurrence rule (occurrences carry none). */
 export const filters: Record<string, FilterDef> = {
   seriesRoot: { type: "tasks:Task", where: "recurrence.exists()" },
+  /** Tasks that are not done. */
+  open: { type: "tasks:Task", where: "status != 'done'" },
 };
 /**
  * Code in ops/. `complete` marks a task done and sets doneAt; `onDone` does the same when a task is

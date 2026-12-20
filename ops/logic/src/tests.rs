@@ -3858,7 +3858,7 @@ fn a_big_task_is_escalated_alone() {
     let k = Kernel::with(vec![other("boss")]);
     with_subtasks_to(&k, "a-big", 200, "boss-a");
     with_subtasks_to(&k, "b-small", 0, "boss-b");
-    let run = || k.atomic(|| escalate(&k.who("system"))).unwrap()["escalated"].clone();
+    let run = || k.atomic(|| escalate_with(&k.who("system"), true)).unwrap()["escalated"].clone();
     assert_eq!(run(), json!(["a-big"]));
     assert_eq!(run(), json!(["b-small"]));
 
@@ -3866,7 +3866,7 @@ fn a_big_task_is_escalated_alone() {
     let k = Kernel::with(vec![other("boss")]);
     with_subtasks_to(&k, "a-small", 0, "boss-a");
     with_subtasks_to(&k, "b-big", 200, "boss-b");
-    let run = || k.atomic(|| escalate(&k.who("system"))).unwrap()["escalated"].clone();
+    let run = || k.atomic(|| escalate_with(&k.who("system"), true)).unwrap()["escalated"].clone();
     assert_eq!(run(), json!(["a-small"]));
     assert_eq!(run(), json!(["b-big"]));
 }
@@ -3876,7 +3876,7 @@ fn an_oversized_task_is_skipped() {
     let k = Kernel::with(vec![other("boss")]);
     with_subtasks_to(&k, "a-huge", OVERSIZED, "boss-a");
     with_subtasks_to(&k, "b-small", 0, "boss-b");
-    let r = k.atomic(|| escalate(&k.who("system"))).unwrap();
+    let r = k.atomic(|| escalate_with(&k.who("system"), true)).unwrap();
     assert_eq!(
         r,
         json!({ "escalated": ["b-small"], "skipped": [{ "id": "a-huge", "reason": "oversized" }], "truncated": false })
@@ -3892,7 +3892,7 @@ fn each_new_target_counts_its_link_and_placement() {
     for i in 0..19 {
         with_subtasks(&k, &format!("t{i:02}"), 0);
     }
-    let r = k.atomic(|| escalate(&k.who("system"))).unwrap();
+    let r = k.atomic(|| escalate_with(&k.who("system"), true)).unwrap();
     assert_eq!(r["escalated"].as_array().unwrap().len(), 8);
     // a target already assigned costs nothing more
     let k = Kernel::with(vec![other("boss")]);
@@ -3902,7 +3902,7 @@ fn each_new_target_counts_its_link_and_placement() {
             json!(["boss"]);
     }
     assert_eq!(
-        k.atomic(|| escalate(&k.who("system"))).unwrap()["escalated"]
+        k.atomic(|| escalate_with(&k.who("system"), true)).unwrap()["escalated"]
             .as_array()
             .unwrap()
             .len(),
@@ -4658,7 +4658,7 @@ fn an_escalation_over_the_rest_of_the_budget_is_left_whole() {
     let k = Kernel::with(vec![]);
     with_subtasks_to(&k, "a", 0, "ta");
     with_subtasks_to(&k, "b", 200, "tb");
-    let r = k.atomic(|| escalate(&k.who("system"))).unwrap();
+    let r = k.atomic(|| escalate_with(&k.who("system"), true)).unwrap();
     assert_eq!(r["escalated"], json!(["a"]));
     assert_eq!(k.attr("b", "escalatedAt"), Value::Null);
     assert_eq!(k.refs("b", "assignees"), json!([]));
@@ -5233,4 +5233,32 @@ fn a_task_with_a_role_is_no_series_and_no_part_of_a_tree() {
     );
     assert!(check_rule(&c, &json!({ "id": "free" })).is_ok());
     assert!(check_rule(&c, &json!({ "id": "withRole" })).is_ok());
+}
+
+#[test]
+fn without_trays_escalating_costs_one_link_per_target() {
+    // this version places nothing: 100 overdue tasks to one target cost 2 each and go in one run
+    let k = Kernel::with(vec![other("boss")]);
+    for i in 0..100 {
+        with_subtasks(&k, &format!("t{i:03}"), 0);
+    }
+    let r = k.atomic(|| escalate(&k.who("system"))).unwrap();
+    assert_eq!(r["escalated"].as_array().unwrap().len(), 100);
+    assert_eq!(r["skipped"], json!([]));
+}
+
+#[test]
+fn without_trays_neither_subtasks_nor_the_targets_tasks_make_a_task_oversized() {
+    // a task with more subtasks than OVERSIZED, and a target that 600 other tasks escalate to
+    let k = Kernel::with(vec![other("boss")]);
+    with_subtasks_to(&k, "a-huge", OVERSIZED, "boss-a");
+    for i in 0..600 {
+        let mut t = task_view(&format!("w{i:03}"), json!({ "status": "open" }));
+        t["references"] = json!({ "escalateTo": ["boss-b"] });
+        k.objects.borrow_mut().insert(format!("w{i:03}"), t);
+    }
+    with_subtasks_to(&k, "b-due", 0, "boss-b");
+    let r = k.atomic(|| escalate(&k.who("system"))).unwrap();
+    assert_eq!(r["escalated"], json!(["a-huge", "b-due"]));
+    assert_eq!(r["skipped"], json!([]));
 }
