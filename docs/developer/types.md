@@ -31,6 +31,7 @@ escalation).
 | `doneAt?` | `DateTime` | Set when the task is completed, cleared when it is set back from `done`. A task created as `done` gets none |
 | `waitingFor?` | `string` | Whom or what the task waits for while its status is `waiting` |
 | `origin?` | `string` | Where the task came from (a mail, a meeting, a module) |
+| `role?` | `string`, `@indexed` | Responsible role of a task another module attaches to an object of its process: a profile name `<ns>:<name>` of that module (since 0.7.0-alpha.1; see [Tasks from other modules](#tasks-from-other-modules)) |
 | `recurrence?` | `Recurrence` | RFC 5545 rule of a series, only on its template; only the [supported subset](operations.md#supported-rules) is accepted |
 | `advancedAt?` | `DateTime`, `@indexed` | On an occurrence: when the next occurrence was created after it, or the series ended with it. Guards against creating the next one twice |
 | `escalatedAt?` | `DateTime`, `@indexed` | When the task was escalated; empty means not escalated. Emptying it arms escalation again |
@@ -60,6 +61,35 @@ attributes and can be written by anyone with write on the task.
 | Occurrence | empty (a rule set here starts nothing) | the template | empty | empty |
 
 The template is itself the first task of the series; `COUNT` counts it.
+
+## Tasks from other modules
+
+A module whose process needs a person (a decision, a release, or work its drones gave up on) does
+not create a task object of its own. It attaches `tasks:Task` to the object that is still
+unfinished (an `attach` operation), and the object shows up wherever tasks are listed. There is one
+state: the module's own attributes say what is open; the task says who should act.
+
+- **What the module writes:** `subject`, the message, one line it keeps up to date (for example
+  "Channel failing since 2026-12-18; 3 deliveries refused"); `status: "open"`; `role`, the name of
+  one of its own profiles that stands for the responsible role of the process (for example
+  `mail:processOwner`); optionally `description`, `due`, `assignees` and `escalateTo`.
+- **Who is responsible:** whoever holds the profile named in `role`, and the `assignees`. The
+  tenant decides who holds the profile. Attaching the task to an existing object without a role and
+  without an assignee is refused (`tasks.no_responsible`).
+- **Rights:** the task gives none. The module's profile for the role gives `read` and `write` on
+  `tasks:Task` (and what it wants to show of its own types) in the rooms where its objects lie; the
+  module's own account needs `create` and `write` on `tasks:Task` there to attach and update the
+  task. A profile may name `tasks:Task` when the module lists `tasks` in `requires`. Writing the
+  task part needs `write` on `tasks:Task` only, not on the module's type.
+- **The end:** when nothing is open any more on its own attributes, the module takes the task off
+  again (`detach`). It does not set `done` on an attached task; the history of the object keeps what
+  happened.
+- **Limits:** the role must name a profile of a module whose type the object carries
+  (`tasks.role_invalid`); a task with a role has no `recurrence`, no `parent` and no subtasks
+  (`tasks.role_not_allowed`). A frozen object cannot get a type: attach the task to the object in
+  which the module keeps the state of its processing instead.
+
+`role` is a plain string for now; whether the profile exists is not checked.
 
 ## `tasks:Tray` (planned)
 

@@ -1050,23 +1050,119 @@ fn needs_create(template: &str) -> String {
     )
 }
 
-/// Commit hook `checkRule` (create and update of a task): a rule that is set must be one this
-/// module can run, also when it is changed on a running series. Refuses the whole order otherwise.
+/// Commit hook `checkRule` (create and update of a task, and attaching `tasks:Task` to an existing
+/// object, which runs the create hooks): a rule that is set must be one this module can run, also
+/// when it is changed on a running series; a responsible role must be well formed and fit the
+/// object (`check_role`); a task attached to an existing object needs someone responsible.
+/// Refuses the whole order otherwise.
 pub fn check_rule(host: &dyn Host, params: &Value) -> Result<Value, String> {
     let Some(id) = params["id"].as_str() else {
         return Ok(json!({ "ok": true }));
     };
     let view = host.get(id)?;
-    match part(&view, TASK)
-        .and_then(|t| t.get("recurrence"))
-        .and_then(Value::as_str)
-    {
-        Some(rule) => {
-            Rule::parse(rule.trim()).map_err(rule_error)?;
-            Ok(json!({ "ok": true }))
-        }
-        None => Ok(json!({ "ok": true })),
+    let Some(task) = part(&view, TASK) else {
+        return Ok(json!({ "ok": true }));
+    };
+    if let Some(rule) = task.get("recurrence").and_then(Value::as_str) {
+        Rule::parse(rule.trim()).map_err(rule_error)?;
     }
+    let role = text(task, "role");
+    if let Some(role) = role {
+        check_role(host, &view, id, task, role)?;
+    } else if let Some(parent) = first_end(&view, "parent") {
+        // a parent the caller cannot read is left to the kernel's own checks
+        let parent_role = host
+            .get(&parent)
+            .ok()
+            .and_then(|p| part(&p, TASK).and_then(|t| text(t, "role").map(String::from)));
+        if parent_role.is_some() {
+            return Err(error_with(
+                "tasks.role_not_allowed",
+                422,
+                "a task with a responsible role cannot be the parent of subtasks",
+                "Create the task on its own and refer to the module's object with concerns.",
+                json!({ "id": id, "with": "parent", "parent": parent }),
+            ));
+        }
+    }
+    if params["op"]["op"] == "attach"
+        && role.is_none()
+        && end_of(host, &view, id, "assignees")?.is_empty()
+    {
+        return Err(error_with(
+            "tasks.no_responsible",
+            422,
+            "a task attached to an existing object needs a responsible role or an assignee",
+            "Set role to the profile of the process's responsible role, or link an assignee in the same order.",
+            json!({ "id": id }),
+        ));
+    }
+    Ok(json!({ "ok": true }))
+}
+
+/// The namespace of a profile name `<ns>:<name>`, when the name has that form: the namespace in
+/// lower case letters, digits and `-`, starting with a letter; the name of letters, digits, `_`
+/// and `-`, starting with a letter.
+fn role_namespace(role: &str) -> Option<&str> {
+    let (ns, name) = role.split_once(':')?;
+    let starts = |s: &str| s.chars().next().is_some_and(|c| c.is_ascii_alphabetic());
+    let ns_ok = starts(ns)
+        && ns
+            .chars()
+            .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-');
+    let name_ok = starts(name)
+        && name
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-');
+    (ns_ok && name_ok).then_some(ns)
+}
+
+/// A task with a responsible role belongs to a process of another module: the role is a profile of
+/// a module whose type the object carries, and the task is neither a series nor a subtask, nor the
+/// whole of subtasks. A series would not carry the module's type on, and `parent` is `@partOf`: the
+/// module's object would become part of another task, or other tasks part of it.
+fn check_role(
+    host: &dyn Host,
+    view: &Value,
+    id: &str,
+    task: &Map<String, Value>,
+    role: &str,
+) -> Result<(), String> {
+    let carried = view["parts"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|p| p["type"].as_str())
+        .filter_map(|t| t.split_once(':').map(|(ns, _)| ns))
+        .any(|ns| ns != "tasks" && Some(ns) == role_namespace(role));
+    if !carried {
+        return Err(error_with(
+            "tasks.role_invalid",
+            422,
+            "the role must be a profile name <ns>:<name> of a module whose type the object carries",
+            "Name a profile of the module that attaches the task, e.g. mail:processOwner.",
+            json!({ "id": id, "role": role }),
+        ));
+    }
+    let refuse = |with: &str| {
+        Err(error_with(
+            "tasks.role_not_allowed",
+            422,
+            "a task with a responsible role cannot be a series, a subtask or the parent of subtasks",
+            "Leave out the rule and the parent task, or set no role.",
+            json!({ "id": id, "with": with }),
+        ))
+    };
+    if text(task, "recurrence").is_some() {
+        return refuse("recurrence");
+    }
+    if !end_of(host, view, id, "parent")?.is_empty() {
+        return refuse("parent");
+    }
+    if !end_of(host, view, id, "subtasks")?.is_empty() {
+        return refuse("subtasks");
+    }
+    Ok(())
 }
 
 fn merge(mut a: Value, b: Value) -> Value {
