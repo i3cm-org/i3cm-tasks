@@ -5406,6 +5406,21 @@ fn both_written_unchanged_change_nothing() {
 }
 
 #[test]
+fn a_day_written_with_an_empty_due_keeps_the_day() {
+    let k = Kernel::with(vec![task_view(
+        "t1",
+        json!({ "status": "open", "dueDate": "2026-12-24" }),
+    )]);
+    on_due(
+        &k.who("caller"),
+        &update_of("t1", json!({ "dueDate": "2026-12-24", "due": null })),
+    )
+    .unwrap();
+    assert_eq!(k.attr("t1", "dueDate"), "2026-12-24");
+    assert_eq!(k.attr("t1", "due"), "2026-12-24T12:00:00Z");
+}
+
+#[test]
 fn removing_the_due_date_removes_the_day() {
     let k = Kernel::with(vec![task_view(
         "t1",

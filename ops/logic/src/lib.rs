@@ -1321,7 +1321,7 @@ pub fn on_due(host: &dyn Host, params: &Value) -> Result<Value, String> {
         return Ok(json!({ "id": id, "changed": false }));
     }
     // a noon UTC written along with the day is taken for the mirror of a former day
-    let timed = writes_due && time(written.get("due")).is_none_or(|t| t != noon_of(t.date_naive()));
+    let timed = time(written.get("due")).is_some_and(|t| t != noon_of(t.date_naive()));
     let values = if writes_day && !timed {
         json!({ "due": stamp(noon) })
     } else {
