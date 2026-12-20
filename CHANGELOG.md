@@ -3,7 +3,7 @@
 Notable changes per version of the `tasks` module, newest first. i3cm is not stable before 1.0;
 read the entry of every version you skip.
 
-## 0.7.0-alpha.1 — tasks from other modules' processes (unreleased)
+## 0.7.0-alpha.1 — tasks from other modules' processes (2026-12-20)
 
 A pre-release for the modules that attach tasks to their objects. Everything 0.6.0 says about
 access and installing still holds.
