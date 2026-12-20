@@ -34,7 +34,7 @@ async function setup(routes) {
 const walk = (e, out = []) => { for (const k of e.children ?? []) if (typeof k === "object") { out.push(k); walk(k, out); } return out; };
 
 test("the month shows every day of its weeks and links each entry to its object", { skip }, async () => {
-  const due = "/v1/types/tasks%3ATask/objects?attr=due&from=2026-11-29T23%3A00%3A00Z&to=2027-01-03T22%3A59%3A59Z&limit=1000";
+  const due = "/v1/types/tasks%3ATask/objects?attr=due&from=2026-11-28T23%3A00%3A00Z&to=2027-01-04T22%3A59%3A59Z&limit=1000";
   const { c, objectAddress } = await setup((req) => {
     if (req.path === due) return { body: [{ id: "a", displayName: "Report", types: ["tasks:Task", "tasks:Deadline"], value: "2026-12-07T09:00:00Z" }] };
     if (req.method === "POST" && req.path === "/v1/objects/batch") return { body: { objects: [{ id: "a", parts: [

@@ -18,8 +18,10 @@ export interface Entry {
   kind: Kind;
   /** The date as the server gave it (RFC 3339). */
   at: string;
-  /** The local day of `at`, `YYYY-MM-DD`. */
+  /** The local day of `at`, `YYYY-MM-DD`; for a task due on a day, that day (`dueDate`). */
   day: string;
+  /** A due date or deadline on a day without a time (`dueDate`): shown without a clock time. */
+  allDay: boolean;
   title: string;
   status: string | null;
   /** For deadlines and reminders: `against_us` or `for_us`. */
@@ -92,18 +94,24 @@ interface ObjectView { id: string; parts?: Part[] }
 const attrs = (o: ObjectView | undefined, type: string) => o?.parts?.find((p) => p.type === type)?.attributes ?? {};
 const str = (v: unknown) => (typeof v === "string" ? v : null);
 
-/** All entries between `from` and `to` (exclusive) that the caller may read, sorted by date, then
- *  kind, then title. Tasks that are done are left out unless `done` is set, as in the views.
+/** All entries between `from` and `to` (exclusive) that the caller may read, sorted by day, then
+ *  those on a day without a time first, then by date, kind and title. Dates are read one day
+ *  beyond both ends, because a task due on a day has its `due` at noon UTC, which in zones far
+ *  from UTC lies outside the local range; only entries whose day is in the range are kept. Tasks that are closed (done or cancelled) are left out unless `done` is set,
+ *  as in the views.
  *  `truncated` says that a source had more rows than the calendar reads (`PAGE` × `MAX_PAGES`). */
 export async function load(api: Fetch, from: Date, to: Date, done = false): Promise<{ entries: Entry[]; truncated: boolean }> {
-  const last = stamp(new Date(to.getTime() - 1000));
+  const DAY = 24 * 3600 * 1000;
+  const first = dayKey(from), lastDay = dayKey(new Date(to.getTime() - 1000));
+  const start = stamp(new Date(from.getTime() - DAY));
+  const last = stamp(new Date(to.getTime() + DAY - 1000));
   let truncated = false;
   const found: { s: Summary; kind: Kind }[] = [];
   for (const src of SOURCES) {
     let after: string | null = null;
     for (let page = 0; ; page++) {
       if (page === MAX_PAGES) { truncated = true; break; }
-      const q = new URLSearchParams({ attr: src.attr, from: stamp(from), to: last, limit: String(PAGE) });
+      const q = new URLSearchParams({ attr: src.attr, from: start, to: last, limit: String(PAGE) });
       if (after) q.set("after", after);
       const rows = (await (await api(`/v1/types/${encodeURIComponent(src.type)}/objects?${q}`)).json()) as Summary[];
       for (const s of rows) found.push({ s, kind: src.kind });
@@ -129,18 +137,20 @@ export async function load(api: Fetch, from: Date, to: Date, done = false): Prom
     if (!o) continue;
     const task = attrs(o, "tasks:Task");
     const status = str(task.status);
-    if (status === "done" && !done) continue;
+    if ((status === "done" || status === "cancelled") && !done) continue;
     const hasDeadline = (s.types ?? []).includes("tasks:Deadline") || o.parts?.some((p) => p.type === "tasks:Deadline") === true;
     const k: Kind = kind === "due" && hasDeadline ? "deadline" : kind;
+    const dueDay = kind === "due" ? str(task.dueDate) : null;
     entries.push({
-      id: s.id, kind: k, at, day: dayKey(new Date(at)),
+      id: s.id, kind: k, at, day: dueDay ?? dayKey(new Date(at)), allDay: dueDay !== null,
       title: str(task.subject) ?? s.displayName ?? s.id,
       status,
       direction: k === "deadline" || k === "reminder" ? str(attrs(o, "tasks:Deadline").direction) : null,
     });
   }
-  entries.sort((a, b) => a.at.localeCompare(b.at) || KINDS.indexOf(a.kind) - KINDS.indexOf(b.kind) || a.title.localeCompare(b.title));
-  return { entries, truncated };
+  const shown = entries.filter((e) => e.day >= first && e.day <= lastDay);
+  shown.sort((a, b) => a.day.localeCompare(b.day) || Number(b.allDay) - Number(a.allDay) || a.at.localeCompare(b.at) || KINDS.indexOf(a.kind) - KINDS.indexOf(b.kind) || a.title.localeCompare(b.title));
+  return { entries: shown, truncated };
 }
 
 /** Entries by local day. */

@@ -98,6 +98,7 @@ impl Guest for Tasks {
         let out = match op.as_str() {
             "complete" => tasks_logic::complete(&host, &params),
             "onDone" => tasks_logic::on_done(&host, &params),
+            "onDue" => tasks_logic::on_due(&host, &params),
             "escalate" => tasks_logic::escalate(&host),
             "advance" => tasks_logic::advance(&host, &params),
             "adoptSeries" => tasks_logic::adopt_series(&host, &params),

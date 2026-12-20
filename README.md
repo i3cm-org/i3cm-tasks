@@ -129,9 +129,13 @@ Details for tenant administrators: [Interim version 0.6.0](docs/tenant-admin/REA
   ([ui.md](docs/developer/ui.md#calendar)).
 - **Completing:** `POST /v1/modules/tasks/ops/complete` with `{ "id": "<task>" }`, the "Done"
   button, or setting `status` to `done` in any other way; the task gets `doneAt`
-  ([operations.md](docs/developer/operations.md#complete)).
+  ([operations.md](docs/developer/operations.md#complete)). Setting `status` to `cancelled` ends a
+  task without a result; it is closed like a done one (since 0.7.0-alpha.3).
+- **Due on a day:** `dueDate` (`"2026-12-24"`) for a task due on a day without a time; the module
+  keeps `due` at noon UTC of that day, and the task is overdue from the next day on in the tenant's
+  time zone ([types.md](docs/developer/types.md#taskstask); since 0.7.0-alpha.3).
 - **Series:** a rule in `recurrence` (a subset of RFC 5545) makes a task the template of a series;
-  the next occurrence follows once the current one is done; `adoptSeries` hands a series to
+  the next occurrence follows once the current one is done or cancelled; `adoptSeries` hands a series to
   another owner ([operations.md](docs/developer/operations.md#series)). In 0.6.0 the next
   occurrence is created in a room of the completed one that the acting identity reads and may
   create in; otherwise in the module room `tasks` if it may create beside the completed one;
@@ -158,7 +162,7 @@ instead of failing on them:
   frozen between the query and the order of a run appears under `skipped` with the reason `frozen`.
 - **A series ends when its template, or the parent task of its current occurrence, is frozen.** The
   generator is removed and the answer says `"seriesEnded": true, "frozen": true`, in the run of
-  the generator and, for a frozen template, when the owner completes. A done occurrence that is not
+  the generator and, for a frozen template, when the owner completes. A closed (done or cancelled) occurrence that is not
   frozen gets `advancedAt`. Freezing the parent freezes the occurrence with it, so that occurrence
   can no longer be completed; the generator's next hourly run ends the series.
 - **A frozen completed occurrence** still gets its successor; it is only not marked `advancedAt`.

@@ -9,20 +9,23 @@ browser code of `<tasks-calendar>` in `i3cm/ui/*.ts`. How the frame uses these i
 ## Views
 
 Each view (aspect) has an entry type, a filter (`where`) and a grouping (`groupBy`). "Open" means
-`status != 'done'`. Groups by day use `due.toString().substring(0, 10)` (the date part of the stored
-timestamp), by month `substring(0, 7)`.
+`status != 'done' and status != 'cancelled'`. Groups by day use `due.toString().substring(0, 10)`
+(the date part of the stored timestamp), by month `substring(0, 7)`; a task due on a day
+(`dueDate`) has its `due` at noon UTC of that day, so it stands in the group of that day. Views by
+due date treat such a task by its day: `upcoming` from today to seven days from today, `overdue`
+from the next day on.
 
 | Aspect | Entry type | Shows | Grouped by |
 |---|---|---|---|
 | `mine` | `tasks:Task` | open tasks with `assignees = %me` (the account or one of its groups) | status |
 | `due` | `tasks:Task` | open tasks with a due date | due day |
-| `upcoming` | `tasks:Task` | open tasks due from now to seven days from today | due day |
-| `overdue` | `tasks:Task` | open tasks with `due < now()` | due day |
+| `upcoming` | `tasks:Task` | open tasks due from now (due on a day: from today) to seven days from today | due day |
+| `overdue` | `tasks:Task` | open tasks with `due < now()`, or `dueDate < today()` for those due on a day | due day |
 | `deadlines` | `tasks:Deadline` | open weighted deadlines (the deadline book) | month of `due` |
 | `deadlineReminders` | `tasks:Deadline` | open deadlines with `reminderAt <= now()` | reminder day |
 | `resubmissions` | `tasks:Task` | open tasks with `deferredTo` | `deferredTo` day |
 | `followUps` | `tasks:Task` | tasks with status `waiting` and `followUpAt` | `followUpAt` day |
-| `open` | `tasks:Task` | every task that is not done | status |
+| `open` | `tasks:Task` | every task that is not closed (neither done nor cancelled) | status |
 | `roles` | `tasks:Task` | open tasks with a `role` (attached by other modules) | `role` |
 | `projects` | `tasks:Task` | top-level tasks with subtasks (any status) | status |
 | `escalated` | `tasks:Task` | open tasks with `escalatedAt` | escalation day |
@@ -31,10 +34,10 @@ timestamp), by month `substring(0, 7)`.
 Every view shows only what the caller may read; the filter narrows, it grants nothing.
 
 **Nodes.** Task views share one node definition (`taskNode`): attributes `subject`, `status`,
-`due`, `deferredTo`, `followUpAt`, `plannedAt`, `waitingFor`, `escalatedAt`, `role` and `subtaskCount`
+`due`, `dueDate`, `deferredTo`, `followUpAt`, `plannedAt`, `waitingFor`, `escalatedAt`, `role` and `subtaskCount`
 (`subtasks.count()`); sub-nodes `subtasks` as a folder that accepts dropped tasks
 (`dropType: "tasks:Task"`); tabs `subtasks` (columns subject, status, due), `assignees`,
-`concerns` and `escalateTo`. The deadline views use `deadlineNode`: attributes `subject`, `due`,
+`concerns` and `escalateTo`. The deadline views use `deadlineNode`: attributes `subject`, `due`, `dueDate`,
 `direction`, `reminderAt`, `status`, `basis`, `escalatedAt`; tabs `assignees`, `concerns`,
 `escalateTo`; no sub-nodes.
 
@@ -74,8 +77,12 @@ button "Calendar" (address `#p=tasks`) and contains the styles and one `<tasks-c
 | `resubmission` | `tasks:Task.deferredTo` | |
 | `followUp` | `tasks:Task.followUpAt` | |
 
-Each kind can be hidden in the legend; done tasks are hidden unless "Show done tasks" is ticked.
-An entry shows its local time (unless midnight) and its subject, and links to the object in the
+Each kind can be hidden in the legend; closed tasks (done or cancelled) are hidden unless "Show done
+tasks" is ticked, and then shown as closed alike. Dates are read one day beyond both ends of the
+shown range, because the `due` of a task due on a day (noon UTC) lies outside the local range in
+zones far from UTC; an entry is kept when its day is in the range. Within a day, entries without a
+time come first. An entry shows its local time (unless midnight, or for a due date or deadline on a
+day, which stands on its `dueDate` without a time) and its subject, and links to the object in the
 built-in view `_id` (`#a=_id&n=o:<id>`).
 
 **How it reads.** Only through the frame's `api`, with the caller's token, so it shows what the
@@ -113,7 +120,7 @@ page title `Calendar` comes from `data-title` and is not translated.
 
 | File | Tests |
 |---|---|
-| `calendar.test.mjs` | `calendar-model.ts`: ranges across months and daylight saving time, list and batch requests, deadline detection, local day of late UTC dates, hiding done tasks, paging and truncation, grouping, stamps |
+| `calendar.test.mjs` | `calendar-model.ts`: ranges across months and daylight saving time, list and batch requests, deadline detection, local day of late UTC dates, hiding done and cancelled tasks, tasks due on a day (their day, no time, range read one day wider), paging and truncation, grouping, stamps |
 | `calendar-element.test.mjs` | `<tasks-calendar>` with the frame's minimal DOM (`installDom`, `settle` from the frame's `lib/testing.js`) and a fake `api`: month grid and links, error with hint, object address |
 | `frame-hook.mjs`, `frame-resolve.mjs` | resolve `@i3cm/ui` to the frame's `lib/i3cm-ui.js` from `I3CM_FRAME_UI` |
 

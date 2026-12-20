@@ -100,8 +100,8 @@ export class CalendarElement extends I3cmElement {
 
   private entry(e: Entry, time: Intl.DateTimeFormat): HTMLElement {
     const at = new Date(e.at);
-    const clock = at.getHours() || at.getMinutes() ? `${time.format(at)} ` : "";
-    const cls = ["tasks-cal-entry", `tasks-cal-${e.kind}`, e.direction ? `tasks-cal-${e.direction}` : "", e.status === "done" ? "tasks-cal-is-done" : ""].filter(Boolean).join(" ");
+    const clock = !e.allDay && (at.getHours() || at.getMinutes()) ? `${time.format(at)} ` : "";
+    const cls = ["tasks-cal-entry", `tasks-cal-${e.kind}`, e.direction ? `tasks-cal-${e.direction}` : "", e.status === "done" || e.status === "cancelled" ? "tasks-cal-is-done" : ""].filter(Boolean).join(" ");
     const label = `${this.t(`tasks-calendar-kind-${e.kind}`)}: ${e.title}`;
     return el("a", { class: cls, href: objectAddress(e.id), title: label, "data-id": e.id }, `${clock}${e.title}`);
   }

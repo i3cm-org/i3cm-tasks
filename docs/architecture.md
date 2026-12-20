@@ -37,7 +37,7 @@ flowchart TB
 
 | File | Content |
 |---|---|
-| `module.ts` | Name `tasks`, `requires: ["base"]`, `mandatory: true`, `version: "0.7.0-alpha.2"`; the rooms `tasks` and `tasks-trays`; the module colour (`color`, starting at entry 1 of the colour set the modules share; declared for the kernel to come, the current kernel ignores it); five profiles; the carrier `system`; the named filters `seriesRoot` and `open`; eight operations (`onDone` for hooks only), five hooks, one schedule |
+| `module.ts` | Name `tasks`, `requires: ["base"]`, `mandatory: true`, `version: "0.7.0-alpha.3"`; the rooms `tasks` and `tasks-trays`; the module colour (`color`, starting at entry 1 of the colour set the modules share; declared for the kernel to come, the current kernel ignores it); five profiles; the carrier `system`; the named filters `seriesRoot` and `open`; nine operations (`onDone` and `onDue` for hooks only), seven hooks, one schedule |
 | `types/tasks.ts` | `tasks:Task` and the facet `tasks:Deadline` ([types](developer/types.md)) |
 | `index.ts` | Re-exports the types, so other modules import them from `@i3cm/tasks` |
 | `aspects/tasks.ts` | Thirteen views ([ui](developer/ui.md#views)) |
@@ -62,8 +62,8 @@ operations declared today use none of them, nor `content`, `text` or uploads.
 
 | Mechanism | Declared in `module.ts` | What it does |
 |---|---|---|
-| Operations | `complete`, `adoptSeries` (for callers); `advance` (for the series generators); `escalate` (for the schedule); `onDone` (`hookOnly`), `checkRule`, `onSeriesStart`, `onSeriesEnd` (for the hooks) | Run in the caller's identity as one order: `POST /v1/modules/tasks/ops/{op}`; `onDone` only through its hook |
-| Hooks | `onDone` after every update of a task; `checkRule` at commit of every create and update of a task; `onSeriesStart` / `onSeriesEnd` when a task enters or leaves `@seriesRoot` | Run in the identity of the order that triggered them |
+| Operations | `complete`, `adoptSeries` (for callers); `advance` (for the series generators); `escalate` (for the schedule); `onDone`, `onDue` (`hookOnly`), `checkRule`, `onSeriesStart`, `onSeriesEnd` (for the hooks) | Run in the caller's identity as one order: `POST /v1/modules/tasks/ops/{op}`; `onDone` and `onDue` only through their hooks |
+| Hooks | `onDone` after every update of a task; `onDue` after every create and update of a task; `checkRule` at commit of every create and update of a task; `onSeriesStart` / `onSeriesEnd` when a task enters or leaves `@seriesRoot` | Run in the identity of the order that triggered them |
 | Schedule | `escalate`, `FREQ=HOURLY` | Runs per tenant as the module's carrier `tasks:system` |
 | Generators | none declared; created at run time by `onSeriesStart` and `adoptSeries`, one per series, named `series:<template id>` | Run `advance` hourly in the identity of the series owner |
 | Named filter | `seriesRoot`: `recurrence.exists()` on `tasks:Task` | Drives the filter hooks |
@@ -103,21 +103,26 @@ assignee sees the task in the view `mine` if it may read it; in this version ass
 access by itself. A subtask is created and hung under its parent in one order (`create` and a
 `link` of `parent`), which needs write on the parent.
 
-**Complete.** Either `complete {id}` (button "Done" in every snippet) or any write that sets
-`status` to `done`. `complete` writes `status` and `doneAt` in one update; otherwise the after
-hook `onDone` adds `doneAt`. Setting a done task back clears `doneAt` (also `onDone`). Both paths
-then look at the series the task belongs to.
+**Complete or cancel.** Either `complete {id}` (button "Done" in every snippet) or any write that
+sets `status` to `done` or `cancelled`. `complete` writes `status` and `doneAt` in one update;
+otherwise the after hook `onDone` adds `doneAt`. Opening a closed task again clears `doneAt` (also
+`onDone`). Both paths then look at the series the task belongs to.
+
+**Due on a day.** A write of `dueDate` makes the after hook `onDue` set `due` to noon UTC of that
+day; a write of another `due` without it, or of a `due` not at noon UTC with it,
+clears `dueDate`. Views, the calendar and escalation read
+`dueDate` where the day matters (overdue from the next day on, shown without a time).
 
 **Series, next occurrence.**
 
 1. A rule is written into `recurrence`; at commit `checkRule` refuses rules the module cannot run.
 2. The task enters `@seriesRoot`; `onSeriesStart` creates a generator `series:<id>` in the
    identity of the order (the series owner), rule `FREQ=HOURLY`, target `tasks:advance`.
-3. When the current occurrence is done, the next one is created by the owner's `complete` or
+3. When the current occurrence is closed (done or cancelled), the next one is created by the owner's `complete` or
    status change at once (if the task carries no deadline), otherwise by the generator's next
    `advance` run, with the owner's rights.
 4. One order creates the occurrence, links `series`, copies assignees, concerns, parent and
-   escalation targets, moves the template's `current` to it and stamps `advancedAt` on the done
+   escalation targets, moves the template's `current` to it and stamps `advancedAt` on the closed
    task; it carries `expectVersions`, so it happens once.
 5. Emptying the rule or deleting the template leaves `@seriesRoot`; `onSeriesEnd` removes the
    generator. `UNTIL` and `COUNT` end the series the same way.

@@ -164,7 +164,7 @@ escalation target (room: the module room `tasks`, its id from `GET /v1/rooms`):
 ## Series
 
 A series is a task with a recurrence rule (`recurrence`, e.g. `FREQ=MONTHLY;BYMONTHDAY=-1`). The next
-occurrence is created when the current one is done, dated by the rule after the completed task's due
+occurrence is created when the current one is done or cancelled, dated by the rule after the completed task's due
 date. The supported rules are listed under [supported rules](../developer/operations.md#supported-rules).
 
 - **Who may start a series.** Whoever sets the rule owns the series. They need the right to create
@@ -175,7 +175,7 @@ date. The supported rules are listed under [supported rules](../developer/operat
 - **When the owner leaves.** If the owner is deactivated or deleted, the generator rests at once;
   resuming it does not help. Let someone who may write the template and create tasks take the
   series over: `POST /v1/modules/tasks/ops/adoptSeries` with `{"id": "<template>"}`. Their generator
-  replaces the old one, and an occurrence already done is followed up. If the owner only lacks a
+  replaces the old one, and an occurrence already closed is followed up. If the owner only lacks a
   right (no room for the successor, a parent they may not write), the generator does not rest: its
   runs answer `"pending": true` with the reason, and the series goes on once the right is there or
   someone who has it adopts the series.
@@ -216,10 +216,15 @@ date. The supported rules are listed under [supported rules](../developer/operat
 
 - **Views** (in the navigation of the web interface; also through the API and the file system):
   "My tasks", "Due and overdue", "Due within 7 days", "Overdue", "Deadline book",
-  "Deadline reminders", "Resubmissions", "Follow-ups", "Projects" (tasks with subtasks), "Escalated" and
-  "Escalated to me". Every view shows only what the user may read; done tasks are left out, except in Projects.
+  "Deadline reminders", "Resubmissions", "Follow-ups", "Open", "By role", "Projects" (tasks with
+  subtasks), "Escalated" and "Escalated to me". Every view shows only what the user may read; closed
+  tasks (done or cancelled) are left out, except in Projects.
 - **A "Done" button** on every task. Completing records when the task was done; setting the status back
-  clears it.
+  clears it. The status "Cancelled" ends a task without a result; it counts as closed like a done
+  one, and a series goes on with its next occurrence.
+- **Due on a day:** a task can be due on a day instead of at a time ("Due day"). It is overdue and
+  escalated from the next day on, in the tenant's time zone (`PUT /v1/tenant/time-zone`; without
+  one, the server's zone `I3CM_TIMEZONE`, else UTC).
 - **The page "Calendar"** (button in the header): due dates, deadlines with their direction, advance
   reminders, appointments, resubmissions and follow-ups by month or week, in the browser's time zone.
   It shows what the user may read, like the views.
