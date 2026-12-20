@@ -1,7 +1,7 @@
 import type { ProfileDef, OperationDef, HookDef, ScheduleDef, CarrierDef, FilterDef } from "@i3cm/lib";
 
 /** Mandatory module: delivered with the base and active in every tenant from its creation. */
-export const module = { name: "tasks", requires: ["base"], mandatory: true, version: "0.7.0-alpha.10" };
+export const module = { name: "tasks", requires: ["base"], mandatory: true, version: "0.7.0-alpha.11" };
 /** `tasks`: the module's room for tasks. `tasks-trays`: reserved for the rooms the module will keep
  *  per assignee and escalation target; this version places nothing there. */
 export const rooms: string[] = ["tasks", "tasks-trays"];
@@ -51,6 +51,7 @@ export const operations: OperationDef[] = [
   { name: "complete" }, { name: "advance" }, { name: "adoptSeries" },
   { name: "onDone", hookOnly: true },
   { name: "onSeriesStart" }, { name: "onSeriesEnd" }, { name: "checkRule", hookOnly: true, impersonates: ["system"] }, { name: "escalate" },
+  { name: "unlinkRoleSeries", hookOnly: true },
 ];
 /** `checkRule` runs once at the end of every order that creates, updates or attaches a task, or
  *  links a task under a parent or into a series (at commit for both ends, `parent` and `subtasks`,
@@ -74,6 +75,10 @@ export const hooks: HookDef[] = [
   { type: "tasks:Task", on: "link", end: "currentOf", phase: "commit", op: "checkRule" },
   { filter: "@seriesRoot", on: "enter", op: "onSeriesStart" },
   { filter: "@seriesRoot", on: "leave", op: "onSeriesEnd" },
+  /** Lifecycle, as the carrier: removes series links of tasks with a role that versions before
+   *  0.7.0-alpha.10 let someone write (in sections; an upgrade from 0.7.0-alpha.10 on ends at once). */
+  { on: "activate", op: "unlinkRoleSeries" },
+  { on: "upgrade", op: "unlinkRoleSeries" },
 ];
 /** Runs as the module's account (`carriers`). */
 export const schedules: ScheduleDef[] = [ { op: "escalate", rrule: "FREQ=HOURLY" } ];

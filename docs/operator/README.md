@@ -40,7 +40,7 @@ how the module is built is in [../architecture.md](../architecture.md).
   bundle an older `tasks` that does not fit them; install the signed 0.6.0 package explicitly
   ([Upgrading from 0.5 to 0.6.0](#upgrading-from-05-to-060)).
 - **Versions.** The latest release is 0.6.0 (2026-12-16), an interim version for the kernel 0.12;
-  the pre-releases 0.7.0-alpha.1 to 0.7.0-alpha.10 add tasks other modules attach, the status
+  the pre-releases 0.7.0-alpha.1 to 0.7.0-alpha.11 add tasks other modules attach, the status
   `cancelled` and tasks due on a day. 0.6.0 loads on
   the kernel 0.12, but assigning a task gives no access in it
   ([Interim version 0.6.0](#interim-version-060)). i3cm is not stable before 1.0: pin exact versions
@@ -68,9 +68,12 @@ package again.
 
 **What an upgrade changes in the tenants.** After the start the kernel's module sync brings every
 tenant to the installed version: the module's profiles get the rights of the new version, a missing
-module room or carrier is created, and the carrier keeps its profile. The current versions declare no
-lifecycle hooks (`activate`, `upgrade`): an upgrade migrates no data, and all tasks, deadlines and
-series stay as they are. The series generators of existing series (see below) keep running, except
+module room or carrier is created, and the carrier keeps its profile. From 0.7.0-alpha.11 the module
+declares lifecycle hooks (`activate`, `upgrade`): they remove series links of tasks with a role
+that earlier versions let someone write by hand
+([Tasks with a role linked into a series](#upgrading-to-070-alpha10-tasks-with-a-role-linked-into-a-series)),
+in sections, and end at once when the tenant ran 0.7.0-alpha.10 or later before. Apart from that an
+upgrade migrates no data, and all tasks, deadlines and series stay as they are. The series generators of existing series (see below) keep running, except
 after tasks 0.5 ran on the kernel 0.12.0: see [Upgrading from 0.5 to 0.6.0](#upgrading-from-05-to-060).
 
 ## Interim version 0.6.0
@@ -100,9 +103,11 @@ change to such a task is refused with `tasks.role_not_allowed` (`params.with` na
 status included, until the link is gone. The module that attached the task can still detach it
 when the cause is gone, in an order that also removes the link.
 
-The upgrade does not remove these links itself: a pre-release declares no lifecycle hooks. To
-repair a task, a tenant administrator removes the link in an order, one operation per end the
-error names:
+0.7.0-alpha.10 does not remove these links itself. From 0.7.0-alpha.11 the module's `upgrade`
+hook does (as `tasks:system`, in sections), so install 0.7.0-alpha.11 rather than 0.7.0-alpha.10.
+The sync's answer names the tasks it repaired (`unlinked`) and those the kernel refused
+(`failed`). To repair one of the latter, or a task on 0.7.0-alpha.10, a tenant administrator
+removes the link in an order, one operation per end the error names:
 
 ```json
 [{ "op": "unlink", "id": "<task>", "end": "occurrences" }]

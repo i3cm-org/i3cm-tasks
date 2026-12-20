@@ -15,9 +15,10 @@ code is in the kernel's
 | `checkRule` | hook only (`hookOnly`, `impersonates: ["system"]`): `tasks:Task`, `create` (also `attach`), `update`, and `link` at the ends `parent`, `subtasks`, `series`, `occurrences`, `current` and `currentOf`, phase `commit`; also phase `after` on `create`, `update` and `link` at the end `parent` | `check_rule` |
 | `onSeriesStart` | filter hook: `@seriesRoot`, `enter` | `on_series_start` |
 | `onSeriesEnd` | filter hook: `@seriesRoot`, `leave` | `on_series_end` |
+| `unlinkRoleSeries` | lifecycle hook only (`hookOnly`): `activate` and `upgrade`, as `tasks:system` | `unlink_role_series` |
 
 Every operation runs as one order in the identity of whoever runs it (caller, order of the hook,
-generator owner, or the carrier for the schedule). Calling an operation needs no right of its own;
+generator owner, or the carrier for the schedule and the lifecycle hooks). Calling an operation needs no right of its own;
 each read and write inside is checked against that identity. No operation is marked
 `impersonates` and none is a data source (`dataSource`).
 
@@ -391,6 +392,25 @@ Answer `{"escalated": [ids], "skipped": [{"id", "reason"}], "truncated": true | 
 The carrier needs read and write on tasks (from `worker`), read on `base:Carrier` (to link
 assignees) and read on `base:Registered` (to tell a module's carrier in `checkRule`). Called directly, `escalate` runs in the caller's identity and escalates only what the
 caller may read and write.
+
+## `unlinkRoleSeries` (lifecycle hook)
+
+Since 0.7.0-alpha.11. Runs once per tenant when the module is activated or a new version of it
+arrives, as `tasks:system`, inside the order of the module sync. Up to 0.7.0-alpha.9 a task with a
+`role` could be linked with a series by hand; from 0.7.0-alpha.10 `checkRule` refuses every change
+of such a task. The hook removes these links:
+
+- an `upgrade` from a readable version of 0.7.0-alpha.10 or later ends at once (`{skipped:
+  "current"}`): such links cannot have come up since;
+- otherwise it reads the tasks, 1,000 per section (the kernel commits each section and calls the
+  hook again with `state`), and for each task with a `role` unlinks the ends `series`,
+  `occurrences`, `current` and `currentOf` in an order of its own. The tasks at the other end stay
+  as they are (an occurrence loses its `series`). A section that runs twice finds nothing left;
+- a task whose unlinking the kernel refuses is named in `failed` with its error and left as it is,
+  so that the module sync goes through; the operator guide says how to repair it by hand.
+
+It answers `{unlinked: [{id, ends}], failed: [{id, error}]}` for its section, with `more: true`
+and `state: {after}` while tasks are left. Tasks without a role are not touched, series included.
 
 ## Errors
 

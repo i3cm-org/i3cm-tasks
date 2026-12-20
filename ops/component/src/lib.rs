@@ -104,6 +104,7 @@ impl Guest for Tasks {
             "onSeriesStart" => tasks_logic::on_series_start(&host, &params),
             "onSeriesEnd" => tasks_logic::on_series_end(&host, &params),
             "checkRule" => tasks_logic::check_rule(&host, &params),
+            "unlinkRoleSeries" => tasks_logic::unlink_role_series(&host, &params),
             other => Err(tasks_logic::error_with(
                 "tasks.unknown_operation",
                 404,
