@@ -303,8 +303,10 @@ this order:
 
 For each candidate, the run sets `escalatedAt` and links every `escalateTo` carrier that is not yet
 an assignee to `assignees`. A task without targets is only marked. Emptying `escalatedAt` arms a
-task again. A run is one order and writes up to a cost budget (a task costs its link and the
-placements it would cause); it looks at no more than 2,000 candidates. The rest follows in the next
+task again. A run is one order and writes up to a cost budget of 400; it looks at no more than 2,000 candidates.
+A task costs 1, plus 1 for each target it links. This version places nothing in trays, so neither
+the task's subtasks nor the other tasks of a target count; the version that places tasks in trays
+will add those placements to the cost. The rest follows in the next
 runs.
 
 **Frozen tasks are no candidates:** a frozen overdue task or deadline is neither escalated nor named

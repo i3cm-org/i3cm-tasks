@@ -3,6 +3,15 @@
 Notable changes per version of the `tasks` module, newest first. i3cm is not stable before 1.0;
 read the entry of every version you skip.
 
+## 0.7.0-alpha.2 — views for tasks by role, escalation without tray costs (unreleased)
+
+- New views `open` (every task that is not done, by status) and `roles` (open tasks with a role, by
+  role), and the named filter `open`. Whoever holds a role finds the tasks of that role there; `mine`
+  does not include them yet. The task views show `role`.
+- Escalation no longer counts placements in trays, which this version never makes: a task costs 1
+  plus 1 per target it links. Before, a target with many tasks made every escalation to it costly,
+  and one with about 600 tasks was never escalated to (`oversized`).
+
 ## 0.7.0-alpha.1 — tasks from other modules' processes (2026-12-20)
 
 A pre-release for the modules that attach tasks to their objects. Everything 0.6.0 says about

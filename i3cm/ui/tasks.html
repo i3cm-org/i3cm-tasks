@@ -46,6 +46,23 @@
     <base-action op="tasks/complete" params='{"id": "{id}"}'><span data-label="doneAction">Done</span></base-action>
   </div>
 </template>
+<template data-aspect="open" data-type="tasks:Task">
+  <div class="tasks-task">
+    <div><span data-label="status"></span>: <span data-attr="status"></span></div>
+    <div><span data-label="due"></span>: <span data-attr="due"></span></div>
+    <div><span data-label="subtaskCount"></span>: <span data-attr="subtaskCount"></span></div>
+    <base-action op="tasks/complete" params='{"id": "{id}"}'><span data-label="doneAction">Done</span></base-action>
+  </div>
+</template>
+<template data-aspect="roles" data-type="tasks:Task">
+  <div class="tasks-task">
+    <div><span data-label="role"></span>: <span data-attr="role"></span></div>
+    <div><span data-label="status"></span>: <span data-attr="status"></span></div>
+    <div><span data-label="due"></span>: <span data-attr="due"></span></div>
+    <div><span data-label="subtaskCount"></span>: <span data-attr="subtaskCount"></span></div>
+    <base-action op="tasks/complete" params='{"id": "{id}"}'><span data-label="doneAction">Done</span></base-action>
+  </div>
+</template>
 <template data-aspect="projects" data-type="tasks:Task">
   <div class="tasks-task">
     <div><span data-label="status"></span>: <span data-attr="status"></span></div>

@@ -120,7 +120,7 @@ Details for tenant administrators: [Interim version 0.6.0](docs/tenant-admin/REA
   version places nothing; `tasks:system` is only for the module's own account. Workers also need
   read on `base:Carrier` (for example `base:reader`) to assign.
 - **Views:** `mine`, `due`, `upcoming`, `overdue`, `deadlines`, `deadlineReminders`,
-  `resubmissions`, `followUps`, `projects`, `escalated`, `escalatedToMe`
+  `resubmissions`, `followUps`, `open`, `roles`, `projects`, `escalated`, `escalatedToMe`
   ([ui.md](docs/developer/ui.md#views)).
 - **Calendar:** the page "Calendar" (`#p=tasks`) shows due dates, deadlines, reminders,
   appointments, resubmissions and follow-ups as a month or week

@@ -22,6 +22,8 @@ timestamp), by month `substring(0, 7)`.
 | `deadlineReminders` | `tasks:Deadline` | open deadlines with `reminderAt <= now()` | reminder day |
 | `resubmissions` | `tasks:Task` | open tasks with `deferredTo` | `deferredTo` day |
 | `followUps` | `tasks:Task` | tasks with status `waiting` and `followUpAt` | `followUpAt` day |
+| `open` | `tasks:Task` | every task that is not done | status |
+| `roles` | `tasks:Task` | open tasks with a `role` (attached by other modules) | `role` |
 | `projects` | `tasks:Task` | top-level tasks with subtasks (any status) | status |
 | `escalated` | `tasks:Task` | open tasks with `escalatedAt` | escalation day |
 | `escalatedToMe` | `tasks:Task` | open tasks with `escalateTo = %me` (before and after escalation) | due day |
@@ -29,7 +31,7 @@ timestamp), by month `substring(0, 7)`.
 Every view shows only what the caller may read; the filter narrows, it grants nothing.
 
 **Nodes.** Task views share one node definition (`taskNode`): attributes `subject`, `status`,
-`due`, `deferredTo`, `followUpAt`, `plannedAt`, `waitingFor`, `escalatedAt` and `subtaskCount`
+`due`, `deferredTo`, `followUpAt`, `plannedAt`, `waitingFor`, `escalatedAt`, `role` and `subtaskCount`
 (`subtasks.count()`); sub-nodes `subtasks` as a folder that accepts dropped tasks
 (`dropType: "tasks:Task"`); tabs `subtasks` (columns subject, status, due), `assignees`,
 `concerns` and `escalateTo`. The deadline views use `deadlineNode`: attributes `subject`, `due`,
@@ -41,8 +43,8 @@ Every view shows only what the caller may read; the filter narrows, it grants no
 `i3cm/ui/tasks.html` holds one `<template data-aspect="…" data-type="…">` per view and entry type,
 shown above the tabs of a node. They contain no code:
 
-- task views (`mine`, `due`, `upcoming`, `overdue`, `resubmissions`, `followUps`, `projects`):
-  status, due date, number of subtasks; `escalated` adds the escalation date;
+- task views (`mine`, `due`, `upcoming`, `overdue`, `resubmissions`, `followUps`, `open`, `projects`):
+  status, due date, number of subtasks; `escalated` adds the escalation date, `roles` the role;
 - deadline views (`deadlines`, `deadlineReminders`): due date, direction, reminder date;
 - every snippet ends with `<base-action op="tasks/complete" params='{"id": "{id}"}'>`, the "Done"
   button, which calls [`complete`](operations.md#complete).

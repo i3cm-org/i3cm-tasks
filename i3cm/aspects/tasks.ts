@@ -2,7 +2,7 @@ import { aspect } from "@i3cm/lib";
 
 const taskNode = {
   attributes: { subject: "subject", status: "status", due: "due", deferredTo: "deferredTo",
-    followUpAt: "followUpAt", plannedAt: "plannedAt", waitingFor: "waitingFor", escalatedAt: "escalatedAt",
+    followUpAt: "followUpAt", plannedAt: "plannedAt", waitingFor: "waitingFor", escalatedAt: "escalatedAt", role: "role",
     subtaskCount: "subtasks.count()" },
   subNodes: { subtasks: { path: "subtasks", folder: true, dropType: "tasks:Task" } },
   tabs: {
@@ -64,6 +64,19 @@ export const resubmissions = aspect("resubmissions", {
 /** Follow-ups: waiting tasks with a follow-up date, by that day. */
 export const followUps = aspect("followUps", {
   entry: { type: "tasks:Task", groupBy: ["followUpAt.toString().substring(0, 10)"], where: "followUpAt.exists() and status = 'waiting'" },
+  nodes: { "tasks:Task": taskNode },
+});
+
+/** Open: every task that is not done, by status. */
+export const open = aspect("open", {
+  entry: { type: "tasks:Task", groupBy: ["status"], where: "status != 'done'" },
+  nodes: { "tasks:Task": taskNode },
+});
+
+/** By role: open tasks another module attached to an object of its process, by responsible role.
+ *  Whoever holds the role reads them through the module's profile. */
+export const roles = aspect("roles", {
+  entry: { type: "tasks:Task", groupBy: ["role"], where: "role.exists() and status != 'done'" },
   nodes: { "tasks:Task": taskNode },
 });
 

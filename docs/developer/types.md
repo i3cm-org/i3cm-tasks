@@ -120,12 +120,13 @@ export const carriers: CarrierDef[] = [ { name: "system", profiles: ["system"] }
 
 ### Where the task shows
 
-The views of this module show an attached task like any other: `mine` when the person is among the
-`assignees`, the views by date when `due` or `deferredTo` is set (`followUps` shows only tasks that are
-`waiting`). No view lists tasks
-by role yet; a person who holds the role finds them only when they are also assigned or have a date.
-Set `due` or an assignee, or let the module bring its own view filtered on `role`. A filter by the
-profiles a person holds is planned together with the kernel.
+Since 0.7.0-alpha.2 the views `open` (every task that is not done) and `roles` (open tasks with a
+role, grouped by role) show an attached task to everyone who may read it, so whoever holds the
+role finds it there through the module's profile. Besides, `mine` shows it when the person is among
+the `assignees`, and the views by date when `due` or `deferredTo` is set (`followUps` shows only
+tasks that are `waiting`). `mine` does not yet include the tasks of the roles a person holds; that
+needs a filter by the profiles a person holds, planned together with the kernel. Do not add the
+holders of the role as assignees to make up for it.
 
 ### What `tasks` checks, and what is left to the module
 
@@ -189,6 +190,7 @@ escalated ([operations](operations.md#escalate)).
 
 | Filter | Type | Condition | Used by |
 |---|---|---|---|
+| `@open` (`@tasks:open`) | `tasks:Task` | `status != 'done'` | Lists of tasks that are not done; the view `open` has the same condition |
 | `@seriesRoot` (`@tasks:seriesRoot` in other modules) | `tasks:Task` | `recurrence.exists()` | The filter hooks `onSeriesStart` (enter) and `onSeriesEnd` (leave). Matches occurrences with a stray rule too; the code ignores those |
 
 ## Display texts

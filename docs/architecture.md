@@ -12,7 +12,7 @@ flowchart TB
   subgraph Decl["i3cm/ (read by the kernel)"]
     M["module.ts<br/>profiles, carrier, filter,<br/>operations, hooks, schedule"]
     T["types/tasks.ts<br/>Task, Deadline"]
-    A["aspects/tasks.ts<br/>11 views"]
+    A["aspects/tasks.ts<br/>13 views"]
     I["i18n/de.ftl, en.ftl"]
     U["ui/tasks.html + ui/*.ts<br/>templates, calendar page"]
   end
@@ -37,10 +37,10 @@ flowchart TB
 
 | File | Content |
 |---|---|
-| `module.ts` | Name `tasks`, `requires: ["base"]`, `mandatory: true`, `version: "0.7.0-alpha.1"`; the rooms `tasks` and `tasks-trays`; the module colour (`color`, starting at entry 1 of the colour set the modules share; declared for the kernel to come, the current kernel ignores it); five profiles; the carrier `system`; the named filter `seriesRoot`; eight operations (`onDone` for hooks only), five hooks, one schedule |
+| `module.ts` | Name `tasks`, `requires: ["base"]`, `mandatory: true`, `version: "0.7.0-alpha.2"`; the rooms `tasks` and `tasks-trays`; the module colour (`color`, starting at entry 1 of the colour set the modules share; declared for the kernel to come, the current kernel ignores it); five profiles; the carrier `system`; the named filters `seriesRoot` and `open`; eight operations (`onDone` for hooks only), five hooks, one schedule |
 | `types/tasks.ts` | `tasks:Task` and the facet `tasks:Deadline` ([types](developer/types.md)) |
 | `index.ts` | Re-exports the types, so other modules import them from `@i3cm/tasks` |
-| `aspects/tasks.ts` | Eleven views ([ui](developer/ui.md#views)) |
+| `aspects/tasks.ts` | Thirteen views ([ui](developer/ui.md#views)) |
 | `i18n/{de,en}.ftl` | Display texts of types, enum values, view labels and the calendar |
 | `ui/tasks.html` | Snippet templates per view and type, and the page `tasks` (calendar) |
 | `ui/tasks.ts`, `calendar.ts`, `calendar-model.ts` | Browser code: the component `<tasks-calendar>` |
@@ -162,7 +162,8 @@ Kernel 0.12 refuses rights with conditions and introduces rooms with placements.
   the identity may read but not write leaves it pending. The module reads nothing on its own account
   for this. The gaps of this rule are listed under
   [the room of the next occurrence](developer/operations.md#the-room-of-the-next-occurrence).
-- Escalation counts a cost budget per run, looks at no more than 2,000 candidates and reports what it
+- Escalation counts a cost budget per run (1 per task and 1 per target it links; placements in trays
+  count only once the module places tasks there), looks at no more than 2,000 candidates and reports what it
   skipped (`skipped`) or left for later (`truncated`). Its filters leave frozen tasks out
   (`_frozen = false`), so they are neither escalated nor named.
 - A series ends, and says so (`"frozen": true`), when its template or the parent task of its current

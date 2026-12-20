@@ -5,7 +5,7 @@ a mandatory module: it ships with the i3cm base, is active in every tenant from 
 other modules may depend on it (`import { Task } from "@i3cm/tasks"`).
 
 In one paragraph: one type `tasks:Task` serves for to-dos and tasks alike, with assignees, status,
-dates and subtasks; a weighted deadline is the facet `tasks:Deadline` on the same object; eleven
+dates and subtasks; a weighted deadline is the facet `tasks:Deadline` on the same object; thirteen
 views list tasks by what matters now (mine, due, overdue, deadline book, resubmissions, ...); a
 calendar page shows all dates; tasks with a recurrence rule produce their next occurrence when the
 current one is done; overdue tasks are escalated every hour. The module's code is a WebAssembly
@@ -30,8 +30,8 @@ The kernel's documentation explains the concepts these pages build on:
 ## State
 
 These pages describe module version 0.6.0, an interim version for the kernel 0.12 (released
-2026-12-16), and the pre-release 0.7.0-alpha.1, which adds tasks that other modules attach to their
-objects ([Tasks from other modules](developer/types.md#tasks-from-other-modules)). 0.6.0's profiles carry no conditions, which
+2026-12-16), and the pre-releases 0.7.0-alpha.1 and 0.7.0-alpha.2, which add tasks that other modules attach to
+their objects ([Tasks from other modules](developer/types.md#tasks-from-other-modules)). 0.6.0's profiles carry no conditions, which
 the kernel 0.12 refuses, but it does not yet place tasks in rooms per assignee: assigning a task
 gives no access in this version
 ([tenant-admin](tenant-admin/README.md#interim-version-060),
