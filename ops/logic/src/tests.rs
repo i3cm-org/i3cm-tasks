@@ -5453,6 +5453,40 @@ fn linking_a_task_with_a_role_under_a_parent_is_refused_from_either_end() {
         "tasks.role_not_allowed"
     );
     assert!(child.contains("\"with\":\"parent\""));
-    // from the parent's end the subtask is not its business: the parent has no role
+    // from the parent's end only a role on the parent counts, and this parent has none
     assert!(check_rule(&c, &link("mine", "subtasks", "channel")).is_ok());
+}
+
+#[test]
+fn another_modules_object_cannot_be_hung_under_a_task_by_a_link() {
+    let k = Kernel::with(vec![
+        attached(
+            "record",
+            "dms:Record",
+            json!({ "subject": "s", "status": "open" }),
+            json!({ "parent": ["mine"], "assignees": ["p1"] }),
+        ),
+        {
+            let mut t = task_view("plain", json!({ "subject": "p", "status": "open" }));
+            t["references"] = json!({ "parent": ["mine"] });
+            t
+        },
+        task_view("mine", json!({ "subject": "m", "status": "open" })),
+        other("p1"),
+    ]);
+    let c = k.who("caller");
+    let link = |id: &str| {
+        json!({ "phase": "commit", "on": "link", "type": TASK, "id": id, "end": "parent", "other": "mine",
+            "triggers": [{ "op": { "op": "link", "reference": "tasks:Task.parent", "from": id, "to": "mine" } }] })
+    };
+    let e = check_rule(&c, &link("record")).unwrap_err();
+    assert_eq!(
+        err_id(Err::<Value, String>(e.clone())),
+        "tasks.part_not_allowed"
+    );
+    assert!(e.contains("\"type\":\"dms:Record\""));
+    assert!(check_rule(&c, &link("plain")).is_ok());
+    // an object of an earlier version is not stuck on its updates
+    let update = json!({ "id": "record", "triggers": [{ "op": { "op": "update", "id": "record", "types": { TASK: { "status": "done" } } } }] });
+    assert!(check_rule(&c, &update).is_ok());
 }

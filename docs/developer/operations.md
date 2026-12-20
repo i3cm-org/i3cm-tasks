@@ -100,6 +100,11 @@ under a parent (since 0.7.0-alpha.5; for the task at each end of the link), on t
 - the task has a `role` and a `recurrence`, a `parent` or subtasks, or its parent task (when the
   identity may read it) has a `role`: `tasks.role_not_allowed` (`params`: `id`, `with`:
   `recurrence`, `parent` or `subtasks`; `with: "parent"` and `parent` when the parent has the role);
+- the order creates, attaches or links the task under a parent, and the object carries a type of
+  another module (as far as the identity's view of it shows): `tasks.part_not_allowed` (`params`:
+  `id`, `type`, `parent`; since 0.7.0-alpha.5). Through `parent` the object would become a part of
+  the parent's whole and be read and deleted with it. Orders that only update such an object are
+  not held to it;
 - `tasks:Task` was attached to an existing object with neither a `role` nor an assignee:
   `tasks.no_responsible` (`params`: `id`). Objects created together with the task are not checked
   for this. The attach is looked for among all events of the order (`triggers`).
@@ -356,6 +361,7 @@ caller may read and write.
 | `tasks.due_and_due_date` | 422 | an order wrote `due` or `dueDate`, and the task carries both; clear one in the same order (`params`: `id`) |
 | `tasks.role_invalid` | 422 | `role` is not a profile name of a module whose type the object carries (`params`: `id`, `role`) |
 | `tasks.role_not_allowed` | 422 | a task with a `role` has a rule, a parent or subtasks, or a subtask is hung under it (`params`: `id`, `with`; `parent` in the second case) |
+| `tasks.part_not_allowed` | 422 | the task part of another module's object was hung under a task (`params`: `id`, `type`, `parent`) |
 | `tasks.no_responsible` | 422 | `tasks:Task` attached to an existing object without `role` and without assignees (`params`: `id`) |
 | `tasks.parent_not_writable` | 422 | the next occurrence cannot be hung under the parent task, which the identity may read but not write (internal: `complete`, `onDone`, `adoptSeries` and `advance` turn it into `pending` with `reason: "parent_not_writable"`; `params`: `parent`) |
 | `tasks.series_needs_create` | 422 | starting or adopting a series without the right to create a task beside the template (`params`: `series`) |

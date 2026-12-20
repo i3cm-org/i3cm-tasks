@@ -181,7 +181,9 @@ Conventions the module keeps, not enforced:
   either detaches the task or sets it back to `open` with a new message.
 - A role cleared or an assignee unlinked later is not checked again. A `parent` linked later is
   (since 0.7.0-alpha.5): `checkRule` also runs when either end of `parent` is linked, so a task
-  with a role cannot be hung under a task, nor get subtasks, by any module or person.
+  with a role cannot be hung under a task, nor get subtasks, by any module or person; nor can the
+  task part of any object that carries another module's type be hung under a task
+  (`tasks.part_not_allowed`).
 - A frozen object cannot get a type: attach the task to the object in which the module keeps the
   state of its processing instead.
 

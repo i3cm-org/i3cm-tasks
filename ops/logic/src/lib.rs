@@ -1124,6 +1124,21 @@ pub fn check_rule(host: &dyn Host, params: &Value) -> Result<Value, String> {
             ));
         }
     }
+    // the task part of another module's object hung under a task would make that object a part of
+    // the task's whole (rights over the whole); refused when an order creates, attaches or links
+    // it, so that objects of earlier versions are not stuck on every update
+    if role.is_none()
+        && !events(params).all(|op| op["op"] == "update")
+        && let (Some(parent), Some(foreign)) = (first_end(&view, "parent"), foreign_type(&view))
+    {
+        return Err(error_with(
+            "tasks.part_not_allowed",
+            422,
+            "the task of another module's object cannot be hung under a task",
+            "Create a task of its own under the parent and refer to the object with concerns.",
+            json!({ "id": id, "type": foreign, "parent": parent }),
+        ));
+    }
     if events(params).any(|op| op["op"] == "attach")
         && role.is_none()
         && end_of(host, &view, id, "assignees")?.is_empty()
@@ -1149,6 +1164,28 @@ fn events(params: &Value) -> impl Iterator<Item = &Value> {
         .flatten()
         .map(|t| &t["op"])
         .chain(single)
+}
+
+/// Whether the order writes `due` or `dueDate` on the task (also `null`): only then is it held to
+/// carry not both.
+/// A type of another module the object carries, as far as the view shows it (`types`, else the
+/// readable `parts`).
+fn foreign_type(view: &Value) -> Option<String> {
+    let listed = view["types"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .map(|t| &t["type"]);
+    let parts = view["parts"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .map(|p| &p["type"]);
+    listed
+        .chain(parts)
+        .filter_map(Value::as_str)
+        .find(|t| !t.starts_with("tasks:"))
+        .map(String::from)
 }
 
 /// Whether the order writes `due` or `dueDate` on the task (also `null`): only then is it held to

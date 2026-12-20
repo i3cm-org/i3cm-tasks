@@ -56,6 +56,7 @@ export const hooks: HookDef[] = [
   { type: "tasks:Task", on: "create", phase: "commit", op: "checkRule" },
   { type: "tasks:Task", on: "update", phase: "commit", op: "checkRule" },
   { type: "tasks:Task", on: "link", end: "parent", phase: "commit", op: "checkRule" },
+  /** From the parent's end: catches a parent that carries a role. */
   { type: "tasks:Task", on: "link", end: "subtasks", phase: "commit", op: "checkRule" },
   { filter: "@seriesRoot", on: "enter", op: "onSeriesStart" },
   { filter: "@seriesRoot", on: "leave", op: "onSeriesEnd" },
