@@ -6,6 +6,9 @@ read the entry of every version you skip.
 ## 0.7.0-alpha.9 — waitingFor follows the status (2026-12-20)
 
 - `waitingFor` is cleared once a task is no longer `waiting` (`onDone`).
+- From kernel 0.12.9 a drone account of a module's form (`base:Registered` key
+  `<module>:drone:<form>`) writes that module's role like its carrier; nothing changes in the code,
+  a test holds it. A drone does not close a task with a role either.
 - Attaching again also clears `description` when the attach does not write it; the kernel accepts
   `null` for a text attribute. References never come back: the kernel refuses to detach a type whose
   ends are still linked.

@@ -103,7 +103,8 @@ under a parent (since 0.7.0-alpha.5; for the task at each end of the link), on t
   the order does not run as the carrier of that module, or sets a role of another module:
   `tasks.role_reserved` (422, `params`: `id`; since 0.7.0-alpha.6). Whoever holds the role works on
   the task (status, notes) but does not hand it on; the module does. The carrier is recognised by
-  `base:Registered` on the order's account (`<module>:<name>`), which `checkRule` reads as the
+  `base:Registered` on the order's account (`<module>:<name>`; from kernel 0.12.9 also a drone
+  account of the module's form, `<module>:drone:<form>`, which counts like the carrier), which `checkRule` reads as the
   carrier of `tasks` (a carrier does not see that part on its own account); an account that cannot
   be read counts as no carrier. Any write of `role` counts, also of the value it has: clients that send
   whole parts leave `role` out unless they change it. A tenant administrator cannot change the role

@@ -5971,3 +5971,46 @@ fn waiting_for_is_cleared_once_the_task_waits_no_more() {
         false
     );
 }
+
+#[test]
+fn a_drone_of_the_module_writes_its_role_like_the_carrier() {
+    // from kernel 0.12.9 a drone account of a module's form carries `<module>:drone:<form>`
+    let drone = json!({ "id": "backup-drone", "parts": [{ "type": "base:Registered",
+        "attributes": { "key": "backup:drone:runner" } }], "references": {}, "_version": 1 });
+    let k = Kernel::with(vec![
+        attached(
+            "run",
+            "backup:Run",
+            json!({ "subject": "s", "status": "open", "role": "backup:operator" }),
+            json!({}),
+        ),
+        drone,
+        carrier("dms-carrier", "dms"),
+    ]);
+    let role = after(
+        "run",
+        json!({ "op": "update", "id": "run", "types": { TASK: { "role": "backup:operator" } } }),
+    );
+    assert!(check_rule(&k.handle("backup-drone", declared("checkRule")), &role).is_ok());
+    assert_eq!(
+        err_id(check_rule(
+            &k.handle("dms-carrier", declared("checkRule")),
+            &role
+        )),
+        "tasks.role_reserved"
+    );
+    // a drone does not close the task either
+    let done = after(
+        "run",
+        json!({ "op": "update", "id": "run", "types": { TASK: { "status": "done" } } }),
+    );
+    k.objects.borrow_mut().get_mut("run").unwrap()["parts"][1]["attributes"]["status"] =
+        json!("done");
+    assert_eq!(
+        err_id(check_rule(
+            &k.handle("backup-drone", declared("checkRule")),
+            &done
+        )),
+        "tasks.status_reserved"
+    );
+}
