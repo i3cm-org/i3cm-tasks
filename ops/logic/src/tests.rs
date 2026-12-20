@@ -195,6 +195,12 @@ fn task_view(id: &str, attrs: Value) -> Value {
     json!({ "id": id, "room": "r1", "parts": [{ "type": TASK, "attributes": attrs }], "references": {}, "_version": 1 })
 }
 
+/// The account of a module's carrier: it carries `base:Registered` with the key `<module>:system`.
+fn carrier(id: &str, module: &str) -> Value {
+    json!({ "id": id, "parts": [{ "type": "base:Registered", "attributes": { "key": format!("{module}:system") } }],
+        "references": {}, "_version": 1 })
+}
+
 fn other(id: &str) -> Value {
     json!({ "id": id, "parts": [], "references": {}, "_version": 1 })
 }
@@ -5112,7 +5118,10 @@ fn a_role_must_name_a_profile_of_a_module_the_object_carries() {
             json!({ "subject": "s", "status": "open", "role": "mail:processOwner" }),
         ),
     ]);
-    let c = k.who("caller");
+    k.objects
+        .borrow_mut()
+        .insert("mail-carrier".into(), carrier("mail-carrier", "mail"));
+    let c = k.who("mail-carrier");
     let role_of = |id: &str| {
         k.objects.borrow()[id]["parts"]
             .as_array()
@@ -5589,7 +5598,10 @@ fn after_an_operation_only_what_it_wrote_is_checked_the_end_state_at_commit() {
             json!({}),
         ),
     ]);
-    let c = k.who("caller");
+    k.objects
+        .borrow_mut()
+        .insert("mail-carrier".into(), carrier("mail-carrier", "mail"));
+    let c = k.who("mail-carrier");
     let role = json!({ "op": "update", "id": "series", "types": { TASK: { "role": "mail:processOwner" } } });
     // a later operation of the order may still clear the rule: not refused after the first one
     assert!(check_rule(&c, &after("series", role)).is_ok());
@@ -5620,4 +5632,80 @@ fn another_modules_object_linked_under_a_task_is_refused_after_the_link() {
     assert_eq!(err_id(check_rule(&c, &link)), "tasks.part_not_allowed");
     // the commit call of kernel 0.12.8 does not know it was a link: nothing to hold it to
     assert!(check_rule(&c, &commit_without_op("record", "link")).is_ok());
+}
+
+#[test]
+fn only_the_carrier_of_the_objects_module_writes_its_role() {
+    let k = Kernel::with(vec![
+        attached(
+            "chan",
+            "dms:Channel",
+            json!({ "subject": "s", "status": "open", "role": "dms:stockResponsible" }),
+            json!({}),
+        ),
+        task_view("plain", json!({ "subject": "s", "status": "open" })),
+        carrier("dms-carrier", "dms"),
+        carrier("mail-carrier", "mail"),
+    ]);
+    let writes = |values: Value| {
+        after(
+            "chan",
+            json!({ "op": "update", "id": "chan", "types": { TASK: values } }),
+        )
+    };
+    let role = writes(json!({ "role": "dms:stockResponsible" }));
+    // the holder of the role hands the task on within the same module: refused
+    assert_eq!(
+        err_id(check_rule(&k.who("caller"), &role)),
+        "tasks.role_reserved"
+    );
+    assert_eq!(
+        err_id(check_rule(&k.who("mail-carrier"), &role)),
+        "tasks.role_reserved"
+    );
+    assert!(check_rule(&k.who("dms-carrier"), &role).is_ok());
+    // clearing the role is the module's, too
+    let cleared = writes(json!({ "role": null }));
+    {
+        let mut o = k.objects.borrow_mut();
+        let parts = o.get_mut("chan").unwrap()["parts"].as_array_mut().unwrap();
+        parts[1]["attributes"]
+            .as_object_mut()
+            .unwrap()
+            .remove("role");
+    }
+    assert_eq!(
+        err_id(check_rule(&k.who("caller"), &cleared)),
+        "tasks.role_reserved"
+    );
+    assert!(check_rule(&k.who("dms-carrier"), &cleared).is_ok());
+    // work on the task without the role stays open to the holder
+    assert!(check_rule(&k.who("caller"), &writes(json!({ "status": "done" }))).is_ok());
+}
+
+#[test]
+fn the_modules_own_writes_pass_after_the_operation() {
+    let k = Kernel::with(vec![
+        task_view(
+            "legacy",
+            json!({ "status": "open", "dueDate": "2026-12-24", "due": "2026-12-24T09:00:00Z" }),
+        ),
+        task_view("next", json!({ "status": "open", "dueDate": "2026-12-31" })),
+    ]);
+    let c = k.who("caller");
+    // completing or escalating a task of an earlier version that carries both dates
+    let done = after(
+        "legacy",
+        json!({ "op": "update", "id": "legacy", "types": { TASK: { "status": "done", "doneAt": "2026-12-20T10:00:00Z" } } }),
+    );
+    assert!(check_rule(&c, &done).is_ok());
+    let escalated = after(
+        "legacy",
+        json!({ "op": "update", "id": "legacy", "types": { TASK: { "escalatedAt": "2026-12-20T10:00:00Z" } } }),
+    );
+    assert!(check_rule(&c, &escalated).is_ok());
+    // a successor due on a day
+    let created = json!({ "phase": "after", "on": "create", "type": TASK, "id": "next",
+        "op": { "op": "create", "ref": "next", "types": { TASK: { "status": "open", "dueDate": "2026-12-31" } } } });
+    assert!(check_rule(&c, &created).is_ok());
 }

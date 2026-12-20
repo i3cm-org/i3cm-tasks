@@ -50,9 +50,9 @@ export const operations: OperationDef[] = [
   { name: "onSeriesStart" }, { name: "onSeriesEnd" }, { name: "checkRule" }, { name: "escalate" },
 ];
 /** `checkRule` runs once at the end of every order that creates, updates or attaches a task, or
- *  links a task under a parent (either end of `parent`), on the end state. It also runs after each
- *  such operation for the checks that depend on what was written (kernels before 0.12.9 give
- *  commit hooks no operation). */
+ *  links a task under a parent (at commit for both ends, `parent` and `subtasks`), on the end
+ *  state. It also runs after each create, update and link at `parent` for the checks that depend
+ *  on what was written (kernels before 0.12.9 give commit hooks no operation). */
 export const hooks: HookDef[] = [
   { type: "tasks:Task", on: "update", phase: "after", op: "onDone" },
   { type: "tasks:Task", on: "create", phase: "after", op: "checkRule" },

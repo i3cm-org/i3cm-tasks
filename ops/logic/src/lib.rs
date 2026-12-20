@@ -1112,6 +1112,9 @@ pub fn check_rule(host: &dyn Host, params: &Value) -> Result<Value, String> {
     if let Some(role) = role {
         check_role_module(&view, id, role, writes_role(params))?;
     }
+    if writes_role(params) {
+        check_role_writer(host, &view, id, role)?;
+    }
     if commit {
         check_end_state(host, params, &view, id, task, role)?;
     }
@@ -1258,13 +1261,9 @@ fn role_namespace(role: &str) -> Option<&str> {
     (ns_ok && name_ok).then_some(ns)
 }
 
-/// A task with a responsible role belongs to a process of another module: the role is a profile
-/// name; when the order writes it (`written`), of a module whose type the object carries. The task
-/// is neither a series nor a subtask, nor the whole of subtasks. A series would not carry the
-/// module's type on, and `parent` is `@partOf`: the module's object would become part of another
-/// task, or other tasks part of it.
 /// A role must be a profile name `<ns>:<name>`; when the operation writes it, of a module whose type
-/// the object carries.
+/// the object carries. The module's type must be on the object by then: attach it before or
+/// together with the role.
 fn check_role_module(view: &Value, id: &str, role: &str, written: bool) -> Result<(), String> {
     let carried = view["parts"]
         .as_array()
@@ -1285,7 +1284,72 @@ fn check_role_module(view: &Value, id: &str, role: &str, written: bool) -> Resul
     Ok(())
 }
 
-/// A task with a role is no series, no subtask and no parent of subtasks.
+/// The role of another module's object is that module's to set: only its carrier writes `role`
+/// (also `null`), and a set role must be of the carrier's own module. Whoever holds the role may
+/// work on the task (status, notes) but not hand it on by changing the role.
+fn check_role_writer(
+    host: &dyn Host,
+    view: &Value,
+    id: &str,
+    role: Option<&str>,
+) -> Result<(), String> {
+    let owners: Vec<&str> = foreign_namespaces(view);
+    if owners.is_empty() {
+        return Ok(());
+    }
+    let writer = carrier_module(host);
+    let allowed = match (writer.as_deref(), role) {
+        (Some(w), Some(r)) => role_namespace(r) == Some(w) && owners.contains(&w),
+        (Some(w), None) => owners.contains(&w),
+        (None, _) => false,
+    };
+    if allowed {
+        return Ok(());
+    }
+    Err(error_with(
+        "tasks.role_reserved",
+        403,
+        "the role of another module's object is set only by that module",
+        "Work on the task (status, notes) and leave the role to the module; it hands the task on.",
+        json!({ "id": id }),
+    ))
+}
+
+/// The namespaces of the types of other modules the object carries (not `tasks` nor `base`).
+fn foreign_namespaces(view: &Value) -> Vec<&str> {
+    let listed = view["types"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .map(|t| &t["type"]);
+    let parts = view["parts"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .map(|p| &p["type"]);
+    let mut out: Vec<&str> = listed
+        .chain(parts)
+        .filter_map(Value::as_str)
+        .filter_map(|t| t.split_once(':').map(|(ns, _)| ns))
+        .filter(|ns| *ns != "tasks" && *ns != "base")
+        .collect();
+    out.sort_unstable();
+    out.dedup();
+    out
+}
+
+/// The module whose carrier the order runs as: the account carries `base:Registered` with the key
+/// `<module>:<name>`. `None` for anyone else, or when the account cannot be read.
+fn carrier_module(host: &dyn Host) -> Option<String> {
+    let account = host.get(&host.me()).ok()?;
+    let key = part(&account, "base:Registered").and_then(|r| text(r, "key").map(String::from))?;
+    key.split_once(':').map(|(ns, _)| ns.to_string())
+}
+
+/// A task with a responsible role belongs to a process of another module. It is neither a series
+/// nor a subtask, nor the whole of subtasks: a series would not carry the module's type on, and
+/// `parent` is `@partOf`: the module's object would become part of another task, or other tasks
+/// part of it.
 fn check_role(
     host: &dyn Host,
     view: &Value,

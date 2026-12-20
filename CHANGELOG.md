@@ -13,6 +13,11 @@ read the entry of every version you skip.
 - `due` and `dueDate` must be settled in the operation that writes one of them (`due: null` or
   `dueDate: null` in the same update).
 - `tasks.no_responsible` (attach without role or assignee) is only enforced from kernel 0.12.9 on.
+- New refusal `tasks.role_reserved` (403): on an object that carries another module's type, only
+  that module's carrier writes `role` (also `null`), and only a role of its own module. The holder
+  of a role may work on the task but no longer hand it on by changing the role.
+- A role is checked against the object's types right after the operation that writes it: attach
+  the module's type before or together with the role.
 - Upgrade: tasks created on alpha.4 or alpha.5 may carry both dates; find them with
   `due.exists() and dueDate.exists()` and clear one (`due: null` for a task due on a day).
 
