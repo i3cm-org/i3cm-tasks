@@ -142,3 +142,11 @@ test("rooms, colour and version", () => {
   assert.ok(cargo, "ops/Cargo.toml has a workspace version");
   assert.equal(version[1], cargo[1], "module.ts and ops/Cargo.toml name the same version");
 });
+
+test("checkRule runs before a detach of tasks:Task (the kernel runs the delete hooks for it)", () => {
+  const hooks = block(moduleTs, "hooks");
+  assert.match(
+    hooks,
+    /\{\s*type:\s*"tasks:Task",\s*on:\s*"delete",\s*phase:\s*"before",\s*op:\s*"checkRule"\s*\}/,
+  );
+});

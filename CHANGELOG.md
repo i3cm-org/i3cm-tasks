@@ -3,6 +3,19 @@
 Notable changes per version of the `tasks` module, newest first. i3cm is not stable before 1.0;
 read the entry of every version you skip.
 
+## 0.7.0-alpha.12 — the task of another module's object is that module's (2026-12-20)
+
+- `checkRule` refuses attaching `tasks:Task` to an object that carries another module's type
+  (neither `tasks` nor `base`), and detaching it there (new `before` hook on `delete`), unless the
+  order's identity may write the whole object (every type it carries; a module's operation in its
+  user's identity, for instance) or the order runs as the carrier of one of those modules (from
+  kernel 0.12.9 also a drone of one): `tasks.part_reserved` (422, `params`: `id`, `modules`). Before, a holder of `tasks:worker` could
+  put a task on a module's object before the module did, or take the module's task away. Deleting
+  the whole object is not affected. A task of one's own about such an object is a task object of
+  its own that refers to it with `concerns`.
+- **Upgrade note:** a task part attached by someone else before stays; the carrier of one of the
+  object's modules can detach it.
+
 ## 0.7.0-alpha.11 — the upgrade repairs tasks with a role linked into a series (2026-12-20)
 
 - New lifecycle hook `unlinkRoleSeries` (`activate`, `upgrade`, as `tasks:system`): removes the
