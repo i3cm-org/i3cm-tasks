@@ -5,10 +5,12 @@ read the entry of every version you skip.
 
 ## 0.7.0-alpha.10 — a task with a role is no part of a series (2026-12-20)
 
-- `checkRule` also runs at commit when a task is linked into a series (ends `series` and
-  `occurrences`) and refuses it for a task with a `role`: `tasks.role_not_allowed` with
-  `with: "series"` or `"occurrences"`. Before, only a rule, a parent or subtasks were refused, and
-  another task could be linked to an attached task as its occurrence by hand.
+- `checkRule` also runs at commit when a task is linked into a series (ends `series`,
+  `occurrences`, `current` and `currentOf`) and refuses it for a task with a `role`:
+  `tasks.role_not_allowed` with `with` naming the end. Before, only a rule, a parent or subtasks were refused, and
+  another task could be linked to an attached task as its occurrence by hand. A task with a role
+  that is already linked this way is refused on every update until the link is removed, as with
+  `parent` and subtasks.
 
 ## 0.7.0-alpha.9 — waitingFor follows the status (2026-12-20)
 

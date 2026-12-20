@@ -1449,11 +1449,10 @@ fn check_role(
         return refuse("subtasks");
     }
     // a series is the rule together with its occurrences: linked by hand, it is refused too
-    if !end_of(host, view, id, "series")?.is_empty() {
-        return refuse("series");
-    }
-    if !end_of(host, view, id, "occurrences")?.is_empty() {
-        return refuse("occurrences");
+    for end in ["series", "occurrences", "current", "currentOf"] {
+        if !end_of(host, view, id, end)?.is_empty() {
+            return refuse(end);
+        }
     }
     Ok(())
 }

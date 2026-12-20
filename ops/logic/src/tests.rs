@@ -6058,4 +6058,11 @@ fn a_task_with_a_role_is_no_part_of_a_series() {
     // the role task as the occurrence
     let e = check_rule(&c, &link("occ", "series", "tpl", "occ", "tpl")).unwrap_err();
     assert!(e.contains("\"with\":\"series\""));
+    // the pointer to the current occurrence counts as well, at both ends
+    k.objects.borrow_mut().get_mut("run").unwrap()["references"] = json!({ "current": ["plain"] });
+    let e = check_rule(&c, &link("run", "current", "plain", "run", "plain")).unwrap_err();
+    assert!(e.contains("\"with\":\"current\""));
+    k.objects.borrow_mut().get_mut("occ").unwrap()["references"] = json!({ "currentOf": ["tpl"] });
+    let e = check_rule(&c, &link("occ", "currentOf", "tpl", "tpl", "occ")).unwrap_err();
+    assert!(e.contains("\"with\":\"currentOf\""));
 }

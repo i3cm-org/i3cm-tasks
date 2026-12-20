@@ -37,7 +37,7 @@ flowchart TB
 
 | File | Content |
 |---|---|
-| `module.ts` | Name `tasks`, `requires: ["base"]`, `mandatory: true`, `version: "0.7.0-alpha.10"`; the rooms `tasks` and `tasks-trays`; the module colour (`color`, starting at entry 1 of the colour set the modules share; declared for the kernel to come, the current kernel ignores it); five profiles; the carrier `system`; the named filters `seriesRoot` and `open`; eight operations (`onDone` for hooks only), twelve hooks, one schedule |
+| `module.ts` | Name `tasks`, `requires: ["base"]`, `mandatory: true`, `version: "0.7.0-alpha.10"`; the rooms `tasks` and `tasks-trays`; the module colour (`color`, starting at entry 1 of the colour set the modules share; declared for the kernel to come, the current kernel ignores it); five profiles; the carrier `system`; the named filters `seriesRoot` and `open`; eight operations (`onDone` for hooks only), fourteen hooks, one schedule |
 | `types/tasks.ts` | `tasks:Task` and the facet `tasks:Deadline` ([types](developer/types.md)) |
 | `index.ts` | Re-exports the types, so other modules import them from `@i3cm/tasks` |
 | `aspects/tasks.ts` | Thirteen views ([ui](developer/ui.md#views)) |
@@ -63,7 +63,7 @@ operations declared today use none of them, nor `content`, `text` or uploads.
 | Mechanism | Declared in `module.ts` | What it does |
 |---|---|---|
 | Operations | `complete`, `adoptSeries` (for callers); `advance` (for the series generators); `escalate` (for the schedule); `onDone` and `checkRule` (`hookOnly`; `checkRule` reads the order's account as the carrier), `onSeriesStart`, `onSeriesEnd` (for the hooks) | Run in the caller's identity as one order: `POST /v1/modules/tasks/ops/{op}`; `onDone` and `checkRule` only through their hooks |
-| Hooks | `onDone` after every update of a task; `checkRule` at commit of every create, update and `parent` link of a task, and after each such operation for the checks on what it wrote; `onSeriesStart` / `onSeriesEnd` when a task enters or leaves `@seriesRoot` | Run in the identity of the order that triggered them |
+| Hooks | `onDone` after every update of a task; `checkRule` at commit of every create and update of a task and of every link at the ends `parent`, `subtasks`, `series`, `occurrences`, `current` and `currentOf`, and after each create, update and `parent` link for the checks on what it wrote; `onSeriesStart` / `onSeriesEnd` when a task enters or leaves `@seriesRoot` | Run in the identity of the order that triggered them |
 | Schedule | `escalate`, `FREQ=HOURLY` | Runs per tenant as the module's carrier `tasks:system` |
 | Generators | none declared; created at run time by `onSeriesStart` and `adoptSeries`, one per series, named `series:<template id>` | Run `advance` hourly in the identity of the series owner |
 | Named filter | `seriesRoot`: `recurrence.exists()` on `tasks:Task` | Drives the filter hooks |

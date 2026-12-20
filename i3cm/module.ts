@@ -54,7 +54,7 @@ export const operations: OperationDef[] = [
 ];
 /** `checkRule` runs once at the end of every order that creates, updates or attaches a task, or
  *  links a task under a parent or into a series (at commit for both ends, `parent` and `subtasks`,
- *  `series` and `occurrences`), on the end
+ *  `series` and `occurrences`, `current` and `currentOf`), on the end
  *  state. It also runs after each create, update and link at `parent` for the checks that depend
  *  on what was written (kernels before 0.12.9 give commit hooks no operation). */
 export const hooks: HookDef[] = [
@@ -70,6 +70,8 @@ export const hooks: HookDef[] = [
   /** Both ends of a series: a task with a role is neither an occurrence nor a template. */
   { type: "tasks:Task", on: "link", end: "series", phase: "commit", op: "checkRule" },
   { type: "tasks:Task", on: "link", end: "occurrences", phase: "commit", op: "checkRule" },
+  { type: "tasks:Task", on: "link", end: "current", phase: "commit", op: "checkRule" },
+  { type: "tasks:Task", on: "link", end: "currentOf", phase: "commit", op: "checkRule" },
   { filter: "@seriesRoot", on: "enter", op: "onSeriesStart" },
   { filter: "@seriesRoot", on: "leave", op: "onSeriesEnd" },
 ];
