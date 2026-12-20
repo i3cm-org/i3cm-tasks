@@ -109,7 +109,8 @@ sets `status` to `done` or `cancelled`. `complete` writes `status` and `doneAt` 
 otherwise the after hook `onDone` adds `doneAt`. Opening a closed task again clears `doneAt` (also
 `onDone`). Both paths then look at the series the task belongs to.
 
-**Due on a day.** A task carries `due` (a time) or `dueDate` (a day), never both (`checkRule`).
+**Due on a day.** A task carries `due` (a time) or `dueDate` (a day), never both (`checkRule`, for orders that write
+one of them).
 Views, the calendar and escalation read both: a task due on a day is overdue from the next day on
 and shown without a time; the views by due day group it under "—" until the kernel can group by
 either of two attributes.

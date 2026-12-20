@@ -1151,10 +1151,8 @@ fn events(params: &Value) -> impl Iterator<Item = &Value> {
         .chain(single)
 }
 
-/// Whether the order writes `role` on the task: creating or attaching it with a role, or an update
-/// that names it. Only then is the role checked against the object's types, which the writer of
-/// the role reads; an assignee who reads only the task part and changes its status is not held to
-/// types they cannot see.
+/// Whether the order writes `due` or `dueDate` on the task (also `null`): only then is it held to
+/// carry not both.
 fn writes_due(params: &Value) -> bool {
     events(params).any(|op| {
         let t = &op["types"][TASK];
@@ -1162,6 +1160,10 @@ fn writes_due(params: &Value) -> bool {
     })
 }
 
+/// Whether the order writes `role` on the task: creating or attaching it with a role, or an update
+/// that names it. Only then is the role checked against the object's types, which the writer of
+/// the role reads; an assignee who reads only the task part and changes its status is not held to
+/// types they cannot see.
 fn writes_role(params: &Value) -> bool {
     events(params).any(|op| op["types"][TASK].get("role").is_some())
 }

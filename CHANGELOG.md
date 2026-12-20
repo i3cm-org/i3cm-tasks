@@ -7,7 +7,7 @@ read the entry of every version you skip.
 
 - Tasks due on a day carry only `dueDate`; `due` is no longer kept at noon UTC as a mirror, and the
   hook `onDue` is gone. A task carries `due` or `dueDate`, never both: `checkRule` refuses a task
-  with both (422 `tasks.due_and_due_date`); to change the kind, clear the old attribute in the same
+  with both when an order writes `due` or `dueDate` (422 `tasks.due_and_due_date`); to change the kind, clear the old attribute in the same
   order. Filters of views and escalation read both; the calendar reads `dueDate` as a source of its
   own (and no longer reads dates beyond the shown range). The views by due day (`due`, `upcoming`,
   `overdue`, `escalatedToMe`) and the deadline book group tasks due on a day under "—" until the

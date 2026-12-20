@@ -25,7 +25,7 @@ task. 0.7.0-alpha.4 drops the mirror.
    series goes on with its next occurrence, because one skipped occurrence does not end a series.
    Removing the rule ends it.
 2. A task is due either at a time (`due`) or on a day (`dueDate`), never both. `checkRule` refuses
-   a task with both (`tasks.due_and_due_date`); changing the kind means clearing the old attribute
+   a task with both when an order writes `due` or `dueDate` (`tasks.due_and_due_date`); changing the kind means clearing the old attribute
    in the same order.
 3. Filters of views and escalation treat both: a task due on a day is overdue from the next day on
    in the tenant's time zone (`dueDate < today()`). The calendar reads `dueDate` as a source of its

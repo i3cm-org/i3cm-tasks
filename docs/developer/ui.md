@@ -19,7 +19,7 @@ kernel can group by either of two attributes.
 |---|---|---|---|
 | `mine` | `tasks:Task` | open tasks with `assignees = %me` (the account or one of its groups) | status |
 | `due` | `tasks:Task` | open tasks with a due date or due day | due day |
-| `upcoming` | `tasks:Task` | open tasks due from now (due on a day: from today) to seven days from today | due day |
+| `upcoming` | `tasks:Task` | open tasks due from now (due on a day: from today) through the seventh day from today | due day |
 | `overdue` | `tasks:Task` | open tasks with `due < now()`, or `dueDate < today()` for those due on a day | due day |
 | `deadlines` | `tasks:Deadline` | open weighted deadlines (the deadline book) | month of `due` |
 | `deadlineReminders` | `tasks:Deadline` | open deadlines with `reminderAt <= now()` | reminder day |

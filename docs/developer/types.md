@@ -26,7 +26,7 @@ cases. Setting a closed task back to `open`, `in_progress` or `waiting` opens it
 
 **Due on a day** (since 0.7.0-alpha.3; without a mirror in `due` since 0.7.0-alpha.4). A task is
 due either at a time (`due`) or on a day without a time (`dueDate`, `"2026-12-24"`), never both:
-`checkRule` refuses a task that carries both (422 `tasks.due_and_due_date`). To turn one into the
+`checkRule` refuses a task that carries both when an order writes `due` or `dueDate` (422 `tasks.due_and_due_date`). To turn one into the
 other, write the new attribute and `null` for the old one in the same order. A task due on a day is
 overdue from the next day on in the tenant's time zone. The next occurrence of a series of a task
 due on a day is due on a day too (the day, in UTC, of the date the rule gives; the rule counts
@@ -42,8 +42,8 @@ The views by due day (`due`, `upcoming`, `overdue`, `escalatedToMe`) and the dea
   closed too, and the filter follows if a closed status is added.
 - Read both dates: a task due on a day has no `due`. Overdue is
   `dueDate < today() or due < now()` (a comparison with an absent value is false); due within
-  seven days is `(dueDate >= today() and dueDate <= today() + 7 days) or (due >= now() and due <=
-  today() + 7 days)`.
+  seven days is `(dueDate >= today() and dueDate <= today() + 7 days) or (due >= now() and due <
+  today() + 8 days)`.
 - Writing `due` on a task due on a day is refused unless the order also clears `dueDate`; a module
   that copies or moves tasks writes whichever of the two the task carries.
 - `due.exists()`, and sorting or grouping by `due`, miss tasks due on a day. The answers of

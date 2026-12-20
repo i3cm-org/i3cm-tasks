@@ -25,7 +25,7 @@ export class Task {
   @indexed due?: DateTime;
   /**
    * The day the task is due, for a task due on a day without a time. A task carries either `due`
-   * or `dueDate`; one with both is refused.
+   * or `dueDate`; an order that writes one of them leaving both set is refused.
    */
   @indexed dueDate?: LocalDate;
   @indexed deferredTo?: DateTime;
