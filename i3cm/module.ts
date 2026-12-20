@@ -1,7 +1,7 @@
 import type { ProfileDef, OperationDef, HookDef, ScheduleDef, CarrierDef, FilterDef } from "@i3cm/lib";
 
 /** Mandatory module: delivered with the base and active in every tenant from its creation. */
-export const module = { name: "tasks", requires: ["base"], mandatory: true, version: "0.7.0-alpha.8" };
+export const module = { name: "tasks", requires: ["base"], mandatory: true, version: "0.7.0-alpha.9" };
 /** `tasks`: the module's room for tasks. `tasks-trays`: reserved for the rooms the module will keep
  *  per assignee and escalation target; this version places nothing there. */
 export const rooms: string[] = ["tasks", "tasks-trays"];
@@ -38,7 +38,8 @@ export const filters: Record<string, FilterDef> = {
 };
 /**
  * Code in ops/. `complete` marks a task done and sets doneAt; `onDone` sets doneAt when a task is
- * closed (done or cancelled) in any other way, and clears it when a closed task is opened again. A template entering
+ * closed (done or cancelled) in any other way, and clears it when a closed task is opened again;
+ * it clears waitingFor once a task waits no more. A template entering
  * `@seriesRoot` gets a generator in the identity of whoever set the rule (`onSeriesStart`), which
  * runs `advance` hourly: it creates the next occurrence once the current one is closed (done or cancelled) (the owner of
  * the generator gets it at once on completing, unless the task carries a deadline). Leaving

@@ -1151,8 +1151,9 @@ pub fn check_rule(host: &dyn Host, params: &Value) -> Result<Value, String> {
 
 /// Attributes of a task's run that an attach does not carry on: kernels before 0.12.9 bring back the
 /// values a detached `tasks:Task` had when it is attached again. Not here: `subject` (the attach
-/// writes it), `description` (a text), `status` and `role` (below).
-const RUN_STATE: [&str; 11] = [
+/// writes it), `status` and `role` (below).
+const RUN_STATE: [&str; 12] = [
+    "description",
     "due",
     "dueDate",
     "deferredTo",
@@ -1508,7 +1509,20 @@ pub fn on_done(host: &dyn Host, params: &Value) -> Result<Value, String> {
     let Some(id) = params["id"].as_str() else {
         return Ok(json!({ "changed": false }));
     };
-    let view = host.get(id)?;
+    let mut view = host.get(id)?;
+    let Some(task) = part(&view, TASK) else {
+        return Ok(json!({ "changed": false }));
+    };
+    // whom a task waited for is no longer true once it waits no more; the write runs this hook
+    // again, so the rest works on the state after it (no second doneAt, no second series step)
+    if task.get("status").and_then(Value::as_str) != Some("waiting")
+        && task.get("waitingFor").is_some_and(|v| !v.is_null())
+    {
+        host.order(
+            &json!([{ "op": "update", "id": id, "types": { TASK: { "waitingFor": null } } }]),
+        )?;
+        view = host.get(id)?;
+    }
     let Some(task) = part(&view, TASK) else {
         return Ok(json!({ "changed": false }));
     };

@@ -5771,7 +5771,8 @@ fn attaching_again_does_not_bring_back_the_old_run() {
             "rec",
             "dms:Record",
             json!({ "subject": "new message", "status": "done", "doneAt": "2026-12-01T10:00:00Z",
-                "escalatedAt": "2026-12-02T10:00:00Z", "due": "2026-12-01T09:00:00Z", "role": "dms:intakeResponsible" }),
+                "escalatedAt": "2026-12-02T10:00:00Z", "due": "2026-12-01T09:00:00Z", "role": "dms:intakeResponsible",
+                "description": "old notes" }),
             json!({}),
         ),
         carrier("dms-carrier", "dms"),
@@ -5786,6 +5787,7 @@ fn attaching_again_does_not_bring_back_the_old_run() {
     assert!(check_rule(&c, &attach).is_ok());
     let t = k.objects.borrow()["rec"]["parts"][1]["attributes"].clone();
     assert_eq!(t["status"], "open");
+    assert!(t.get("description").is_none_or(Value::is_null));
     assert!(t.get("doneAt").is_none_or(Value::is_null));
     assert!(t.get("escalatedAt").is_none_or(Value::is_null));
     // the old time is gone, the day the attach wrote stays: no refusal for both dates
@@ -5928,4 +5930,87 @@ fn a_task_with_a_role_is_not_closed_by_anyone() {
         json!({ "op": "update", "id": "rec", "types": { TASK: { "subject": "t" } } }),
     );
     assert!(check_rule(&k.who("caller"), &note).is_ok());
+}
+
+#[test]
+fn waiting_for_is_cleared_once_the_task_waits_no_more() {
+    let k = Kernel::with(vec![
+        task_view(
+            "w",
+            json!({ "subject": "s", "status": "open", "waitingFor": "the customer" }),
+        ),
+        task_view(
+            "still",
+            json!({ "subject": "s", "status": "waiting", "waitingFor": "the customer" }),
+        ),
+    ]);
+    let c = k.who("caller");
+    on_done(&c, &json!({ "id": "w" })).unwrap();
+    assert!(k.objects.borrow()["w"]["parts"][0]["attributes"]["waitingFor"].is_null());
+    on_done(&c, &json!({ "id": "still" })).unwrap();
+    assert_eq!(
+        k.objects.borrow()["still"]["parts"][0]["attributes"]["waitingFor"],
+        "the customer"
+    );
+    // a task closed while it still waited: doneAt is set once, on the state after the clearing
+    k.objects.borrow_mut().insert(
+        "closed".into(),
+        task_view(
+            "closed",
+            json!({ "subject": "s", "status": "done", "waitingFor": "the customer" }),
+        ),
+    );
+    let answer = on_done(&c, &json!({ "id": "closed" })).unwrap();
+    assert_eq!(answer["changed"], true);
+    let t = k.objects.borrow()["closed"]["parts"][0]["attributes"].clone();
+    assert!(t["waitingFor"].is_null());
+    assert!(t["doneAt"].is_string());
+    // run again (as the kernel does for the hook's own write): nothing more to do
+    assert_eq!(
+        on_done(&c, &json!({ "id": "closed" })).unwrap()["changed"],
+        false
+    );
+}
+
+#[test]
+fn a_drone_of_the_module_writes_its_role_like_the_carrier() {
+    // from kernel 0.12.9 a drone account of a module's form carries `<module>:drone:<form>`
+    let drone = json!({ "id": "backup-drone", "parts": [{ "type": "base:Registered",
+        "attributes": { "key": "backup:drone:runner" } }], "references": {}, "_version": 1 });
+    let k = Kernel::with(vec![
+        attached(
+            "run",
+            "backup:Run",
+            json!({ "subject": "s", "status": "open", "role": "backup:operator" }),
+            json!({}),
+        ),
+        drone,
+        carrier("dms-carrier", "dms"),
+    ]);
+    let role = after(
+        "run",
+        json!({ "op": "update", "id": "run", "types": { TASK: { "role": "backup:operator" } } }),
+    );
+    assert!(check_rule(&k.handle("backup-drone", declared("checkRule")), &role).is_ok());
+    assert_eq!(
+        err_id(check_rule(
+            &k.handle("dms-carrier", declared("checkRule")),
+            &role
+        )),
+        "tasks.role_reserved"
+    );
+    // a drone does not close the task either
+    let done = after(
+        "run",
+        json!({ "op": "update", "id": "run", "types": { TASK: { "status": "done" } } }),
+    );
+    k.objects.borrow_mut().get_mut("run").unwrap()["parts"][1]["attributes"]["status"] =
+        json!("done");
+    assert_eq!(
+        err_id(check_rule(
+            &k.handle("backup-drone", declared("checkRule")),
+            &done
+        )),
+        "tasks.status_reserved"
+    );
 }
