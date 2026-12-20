@@ -1068,7 +1068,7 @@ pub fn check_rule(host: &dyn Host, params: &Value) -> Result<Value, String> {
     }
     let role = text(task, "role");
     if let Some(role) = role {
-        check_role(host, &view, id, task, role)?;
+        check_role(host, &view, id, task, role, writes_role(params))?;
     } else if let Some(parent) = first_end(&view, "parent") {
         // a parent the caller cannot read is left to the kernel's own checks
         let parent_role = host
@@ -1085,7 +1085,7 @@ pub fn check_rule(host: &dyn Host, params: &Value) -> Result<Value, String> {
             ));
         }
     }
-    if params["op"]["op"] == "attach"
+    if events(params).any(|op| op["op"] == "attach")
         && role.is_none()
         && end_of(host, &view, id, "assignees")?.is_empty()
     {
@@ -1098,6 +1098,26 @@ pub fn check_rule(host: &dyn Host, params: &Value) -> Result<Value, String> {
         ));
     }
     Ok(json!({ "ok": true }))
+}
+
+/// The operations behind a hook call: in phase `commit` every event of the order on the object
+/// (`triggers`), otherwise the one operation (`op`).
+fn events(params: &Value) -> impl Iterator<Item = &Value> {
+    let triggers = params["triggers"].as_array();
+    let single = triggers.is_none().then_some(&params["op"]);
+    triggers
+        .into_iter()
+        .flatten()
+        .map(|t| &t["op"])
+        .chain(single)
+}
+
+/// Whether the order writes `role` on the task: creating or attaching it with a role, or an update
+/// that names it. Only then is the role checked against the object's types, which the writer of
+/// the role reads; an assignee who reads only the task part and changes its status is not held to
+/// types they cannot see.
+fn writes_role(params: &Value) -> bool {
+    events(params).any(|op| op["types"][TASK].get("role").is_some())
 }
 
 /// The namespace of a profile name `<ns>:<name>`, when the name has that form: the namespace in
@@ -1117,8 +1137,8 @@ fn role_namespace(role: &str) -> Option<&str> {
     (ns_ok && name_ok).then_some(ns)
 }
 
-/// A task with a responsible role belongs to a process of another module: the role is a profile of
-/// a module whose type the object carries, and the task is neither a series nor a subtask, nor the
+/// A task with a responsible role belongs to a process of another module: the role is a profile
+/// name; when the order writes it (`written`), of a module whose type the object carries. The task is neither a series nor a subtask, nor the
 /// whole of subtasks. A series would not carry the module's type on, and `parent` is `@partOf`: the
 /// module's object would become part of another task, or other tasks part of it.
 fn check_role(
@@ -1127,6 +1147,7 @@ fn check_role(
     id: &str,
     task: &Map<String, Value>,
     role: &str,
+    written: bool,
 ) -> Result<(), String> {
     let carried = view["parts"]
         .as_array()
@@ -1135,7 +1156,7 @@ fn check_role(
         .filter_map(|p| p["type"].as_str())
         .filter_map(|t| t.split_once(':').map(|(ns, _)| ns))
         .any(|ns| ns != "tasks" && Some(ns) == role_namespace(role));
-    if !carried {
+    if role_namespace(role).is_none() || (written && !carried) {
         return Err(error_with(
             "tasks.role_invalid",
             422,

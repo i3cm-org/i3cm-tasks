@@ -31,8 +31,8 @@ export class Task {
   /**
    * The responsible role, when a module attaches the task to an object of its process: the name
    * of one of that module's profiles (`<ns>:<name>`, e.g. `mail:processOwner`). Whoever holds the
-   * profile is responsible; the profile, not the task, gives them their rights. A task with a role
-   * is neither a series nor part of a tree of subtasks.
+   * profile is responsible; the profile, not the task, gives them their rights; whether the profile
+   * exists is not checked. A task with a role is neither a series nor part of a tree of subtasks.
    */
   @indexed role?: string;
   /**

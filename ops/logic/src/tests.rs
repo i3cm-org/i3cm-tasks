@@ -4996,9 +4996,26 @@ fn attached(id: &str, foreign: &str, task: Value, refs: Value) -> Value {
         { "type": TASK, "attributes": task } ] })
 }
 
+/// The parameters of `checkRule` in phase `commit` after `tasks:Task` was attached with `values`.
+fn attach_with(id: &str, values: Value) -> Value {
+    let event = json!({ "phase": "commit", "on": "create", "type": TASK, "id": id,
+                        "op": { "op": "attach", "id": id, "types": { TASK: values } } });
+    let mut p = event.clone();
+    p["triggers"] = json!([event]);
+    p
+}
+
 fn attach_op(id: &str) -> Value {
-    json!({ "phase": "commit", "on": "create", "type": TASK, "id": id,
-            "op": { "op": "attach", "id": id, "types": { TASK: {} } } })
+    attach_with(id, json!({ "subject": "s", "status": "open" }))
+}
+
+/// The parameters of `checkRule` in phase `commit` after one update of the task with `values`.
+fn update_with(id: &str, values: Value) -> Value {
+    let event = json!({ "phase": "commit", "on": "update", "type": TASK, "id": id,
+                        "op": { "op": "update", "id": id, "types": { TASK: values } } });
+    let mut p = event.clone();
+    p["triggers"] = json!([event]);
+    p
 }
 
 #[test]
@@ -5094,14 +5111,76 @@ fn a_role_must_name_a_profile_of_a_module_the_object_carries() {
         ),
     ]);
     let c = k.who("caller");
-    assert!(check_rule(&c, &attach_op("ok")).is_ok());
+    let role_of = |id: &str| {
+        k.objects.borrow()[id]["parts"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|p| p["type"] == TASK)
+            .unwrap()["attributes"]["role"]
+            .clone()
+    };
+    let attach = |id: &str| {
+        attach_with(
+            id,
+            json!({ "subject": "s", "status": "open", "role": role_of(id) }),
+        )
+    };
+    assert!(check_rule(&c, &attach("ok")).is_ok());
     for id in ["ns", "own", "form", "upper", "empty", "plain"] {
         assert_eq!(
-            err_id(check_rule(&c, &attach_op(id))),
+            err_id(check_rule(&c, &attach(id))),
+            "tasks.role_invalid",
+            "{id}"
+        );
+        // an update that names the role is checked as well
+        let update = update_with(id, json!({ "role": role_of(id) }));
+        assert_eq!(
+            err_id(check_rule(&c, &update)),
             "tasks.role_invalid",
             "{id}"
         );
     }
+    // a malformed role is refused on any write, also one that does not name it
+    let status = update_with("form", json!({ "status": "done" }));
+    assert_eq!(err_id(check_rule(&c, &status)), "tasks.role_invalid");
+}
+
+#[test]
+fn an_assignee_who_cannot_see_the_modules_type_may_still_work_on_the_task() {
+    // the view of an assignee who reads only the task part: the module's type is not shown
+    let k = Kernel::with(vec![task_view(
+        "m1",
+        json!({ "subject": "Release the mailing", "status": "open", "role": "massmail:approver" }),
+    )]);
+    let c = k.who("caller");
+    assert!(check_rule(&c, &update_with("m1", json!({ "status": "in_progress" }))).is_ok());
+    // setting the role needs to see the module's type
+    let set = update_with("m1", json!({ "role": "massmail:approver" }));
+    assert_eq!(err_id(check_rule(&c, &set)), "tasks.role_invalid");
+}
+
+#[test]
+fn attaching_is_found_among_all_events_of_the_order() {
+    let k = Kernel::with(vec![attached(
+        "c1",
+        "dms:Channel",
+        json!({ "subject": "Channel failing", "status": "open" }),
+        json!({}),
+    )]);
+    let c = k.who("caller");
+    // attached, then updated in the same order
+    let mut p = attach_op("c1");
+    let later = update_with("c1", json!({ "status": "open" }))["triggers"][0].clone();
+    p["triggers"].as_array_mut().unwrap().push(later);
+    assert_eq!(err_id(check_rule(&c, &p)), "tasks.no_responsible");
+    // the attach as a later event of the order
+    let mut p = update_with("c1", json!({ "subject": "x" }));
+    let attach = attach_op("c1")["triggers"][0].clone();
+    p["triggers"].as_array_mut().unwrap().push(attach);
+    assert_eq!(err_id(check_rule(&c, &p)), "tasks.no_responsible");
+    // without any operation in the parameters nothing is taken for an attach
+    assert!(check_rule(&c, &json!({ "id": "c1", "phase": "commit" })).is_ok());
 }
 
 #[test]

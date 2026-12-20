@@ -6,6 +6,10 @@ through `tasks:assignee` or `tasks:escalation` lose that access until the next v
 meant for test instances and demonstrations, not for tenants whose people work that way; see
 [Version 0.6.0](#version-060-what-it-does-not-do-yet) and the [CHANGELOG](CHANGELOG.md).
 
+The pre-release 0.7.0-alpha.1 adds tasks that other modules attach to their objects, with a
+responsible role ([Tasks from other modules](docs/developer/types.md#tasks-from-other-modules));
+everything above still holds for it.
+
 Due to limitations in my Claude plan, work on the next milestone is paused: this repo contains the current implementation plus the spec and decisions for the next milestone; its implementation will be delivered soon.
 
 **i3cm brings agentic work to systems of record.** AI agents are fast, flexible and productive. Business software has to be traceable, true to its data and reliable. i3cm joins the two. Every change is a transaction and creates a new version, nothing is overwritten, and every state can be traced and restored. That makes it safe to let agents work directly on the data a business depends on. The same base scales from one person's knowledge store to replacing an ERP.

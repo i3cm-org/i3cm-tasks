@@ -86,14 +86,15 @@ state. The whole order is refused when:
 
 - the task has a `recurrence` that does not parse (blank counts as invalid):
   `tasks.unsupported_rrule` (`params`: `part`, `reason`);
-- the task has a `role` that is not a profile name `<ns>:<name>` of a module whose type the object
-  carries (`tasks` itself does not count): `tasks.role_invalid` (`params`: `id`, `role`);
+- the task has a `role` that is not a profile name `<ns>:<name>`, or, when the order writes the
+  role, one of a module whose type the object carries as the identity sees it (`tasks` itself does
+  not count): `tasks.role_invalid` (`params`: `id`, `role`);
 - the task has a `role` and a `recurrence`, a `parent` or subtasks, or its parent task (when the
   identity may read it) has a `role`: `tasks.role_not_allowed` (`params`: `id`, `with`:
-  `recurrence`, `parent` or `subtasks`);
+  `recurrence`, `parent` or `subtasks`; `with: "parent"` and `parent` when the parent has the role);
 - `tasks:Task` was attached to an existing object with neither a `role` nor an assignee:
   `tasks.no_responsible` (`params`: `id`). Objects created together with the task are not checked
-  for this.
+  for this. The attach is looked for among all events of the order (`triggers`).
 
 The hook does not run when only references change (`link`, `unlink`): a parent linked later is not
 checked. Answer `{"ok": true}`.
@@ -332,7 +333,7 @@ caller may read and write.
 | `tasks.unsupported_rrule` | 422 | the rule has parts the module does not support (`params`: `part`, `reason`) |
 | `tasks.no_room` | 422 | there is no room the next occurrence of a series may be created in (internal: `complete`, `onDone` and `adoptSeries` turn it into `"pending": true` without a reason, `advance` into `pending` with `reason: "no_room"`) |
 | `tasks.role_invalid` | 422 | `role` is not a profile name of a module whose type the object carries (`params`: `id`, `role`) |
-| `tasks.role_not_allowed` | 422 | a task with a `role` has a rule, a parent or subtasks, or a subtask is hung under it (`params`: `id`, `with`) |
+| `tasks.role_not_allowed` | 422 | a task with a `role` has a rule, a parent or subtasks, or a subtask is hung under it (`params`: `id`, `with`; `parent` in the second case) |
 | `tasks.no_responsible` | 422 | `tasks:Task` attached to an existing object without `role` and without assignees (`params`: `id`) |
 | `tasks.parent_not_writable` | 422 | the next occurrence cannot be hung under the parent task, which the identity may read but not write (internal: `complete`, `onDone`, `adoptSeries` and `advance` turn it into `pending` with `reason: "parent_not_writable"`; `params`: `parent`) |
 | `tasks.series_needs_create` | 422 | starting or adopting a series without the right to create a task beside the template (`params`: `series`) |

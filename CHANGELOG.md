@@ -15,6 +15,8 @@ access and installing still holds.
   `tasks.no_responsible` (no role, no assignee), `tasks.role_invalid` (the role is no profile name of
   a module whose type the object carries) and `tasks.role_not_allowed` (a task with a role as a
   series, a subtask or the parent of subtasks).
+- The role gives no access by itself: the module's profile for the role does. No view lists tasks
+  by role yet; they show in `mine` for assignees and in the views by date.
 
 ## 0.6.0 — interim version for the kernel 0.12 (2026-12-16)
 
