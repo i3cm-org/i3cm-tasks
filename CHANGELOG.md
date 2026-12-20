@@ -14,6 +14,8 @@ read the entry of every version you skip.
 
 ## 0.7.0-alpha.6 — checks on what was written run after the operation (2026-12-20)
 
+**Withdrawn: use 0.7.0-alpha.7.** On this version no module could set the role of its objects.
+
 - Fix: on kernels before 0.12.9 commit hooks get no `op`, so `checkRule` at commit never saw what an
   order wrote. A task could carry both `due` and `dueDate`, a written role was not checked against
   the object's types, and `tasks.part_not_allowed` did not fire. `checkRule` now also runs as an
