@@ -1140,10 +1140,9 @@ pub fn check_rule(host: &dyn Host, params: &Value) -> Result<Value, String> {
 }
 
 /// Attributes of a task's run that an attach does not carry on: kernels before 0.12.9 bring back the
-/// values a detached `tasks:Task` had when it is attached again. `role` is left alone, because only
-/// the module's carrier writes it, and the module sets it in the attach.
-const RUN_STATE: [&str; 12] = [
-    "description",
+/// values a detached `tasks:Task` had when it is attached again. Not here: `subject` (the attach
+/// writes it), `description` (a text), `status` and `role` (below).
+const RUN_STATE: [&str; 11] = [
     "due",
     "dueDate",
     "deferredTo",
@@ -1157,8 +1156,10 @@ const RUN_STATE: [&str; 12] = [
     "escalatedAt",
 ];
 
-/// After `tasks:Task` is attached: clears what the attach did not write of the task's run, and sets
-/// `status` to `open` when the attach names none, as on a first attach.
+/// After `tasks:Task` is attached: clears what the attach did not write of the task's run, and opens
+/// a task brought back closed when the attach names no status. Written as the carrier of `tasks`, so
+/// that whoever may attach is not stopped by it. A role brought back is cleared only when the
+/// module's own carrier attaches, because only it writes the role (`tasks.role_reserved`).
 fn reset_on_attach(host: &dyn Host, id: &str, op: &Value) -> Result<(), String> {
     let view = host.get(id)?;
     let Some(task) = part(&view, TASK) else {
@@ -1171,14 +1172,19 @@ fn reset_on_attach(host: &dyn Host, id: &str, op: &Value) -> Result<(), String> 
             reset.insert(name.to_string(), Value::Null);
         }
     }
-    if written.get("status").is_none() && task.get("status").and_then(Value::as_str) != Some("open")
-    {
+    if written.get("status").is_none() && is_closed(task) {
         reset.insert("status".into(), json!("open"));
     }
-    if reset.is_empty() {
-        return Ok(());
+    if !reset.is_empty() {
+        let carrier = host.as_carrier("system")?;
+        carrier.order(&json!([{ "op": "update", "id": id, "types": { TASK: reset } }]))?;
     }
-    host.order(&json!([{ "op": "update", "id": id, "types": { TASK: reset } }]))?;
+    if written.get("role").is_none()
+        && let Some(role) = text(task, "role")
+        && carrier_module(host).is_some_and(|m| role_namespace(role) == Some(m.as_str()))
+    {
+        host.order(&json!([{ "op": "update", "id": id, "types": { TASK: { "role": null } } }]))?;
+    }
     Ok(())
 }
 

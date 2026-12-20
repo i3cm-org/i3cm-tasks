@@ -7,9 +7,10 @@ read the entry of every version you skip.
 
 - Fix for kernels before 0.12.9: a `tasks:Task` detached and attached again brought back its old
   values (`doneAt`, `escalatedAt`, an old due date, `status: done`). After an attach `checkRule`
-  now clears every attribute of the task's run that the attach did not write and sets `status` to
-  `open` when the attach names none. `role` is kept; the module sets it in the attach. Modules that
-  want a value on the new run write it in the attach.
+  now clears, as the carrier of `tasks`, every attribute of the task's run that the attach did not
+  write, and opens a task brought back closed when the attach names no status. A role brought back
+  is cleared only when the module's carrier attaches; `description` and references stay. Modules
+  that want a value on the new run write it in the attach itself.
 
 ## 0.7.0-alpha.7 — a module's carrier is recognised in the hook (2026-12-20)
 

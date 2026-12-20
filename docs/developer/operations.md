@@ -131,11 +131,13 @@ parent with a role, someone responsible) stay at commit, because a later operati
 order may still settle them. Consequences:
 
 - **Attaching again** (until kernel 0.12.9): a `tasks:Task` that was detached and is attached again
-  brings back its old values. After an attach `checkRule` first clears what the attach did not
-  write of the task's run (`description`, `due`, `dueDate`, `deferredTo`, `followUpAt`,
+  brings back its old values. After an attach `checkRule` first clears, as the carrier of `tasks`,
+  what the attach did not write of the task's run (`due`, `dueDate`, `deferredTo`, `followUpAt`,
   `plannedAt`, `doneAt`, `waitingFor`, `origin`, `recurrence`, `advancedAt`, `escalatedAt`) and
-  sets `status` to `open` when the attach names none, then checks. `role` is left alone: the module
-  sets it in the attach.
+  opens a task brought back `done` or `cancelled` when the attach names no status, then checks. A
+  role brought back is cleared only when the module's own carrier attaches; `description` and the
+  references (assignees, `concerns`, `parent`, `escalateTo`) are left as they are. Values another
+  hook wrote between the attach and `checkRule` are cleared as well; write them in the attach.
 - `due` and `dueDate` must be settled within the operation that writes one of them: write
   `due: null` or `dueDate: null` in the same update, not in a later operation of the order.
 - `tasks.no_responsible` needs to see the attach and is checked from kernel 0.12.9 on; on earlier

@@ -5805,3 +5805,84 @@ fn attaching_again_does_not_bring_back_the_old_run() {
         "2026-12-03T10:00:00Z"
     );
 }
+
+#[test]
+fn a_first_attach_writes_nothing_and_the_commit_call_resets_nothing() {
+    let k = Kernel::with(vec![
+        attached(
+            "fresh",
+            "dms:Record",
+            json!({ "subject": "s", "status": "open", "role": "dms:intakeResponsible" }),
+            json!({}),
+        ),
+        attached(
+            "closed",
+            "dms:Record",
+            json!({ "subject": "s", "status": "done", "doneAt": "2026-12-01T10:00:00Z" }),
+            json!({}),
+        ),
+        carrier("dms-carrier", "dms"),
+    ]);
+    let c = k.handle("dms-carrier", declared("checkRule"));
+    let attach = |id: &str, values: Value| {
+        json!({ "phase": "after", "on": "create", "type": TASK, "id": id,
+            "op": { "op": "attach", "id": id, "types": { TASK: values } } })
+    };
+    let before = k.objects.borrow()["fresh"].clone();
+    assert!(
+        check_rule(
+            &c,
+            &attach(
+                "fresh",
+                json!({ "subject": "s", "status": "open", "role": "dms:intakeResponsible" })
+            )
+        )
+        .is_ok()
+    );
+    assert_eq!(k.objects.borrow()["fresh"], before);
+    // a status the attach writes stays, so does what it writes of the run
+    assert!(
+        check_rule(
+            &c,
+            &attach(
+                "closed",
+                json!({ "subject": "s", "status": "done", "doneAt": "2026-12-01T10:00:00Z" })
+            )
+        )
+        .is_ok()
+    );
+    assert_eq!(
+        k.objects.borrow()["closed"]["parts"][1]["attributes"]["status"],
+        "done"
+    );
+    // the commit call does not reset
+    let commit = json!({ "phase": "commit", "on": "create", "type": TASK, "id": "closed",
+        "triggers": [{ "op": { "op": "attach", "id": "closed", "types": { TASK: { "subject": "s" } } } }] });
+    let _ = check_rule(&c, &commit);
+    assert_eq!(
+        k.objects.borrow()["closed"]["parts"][1]["attributes"]["status"],
+        "done"
+    );
+}
+
+#[test]
+fn a_role_brought_back_is_cleared_only_when_the_modules_carrier_attaches() {
+    let k = Kernel::with(vec![
+        attached(
+            "rec",
+            "dms:Record",
+            json!({ "subject": "s", "status": "open", "role": "dms:intakeResponsible" }),
+            json!({ "assignees": ["p1"] }),
+        ),
+        carrier("dms-carrier", "dms"),
+        other("p1"),
+    ]);
+    let attach = json!({ "phase": "after", "on": "create", "type": TASK, "id": "rec",
+        "op": { "op": "attach", "id": "rec", "types": { TASK: { "subject": "s" } } } });
+    let role = || k.objects.borrow()["rec"]["parts"][1]["attributes"]["role"].clone();
+    // a person attaching leaves it: only the module writes the role
+    assert!(check_rule(&k.handle("caller", declared("checkRule")), &attach).is_ok());
+    assert_eq!(role(), "dms:intakeResponsible");
+    assert!(check_rule(&k.handle("dms-carrier", declared("checkRule")), &attach).is_ok());
+    assert!(role().is_null());
+}
