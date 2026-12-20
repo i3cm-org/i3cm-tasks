@@ -38,7 +38,8 @@ export const filters: Record<string, FilterDef> = {
 };
 /**
  * Code in ops/. `complete` marks a task done and sets doneAt; `onDone` sets doneAt when a task is
- * closed (done or cancelled) in any other way, and clears it when a closed task is opened again. A template entering
+ * closed (done or cancelled) in any other way, and clears it when a closed task is opened again;
+ * it clears waitingFor once a task waits no more. A template entering
  * `@seriesRoot` gets a generator in the identity of whoever set the rule (`onSeriesStart`), which
  * runs `advance` hourly: it creates the next occurrence once the current one is closed (done or cancelled) (the owner of
  * the generator gets it at once on completing, unless the task carries a deadline). Leaving

@@ -5952,4 +5952,22 @@ fn waiting_for_is_cleared_once_the_task_waits_no_more() {
         k.objects.borrow()["still"]["parts"][0]["attributes"]["waitingFor"],
         "the customer"
     );
+    // a task closed while it still waited: doneAt is set once, on the state after the clearing
+    k.objects.borrow_mut().insert(
+        "closed".into(),
+        task_view(
+            "closed",
+            json!({ "subject": "s", "status": "done", "waitingFor": "the customer" }),
+        ),
+    );
+    let answer = on_done(&c, &json!({ "id": "closed" })).unwrap();
+    assert_eq!(answer["changed"], true);
+    let t = k.objects.borrow()["closed"]["parts"][0]["attributes"].clone();
+    assert!(t["waitingFor"].is_null());
+    assert!(t["doneAt"].is_string());
+    // run again (as the kernel does for the hook's own write): nothing more to do
+    assert_eq!(
+        on_done(&c, &json!({ "id": "closed" })).unwrap()["changed"],
+        false
+    );
 }
