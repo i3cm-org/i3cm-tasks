@@ -109,7 +109,8 @@ otherwise the after hook `onDone` adds `doneAt`. Opening a closed task again cle
 `onDone`). Both paths then look at the series the task belongs to.
 
 **Due on a day.** A write of `dueDate` makes the after hook `onDue` set `due` to noon UTC of that
-day; a write of another `due` without it clears `dueDate`. Views, the calendar and escalation read
+day; a write of another `due` without it, or of a `due` not at noon UTC with it,
+clears `dueDate`. Views, the calendar and escalation read
 `dueDate` where the day matters (overdue from the next day on, shown without a time).
 
 **Series, next occurrence.**

@@ -33,7 +33,8 @@ day, in every zone from UTC-11 to UTC+11. Rules of the hook `onDue`:
   UTC of another day along with it (a form that sends every field after the day was changed);
 - an order that writes another `due` without `dueDate`, or along with it a `due` that is not at noon
   UTC (a form that sends every field after the time was changed), makes the task due at that time
-  and clears `dueDate`; writing `due: null` clears both;
+  and clears `dueDate`; writing `due: null` without `dueDate` clears both, with it `due` is set to
+  noon;
 - clearing `dueDate` keeps `due` (noon UTC of the former day) as a time.
 
 The next occurrence of a series of a task due on a day is due on a day too: the day of the date the

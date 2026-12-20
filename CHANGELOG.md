@@ -11,8 +11,8 @@ read the entry of every version you skip.
   its next occurrence. Views and filters that used `status != 'done'` now also leave out
   `cancelled`; modules that list open tasks with their own filter should do the same.
 - New attribute `dueDate` (`LocalDate`) on `tasks:Task` for a task due on a day without a time. The
-  new hook `onDue` keeps `due` at noon UTC of that day; writing another `due` without `dueDate`
-  clears it. Such a task is overdue (views `overdue`, `upcoming`, escalation) from the next day on in
+  new hook `onDue` keeps `due` at noon UTC of that day; writing another `due` without `dueDate`,
+  or a `due` not at noon UTC along with it, clears it. Such a task is overdue (views `overdue`, `upcoming`, escalation) from the next day on in
   the tenant's time zone, the calendar shows it on its day without a time, and the next occurrence
   of a series is due on a day too. The views show `dueDate` ("Due day").
 - The calendar reads dates one day beyond the shown range and keeps the entries whose day is in it,

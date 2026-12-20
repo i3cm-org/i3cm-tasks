@@ -92,7 +92,8 @@ kernel (`id`, `op`). Marked `hookOnly`. It keeps `due` at noon UTC of `dueDate`:
   of `dueDate`: sets `due` to that noon (`"changed": true`);
 - the order wrote `due` without `dueDate`, or along with it a `due` that is not at noon UTC, and
   `due` is not noon UTC of the task's `dueDate`: clears `dueDate`, so the task is due at the time
-  written (with `due: null`, it has no due date at all);
+  written (`due: null` alone leaves it without a due date; with a `dueDate` written, a null `due`
+  counts as no time and `due` is set to noon);
 - otherwise nothing (`"changed": false`), also for an order that writes neither, and for a task
   without `dueDate`. Its own write is exactly that noon, so the next call finds nothing to do.
 
