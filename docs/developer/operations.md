@@ -12,7 +12,7 @@ code is in the kernel's
 | `advance` | the generator of each series, hourly | `advance` |
 | `escalate` | the schedule, hourly, as `tasks:system` | `escalate` |
 | `onDone` | hook only (`hookOnly`): `tasks:Task`, `update`, phase `after` | `on_done` |
-| `checkRule` | hook only (`hookOnly`, `impersonates: ["system"]`): `tasks:Task`, `create` (also `attach`), `update`, and `link` at the ends `parent` and `subtasks`, phase `commit`; also phase `after` on `create`, `update` and `link` at the end `parent` | `check_rule` |
+| `checkRule` | hook only (`hookOnly`, `impersonates: ["system"]`): `tasks:Task`, `create` (also `attach`), `update`, and `link` at the ends `parent`, `subtasks`, `series`, `occurrences`, `current` and `currentOf`, phase `commit`; also phase `after` on `create`, `update` and `link` at the end `parent` | `check_rule` |
 | `onSeriesStart` | filter hook: `@seriesRoot`, `enter` | `on_series_start` |
 | `onSeriesEnd` | filter hook: `@seriesRoot`, `leave` | `on_series_end` |
 
@@ -87,7 +87,8 @@ A task created closed runs no update hook and gets neither `doneAt` nor a next o
 
 Once at the end of every order that creates or updates a task, attaches `tasks:Task` to an
 existing object (the kernel runs the create hooks then, with `op.op` = `"attach"`), or links a task
-under a parent (since 0.7.0-alpha.5; for the task at each end of the link), on the end state. The whole order is refused when:
+under a parent (since 0.7.0-alpha.5) or into a series (since 0.7.0-alpha.10), for the task at each
+end of the link, on the end state. The whole order is refused when:
 
 - the order writes `due` or `dueDate` and the task then carries both: `tasks.due_and_due_date`
   (422, `params`: `id`; orders that write neither, such as completing or escalating, are not held
@@ -115,9 +116,11 @@ under a parent (since 0.7.0-alpha.5; for the task at each end of the link), on t
   `waiting`, notes) and the module offers its own operation to accept a state. This holds for
   everyone, the module's carrier and `complete` included. Tasks closed earlier are not stuck: only
   a write of `status` is held to it;
-- the task has a `role` and a `recurrence`, a `parent` or subtasks, or its parent task (when the
-  identity may read it) has a `role`: `tasks.role_not_allowed` (`params`: `id`, `with`:
-  `recurrence`, `parent` or `subtasks`; `with: "parent"` and `parent` when the parent has the role);
+- the task has a `role` and a `recurrence`, a `parent`, subtasks, or a link of a series (`series`,
+  occurrences, `current`, `currentOf`), or
+  its parent task (when the identity may read it) has a `role`: `tasks.role_not_allowed`
+  (`params`: `id`, `with`: `recurrence`, `parent`, `subtasks`, `series`, `occurrences`, `current` or
+  `currentOf`; the last four since 0.7.0-alpha.10; `with: "parent"` and `parent` when the parent has the role);
 - the order creates, attaches or links the task under a parent, and the object carries a type of
   another module (neither `tasks` nor `base`; as far as the identity's view of it shows): `tasks.part_not_allowed` (`params`:
   `id`, `type`, `parent`; since 0.7.0-alpha.5). Through `parent` the object would become a part of
@@ -401,7 +404,7 @@ caller may read and write.
 | `tasks.status_reserved` | 422 | a task with a `role` set to `done` or `cancelled` (`params`: `id`, `status`) |
 | `tasks.role_reserved` | 422 | `role` of another module's object written by someone other than that module's carrier (`params`: `id`) |
 | `tasks.role_invalid` | 422 | `role` is not a profile name of a module whose type the object carries (`params`: `id`, `role`) |
-| `tasks.role_not_allowed` | 422 | a task with a `role` has a rule, a parent or subtasks, or a subtask is hung under it (`params`: `id`, `with`; `parent` in the second case) |
+| `tasks.role_not_allowed` | 422 | a task with a `role` has a rule, a parent, subtasks or a link of a series, or a subtask is hung under it (`params`: `id`, `with`; `parent` in the second case) |
 | `tasks.part_not_allowed` | 422 | the task part of another module's object was hung under a task (`params`: `id`, `type`, `parent`) |
 | `tasks.no_responsible` | 422 | `tasks:Task` attached to an existing object without `role` and without assignees (`params`: `id`) |
 | `tasks.parent_not_writable` | 422 | the next occurrence cannot be hung under the parent task, which the identity may read but not write (internal: `complete`, `onDone`, `adoptSeries` and `advance` turn it into `pending` with `reason: "parent_not_writable"`; `params`: `parent`) |

@@ -1434,8 +1434,8 @@ fn check_role(
         Err(error_with(
             "tasks.role_not_allowed",
             422,
-            "a task with a responsible role cannot be a series, a subtask or the parent of subtasks",
-            "Leave out the rule and the parent task, or set no role.",
+            "a task with a responsible role cannot be a series, an occurrence, a subtask or the parent of subtasks",
+            "Leave out the rule, the series and the parent task, or set no role.",
             json!({ "id": id, "with": with }),
         ))
     };
@@ -1447,6 +1447,12 @@ fn check_role(
     }
     if !end_of(host, view, id, "subtasks")?.is_empty() {
         return refuse("subtasks");
+    }
+    // a series is the rule together with its occurrences: linked by hand, it is refused too
+    for end in ["series", "occurrences", "current", "currentOf"] {
+        if !end_of(host, view, id, end)?.is_empty() {
+            return refuse(end);
+        }
     }
     Ok(())
 }

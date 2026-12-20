@@ -177,7 +177,8 @@ Checked by `checkRule` on create, update and attach ([operations](operations.md#
   role works on the task but does not hand it on;
 - a task with a role is not closed (`done`, `cancelled`) by anyone (`tasks.status_reserved`, since
   0.7.0-alpha.8): it ends when the module detaches it;
-- a task with a role has no `recurrence`, no `parent` and no subtasks (`tasks.role_not_allowed`).
+- a task with a role has no `recurrence`, no `parent`, no subtasks, and no link of a series
+  (`series`, occurrences, `current`, `currentOf`; `tasks.role_not_allowed`).
 
 Conventions the module keeps, not enforced:
 

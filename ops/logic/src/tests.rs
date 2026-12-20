@@ -6014,3 +6014,55 @@ fn a_drone_of_the_module_writes_its_role_like_the_carrier() {
         "tasks.status_reserved"
     );
 }
+
+#[test]
+fn a_task_with_a_role_is_no_part_of_a_series() {
+    let k = Kernel::with(vec![
+        attached(
+            "run",
+            "backup:Run",
+            json!({ "subject": "s", "status": "open", "role": "backup:operator" }),
+            json!({ "occurrences": ["plain"] }),
+        ),
+        {
+            let mut t = task_view("plain", json!({ "subject": "p", "status": "open" }));
+            t["references"] = json!({ "series": ["run"] });
+            t
+        },
+        attached(
+            "occ",
+            "backup:Run",
+            json!({ "subject": "o", "status": "open", "role": "backup:operator" }),
+            json!({ "series": ["tpl"] }),
+        ),
+        {
+            let mut t = task_view("tpl", json!({ "subject": "t", "status": "open" }));
+            t["references"] = json!({ "occurrences": ["occ"] });
+            t
+        },
+    ]);
+    let c = k.who("caller");
+    let link = |id: &str, end: &str, other: &str, from: &str, to: &str| {
+        json!({ "phase": "commit", "on": "link", "type": TASK, "id": id, "end": end, "other": other,
+            "triggers": [{ "phase": "commit", "on": "link", "end": end, "other": other,
+                "op": { "op": "link", "reference": "tasks:Task.series", "from": from, "to": to } }] })
+    };
+    // the role task as the template: refused from its end, the plain occurrence passes
+    let e = check_rule(&c, &link("run", "occurrences", "plain", "plain", "run")).unwrap_err();
+    assert_eq!(
+        err_id(Err::<Value, String>(e.clone())),
+        "tasks.role_not_allowed"
+    );
+    assert!(e.contains("\"with\":\"occurrences\""));
+    assert!(check_rule(&c, &link("plain", "series", "run", "plain", "run")).is_ok());
+    // the role task as the occurrence
+    let e = check_rule(&c, &link("occ", "series", "tpl", "occ", "tpl")).unwrap_err();
+    assert!(e.contains("\"with\":\"series\""));
+    // the pointer to the current occurrence counts as well, at both ends
+    k.objects.borrow_mut().get_mut("run").unwrap()["references"] = json!({ "current": ["plain"] });
+    let e = check_rule(&c, &link("run", "current", "plain", "run", "plain")).unwrap_err();
+    assert!(e.contains("\"with\":\"current\""));
+    k.objects.borrow_mut().get_mut("occ").unwrap()["references"] = json!({ "currentOf": ["tpl"] });
+    let e = check_rule(&c, &link("occ", "currentOf", "tpl", "tpl", "occ")).unwrap_err();
+    assert!(e.contains("\"with\":\"currentOf\""));
+}
