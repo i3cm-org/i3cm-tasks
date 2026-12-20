@@ -3,7 +3,7 @@
 Notable changes per version of the `tasks` module, newest first. i3cm is not stable before 1.0;
 read the entry of every version you skip.
 
-## Unreleased
+## 0.7.0-alpha.4 — tasks due on a day carry only dueDate (2026-12-20)
 
 - Tasks due on a day carry only `dueDate`; `due` is no longer kept at noon UTC as a mirror, and the
   hook `onDue` is gone. A task carries `due` or `dueDate`, never both: `checkRule` refuses a task
