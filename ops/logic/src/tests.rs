@@ -5886,3 +5886,46 @@ fn a_role_brought_back_is_cleared_only_when_the_modules_carrier_attaches() {
     assert!(check_rule(&k.handle("dms-carrier", declared("checkRule")), &attach).is_ok());
     assert!(role().is_null());
 }
+
+#[test]
+fn a_task_with_a_role_is_not_closed_by_anyone() {
+    let k = Kernel::with(vec![
+        attached(
+            "rec",
+            "dms:Record",
+            json!({ "subject": "s", "status": "done", "role": "dms:intakeResponsible" }),
+            json!({}),
+        ),
+        carrier("dms-carrier", "dms"),
+    ]);
+    let writes = |status: &str| {
+        after(
+            "rec",
+            json!({ "op": "update", "id": "rec", "types": { TASK: { "status": status } } }),
+        )
+    };
+    for who in ["caller", "dms-carrier"] {
+        let c = k.handle(who, declared("checkRule"));
+        assert_eq!(
+            err_id(check_rule(&c, &writes("done"))),
+            "tasks.status_reserved"
+        );
+    }
+    k.objects.borrow_mut().get_mut("rec").unwrap()["parts"][1]["attributes"]["status"] =
+        json!("cancelled");
+    assert_eq!(
+        err_id(check_rule(&k.who("caller"), &writes("cancelled"))),
+        "tasks.status_reserved"
+    );
+    // working on it stays open, and a task closed before is not stuck on other writes
+    k.objects.borrow_mut().get_mut("rec").unwrap()["parts"][1]["attributes"]["status"] =
+        json!("waiting");
+    assert!(check_rule(&k.who("caller"), &writes("waiting")).is_ok());
+    k.objects.borrow_mut().get_mut("rec").unwrap()["parts"][1]["attributes"]["status"] =
+        json!("done");
+    let note = after(
+        "rec",
+        json!({ "op": "update", "id": "rec", "types": { TASK: { "subject": "t" } } }),
+    );
+    assert!(check_rule(&k.who("caller"), &note).is_ok());
+}

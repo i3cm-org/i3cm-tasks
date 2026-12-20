@@ -11,6 +11,10 @@ read the entry of every version you skip.
   write, and opens a task brought back closed when the attach names no status. A role brought back
   is cleared only when the module's carrier attaches; `description` and references stay. Modules
   that want a value on the new run write it in the attach itself.
+- New refusal `tasks.status_reserved` (422): a task with a `role` is not set to `done` or
+  `cancelled`, by anyone, `complete` included. An attached task ends only when its module detaches
+  it; people work on it and the module offers its own operation to accept a state. Tasks closed on
+  earlier versions are not stuck: only writing `status` is checked.
 
 ## 0.7.0-alpha.7 — a module's carrier is recognised in the hook (2026-12-20)
 

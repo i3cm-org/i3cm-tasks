@@ -1118,6 +1118,16 @@ pub fn check_rule(host: &dyn Host, params: &Value) -> Result<Value, String> {
     if writes_role(params) {
         check_role_writer(host, &view, id, role)?;
     }
+    // an attached task ends by detaching it, when its cause is gone, not by closing it
+    if role.is_some() && writes_status(params) && is_closed(task) {
+        return Err(error_with(
+            "tasks.status_reserved",
+            422,
+            "a task with a responsible role is not closed; the module detaches it when the cause is gone",
+            "Work on it (in_progress, waiting, notes) and remove the cause, or use the module's own operation to accept the state.",
+            json!({ "id": id, "status": task.get("status") }),
+        ));
+    }
     if commit {
         check_end_state(host, params, &view, id, task, role)?;
     }
@@ -1292,6 +1302,10 @@ fn writes_due(params: &Value) -> bool {
 /// that names it. Only then is the role checked against the object's types, which the writer of
 /// the role reads; an assignee who reads only the task part and changes its status is not held to
 /// types they cannot see.
+fn writes_status(params: &Value) -> bool {
+    events(params).any(|op| op["types"][TASK].get("status").is_some())
+}
+
 fn writes_role(params: &Value) -> bool {
     events(params).any(|op| op["types"][TASK].get("role").is_some())
 }
