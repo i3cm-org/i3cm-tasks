@@ -62,7 +62,7 @@ operations declared today use none of them, nor `content`, `text` or uploads.
 
 | Mechanism | Declared in `module.ts` | What it does |
 |---|---|---|
-| Operations | `complete`, `adoptSeries` (for callers); `advance` (for the series generators); `escalate` (for the schedule); `onDone` (`hookOnly`), `checkRule`, `onSeriesStart`, `onSeriesEnd` (for the hooks) | Run in the caller's identity as one order: `POST /v1/modules/tasks/ops/{op}`; `onDone` only through its hook |
+| Operations | `complete`, `adoptSeries` (for callers); `advance` (for the series generators); `escalate` (for the schedule); `onDone` and `checkRule` (`hookOnly`; `checkRule` reads the order's account as the carrier), `onSeriesStart`, `onSeriesEnd` (for the hooks) | Run in the caller's identity as one order: `POST /v1/modules/tasks/ops/{op}`; `onDone` and `checkRule` only through their hooks |
 | Hooks | `onDone` after every update of a task; `checkRule` at commit of every create, update and `parent` link of a task, and after each such operation for the checks on what it wrote; `onSeriesStart` / `onSeriesEnd` when a task enters or leaves `@seriesRoot` | Run in the identity of the order that triggered them |
 | Schedule | `escalate`, `FREQ=HOURLY` | Runs per tenant as the module's carrier `tasks:system` |
 | Generators | none declared; created at run time by `onSeriesStart` and `adoptSeries`, one per series, named `series:<template id>` | Run `advance` hourly in the identity of the series owner |
