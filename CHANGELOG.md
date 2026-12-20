@@ -7,8 +7,9 @@ read the entry of every version you skip.
 
 - `checkRule` refuses attaching `tasks:Task` to an object that carries another module's type
   (neither `tasks` nor `base`), and detaching it there (new `before` hook on `delete`), unless the
-  order runs as the carrier of one of those modules (from kernel 0.12.9 also a drone of one):
-  `tasks.part_reserved` (422, `params`: `id`, `modules`). Before, a holder of `tasks:worker` could
+  order's identity may write the whole object (every type it carries; a module's operation in its
+  user's identity, for instance) or the order runs as the carrier of one of those modules (from
+  kernel 0.12.9 also a drone of one): `tasks.part_reserved` (422, `params`: `id`, `modules`). Before, a holder of `tasks:worker` could
   put a task on a module's object before the module did, or take the module's task away. Deleting
   the whole object is not affected. A task of one's own about such an object is a task object of
   its own that refers to it with `concerns`.

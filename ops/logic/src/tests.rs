@@ -126,6 +126,9 @@ struct Kernel {
     drones: HashSet<&'static str>,
     /// Objects no identity may write (without rooms).
     unwritable: HashSet<String>,
+    /// Identities that may write each type of an object they see but not the object as a whole
+    /// (without rooms): it carries a type they may not write, or one they cannot see.
+    partial_writers: HashSet<&'static str>,
     /// Objects whose writing the kernel refuses with the given error, unforeseeably for the module.
     refuse: HashMap<String, &'static str>,
     /// (id, name, identity, params) of the module's generators.
@@ -516,6 +519,9 @@ impl Kernel {
             return false;
         };
         if !self.world {
+            if art == "write" && self.partial_writers.contains(who) {
+                return t.is_some();
+            }
             return art == "read"
                 || (!self.no_write.contains(who) && !self.unwritable.contains(id));
         }
@@ -5878,7 +5884,7 @@ fn a_first_attach_writes_nothing_and_the_commit_call_resets_nothing() {
 
 #[test]
 fn a_role_brought_back_is_cleared_only_when_the_modules_carrier_attaches() {
-    let k = Kernel::with(vec![
+    let mut k = Kernel::with(vec![
         attached(
             "rec",
             "dms:Record",
@@ -5888,10 +5894,11 @@ fn a_role_brought_back_is_cleared_only_when_the_modules_carrier_attaches() {
         carrier("dms-carrier", "dms"),
         other("p1"),
     ]);
+    k.partial_writers = ["caller", "dms-carrier"].into();
     let attach = json!({ "phase": "after", "on": "create", "type": TASK, "id": "rec",
         "op": { "op": "attach", "id": "rec", "types": { TASK: { "subject": "s" } } } });
     let role = || k.objects.borrow()["rec"]["parts"][1]["attributes"]["role"].clone();
-    // a person does not attach the task of a dms object at all, so the role stays
+    // a person who may not write the dms part does not attach the task at all, so the role stays
     assert_eq!(
         err_id(check_rule(
             &k.handle("caller", declared("checkRule")),
@@ -6229,7 +6236,7 @@ fn shared_object(id: &str, types: &[&str]) -> Value {
 fn the_task_of_another_modules_object_is_attached_and_detached_only_by_its_modules() {
     let drone = json!({ "id": "dms-drone", "parts": [{ "type": "base:Registered",
         "attributes": { "key": "dms:drone:intake" } }], "references": {}, "_version": 1 });
-    let k = Kernel::with(vec![
+    let mut k = Kernel::with(vec![
         shared_object("doc", &["dms:Document", "tpl:Rendering"]),
         shared_object("mail", &["mail:Mail", "dms:Document"]),
         shared_object("note", &["base:Note"]),
@@ -6240,6 +6247,16 @@ fn the_task_of_another_modules_object_is_attached_and_detached_only_by_its_modul
         drone,
         other("p1"),
     ]);
+    // nobody here may write the whole objects: the modules' carriers only write their own types
+    k.partial_writers = [
+        "p1",
+        "dms-carrier",
+        "tpl-carrier",
+        "mail-carrier",
+        "crm-carrier",
+        "dms-drone",
+    ]
+    .into();
     let attach = |id: &str| {
         json!({ "phase": "after", "on": "create", "type": TASK, "id": id,
             "op": { "op": "attach", "id": id, "types": { TASK: { "subject": "s" } } } })
@@ -6275,7 +6292,24 @@ fn the_task_of_another_modules_object_is_attached_and_detached_only_by_its_modul
     let delete = json!({ "phase": "before", "on": "delete", "type": TASK, "id": "doc",
         "op": { "op": "delete", "id": "doc" } });
     assert!(by("p1", &delete).is_ok());
-    // an object without another module's type: anyone with the rights
-    assert!(by("p1", &attach("note")).is_ok());
-    assert!(by("p1", &detach("note")).is_ok());
+    // an object without another module's type: anyone who may write it
+    assert!(by("other-writer", &attach("note")).is_ok());
+    assert!(by("other-writer", &detach("note")).is_ok());
+    // whoever may write the whole object, e.g. a module's operation in its user's identity
+    assert!(by("other-writer", &attach("doc")).is_ok());
+    assert!(by("other-writer", &detach("doc")).is_ok());
+    // each type it sees writable, the whole not: a type it cannot see, so another module's
+    assert_eq!(err_id(by("p1", &attach("note"))), "tasks.part_reserved");
+    assert_eq!(err_id(by("p1", &detach("note"))), "tasks.part_reserved");
+}
+
+#[test]
+fn an_object_of_base_types_the_caller_may_not_write_stays_free() {
+    let k = Kernel::with(vec![shared_object("note", &["base:Note"])]);
+    // without write at all: not hidden, only base, so tasks leaves it to the kernel's rights
+    let mut k = k;
+    k.no_write = ["p1"].into();
+    let p = json!({ "phase": "after", "on": "create", "type": TASK, "id": "note",
+        "op": { "op": "attach", "id": "note", "types": { TASK: { "subject": "s" } } } });
+    assert!(check_rule(&k.handle("p1", declared("checkRule")), &p).is_ok());
 }

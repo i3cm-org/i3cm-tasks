@@ -1394,13 +1394,28 @@ fn check_role_writer(
     ))
 }
 
-/// The task part of another module's object is that module's: only its carrier (from kernel 0.12.9
-/// also its drones) attaches `tasks:Task` there or detaches it. Otherwise a holder of
-/// `tasks:worker` could put a task on the object before the module does, or take the module's
-/// task away. Deleting the whole object is left to the kernel's rights.
+/// The task part of another module's object is that module's: it is attached or detached there by
+/// whoever may write the whole object (every type it carries, as the kernel's `may` answers, e.g.
+/// a module's operation in its user's identity), or by the carrier of one of its modules (from
+/// kernel 0.12.9 also a drone). Otherwise a holder of `tasks:worker` could put a task on the object
+/// before the module does, or take the module's task away. An object whose types the identity may
+/// each write but not all together carries a type it cannot see, and counts as another module's.
+/// Deleting the whole object is left to the kernel's rights.
 fn check_part_writer(host: &dyn Host, view: &Value, id: &str) -> Result<(), String> {
+    if host.may(id, "write").unwrap_or(false) {
+        return Ok(());
+    }
     let owners = foreign_namespaces(view);
-    if owners.is_empty() || carrier_module(host).is_some_and(|w| owners.contains(&w.as_str())) {
+    if owners.is_empty() {
+        let seen = visible_types(view);
+        let hidden = !seen.is_empty()
+            && seen
+                .iter()
+                .all(|t| host.may(id, &format!("write@{t}")).unwrap_or(false));
+        if !hidden {
+            return Ok(());
+        }
+    } else if carrier_module(host).is_some_and(|w| owners.contains(&w.as_str())) {
         return Ok(());
     }
     Err(error_with(
@@ -1410,6 +1425,25 @@ fn check_part_writer(host: &dyn Host, view: &Value, id: &str) -> Result<(), Stri
         "Create a task of your own and refer to the object with concerns.",
         json!({ "id": id, "modules": owners }),
     ))
+}
+
+/// The types of the object as the identity sees them, `tasks:Task` included.
+fn visible_types(view: &Value) -> Vec<&str> {
+    let listed = view["types"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|t| t["implied"] != true)
+        .map(|t| &t["type"]);
+    let parts = view["parts"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .map(|p| &p["type"]);
+    let mut out: Vec<&str> = listed.chain(parts).filter_map(Value::as_str).collect();
+    out.sort_unstable();
+    out.dedup();
+    out
 }
 
 /// The namespaces of the types of other modules the object carries (not `tasks` nor `base`).
