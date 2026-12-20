@@ -855,6 +855,7 @@ fn dispatch(h: &As, op: &str, params: &Value) -> Result<Value, String> {
         "onSeriesStart" => on_series_start(h, params),
         "onSeriesEnd" => on_series_end(h, params),
         "checkRule" => check_rule(h, params),
+        "unlinkRoleSeries" => unlink_role_series(h, params),
         "ensureTray" => ensure_tray_hook(h, params),
         "migrate" => migrate(h, params),
         "repairTrays" => repair_trays(h),
@@ -6065,4 +6066,137 @@ fn a_task_with_a_role_is_no_part_of_a_series() {
     k.objects.borrow_mut().get_mut("occ").unwrap()["references"] = json!({ "currentOf": ["tpl"] });
     let e = check_rule(&c, &link("occ", "currentOf", "tpl", "tpl", "occ")).unwrap_err();
     assert!(e.contains("\"with\":\"currentOf\""));
+}
+
+#[test]
+fn the_upgrade_unlinks_series_links_of_tasks_with_a_role() {
+    let k = Kernel::with(vec![
+        attached(
+            "run",
+            "backup:Run",
+            json!({ "subject": "s", "status": "open", "role": "backup:operator" }),
+            json!({ "occurrences": ["plain"], "current": ["plain"] }),
+        ),
+        {
+            let mut t = task_view("plain", json!({ "subject": "p", "status": "open" }));
+            t["references"] = json!({ "series": ["run"], "currentOf": ["run"] });
+            t
+        },
+        {
+            // a series without a role keeps its links
+            let mut t = task_view(
+                "tpl",
+                json!({ "subject": "t", "status": "open", "recurrence": "FREQ=DAILY" }),
+            );
+            t["references"] = json!({ "occurrences": ["occ"], "current": ["occ"] });
+            t
+        },
+        {
+            let mut t = task_view("occ", json!({ "subject": "o", "status": "open" }));
+            t["references"] = json!({ "series": ["tpl"], "currentOf": ["tpl"] });
+            t
+        },
+    ]);
+    let c = k.who("tasks-system");
+    let answer =
+        unlink_role_series(&c, &json!({ "on": "upgrade", "module": "tasks", "from": "0.7.0-alpha.9", "to": "0.7.0-alpha.11" }))
+            .unwrap();
+    assert!(answer.get("more").is_none());
+    assert_eq!(
+        answer["unlinked"],
+        json!([{ "id": "run", "ends": ["occurrences", "current"] }])
+    );
+    assert_eq!(answer["failed"], json!([]));
+    let o = k.objects.borrow();
+    for end in ["occurrences", "current"] {
+        assert!(
+            o["run"]["references"][end]
+                .as_array()
+                .is_none_or(|a| a.is_empty()),
+            "{end}"
+        );
+    }
+    assert_eq!(o["tpl"]["references"]["occurrences"], json!(["occ"]));
+    assert_eq!(o["tpl"]["references"]["current"], json!(["occ"]));
+    drop(o);
+    // run again: nothing left
+    let again = unlink_role_series(
+        &c,
+        &json!({ "on": "activate", "module": "tasks", "version": "0.7.0-alpha.11" }),
+    )
+    .unwrap();
+    assert_eq!(again["unlinked"], json!([]));
+}
+
+#[test]
+fn the_upgrade_from_a_version_that_ran_the_hook_does_nothing() {
+    let k = Kernel::with(vec![]);
+    let c = k.who("tasks-system");
+    for from in ["0.7.0-alpha.11", "0.7.0-alpha.12", "0.7.0", "0.8.1"] {
+        let a = unlink_role_series(&c, &json!({ "on": "upgrade", "from": from })).unwrap();
+        assert_eq!(a["skipped"], "current", "{from}");
+    }
+    assert!(k.query_log.borrow().is_empty());
+    // 0.7.0-alpha.10 refuses the links but did not remove them
+    for from in [
+        json!("0.7.0-alpha.10"),
+        json!("0.7.0-alpha.9"),
+        json!("0.6.0"),
+        json!(null),
+        json!("x"),
+    ] {
+        let a = unlink_role_series(&c, &json!({ "on": "upgrade", "from": from })).unwrap();
+        assert!(a.get("skipped").is_none(), "{from}");
+    }
+}
+
+#[test]
+fn a_section_ends_after_a_few_orders_and_goes_on_from_there() {
+    let mut objects = vec![];
+    for i in 0..(ROLE_SERIES_ORDERS * 2 + 3) {
+        objects.push(attached(
+            &format!("r{i:03}"),
+            "backup:Run",
+            json!({ "subject": "s", "status": "open", "role": "backup:operator" }),
+            json!({ "occurrences": ["x"] }),
+        ));
+    }
+    let k = Kernel::with(objects);
+    let c = k.who("tasks-system");
+    let mut params = json!({ "on": "upgrade", "from": "0.7.0-alpha.9" });
+    let mut total = 0;
+    let mut sections = 0;
+    loop {
+        let a = unlink_role_series(&c, &params).unwrap();
+        let n = a["unlinked"].as_array().unwrap().len();
+        assert!(n <= ROLE_SERIES_ORDERS);
+        total += n;
+        sections += 1;
+        if a.get("more").is_none() {
+            break;
+        }
+        params["state"] = a["state"].clone();
+        params["section"] = json!(sections);
+    }
+    assert_eq!(total, ROLE_SERIES_ORDERS * 2 + 3);
+    assert_eq!(sections, 3);
+}
+
+#[test]
+fn the_upgrade_works_in_sections() {
+    let mut objects = vec![];
+    for i in 0..(ROLE_SERIES_PAGES * 100 + 5) {
+        objects.push(task_view(
+            &format!("t{i:05}"),
+            json!({ "subject": "s", "status": "open" }),
+        ));
+    }
+    let k = Kernel::with(objects);
+    let c = k.who("tasks-system");
+    let first =
+        unlink_role_series(&c, &json!({ "on": "upgrade", "from": "0.7.0-alpha.9" })).unwrap();
+    assert_eq!(first["more"], true);
+    let next = json!({ "on": "upgrade", "from": "0.7.0-alpha.9", "state": first["state"].clone(), "section": 1 });
+    let second = unlink_role_series(&c, &next).unwrap();
+    assert!(second.get("more").is_none());
 }

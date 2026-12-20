@@ -3,6 +3,17 @@
 Notable changes per version of the `tasks` module, newest first. i3cm is not stable before 1.0;
 read the entry of every version you skip.
 
+## 0.7.0-alpha.11 — the upgrade repairs tasks with a role linked into a series (2026-12-20)
+
+- New lifecycle hook `unlinkRoleSeries` (`activate`, `upgrade`, as `tasks:system`): removes the
+  links `series`, `occurrences`, `current` and `currentOf` of tasks with a role, which versions up to
+  0.7.0-alpha.9 let someone write by hand and which 0.7.0-alpha.10 refuses on every change of such a
+  task. It works in sections well within the kernel's time limit (at most 10 orders each), can run
+  twice, and ends at once for an upgrade from 0.7.0-alpha.11 or later; a tenant on 0.7.0-alpha.10
+  gets the scan too. A task it cannot read is reported in `failed` and left for an administrator.
+  An unlinking the kernel refuses (such as `lock.held`) fails the section and holds the module's
+  sync in that tenant until the cause is gone; the next sync goes on from there.
+
 ## 0.7.0-alpha.10 — a task with a role is no part of a series (2026-12-20)
 
 - `checkRule` also runs at commit when a task is linked into a series (ends `series`,
@@ -10,8 +21,9 @@ read the entry of every version you skip.
   `tasks.role_not_allowed` with `with` naming the end. Before, only a rule, a parent or subtasks were refused, and
   another task could be linked to an attached task as its occurrence by hand.
 - **Upgrade note:** a task with a role that was already linked this way is refused on every update
-  until the link is removed, as with `parent` and subtasks. The upgrade does not remove it; an
-  administrator unlinks it (operator guide, "Upgrading to 0.7.0-alpha.10"). A module's own order
+  until the link is removed, as with `parent` and subtasks. The upgrade to 0.7.0-alpha.10 does not
+  remove it; 0.7.0-alpha.11 does, and an administrator can unlink it by hand (operator guide,
+  "Upgrading to 0.7.0-alpha.10"). A module's own order
   that unlinks the end and detaches the task in one go is not affected: the check runs on the end
   state of the order.
 
