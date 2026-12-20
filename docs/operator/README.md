@@ -171,7 +171,7 @@ then check:
   of the series generators are `skipped` without failures. After installing 0.6.0, the next run of
   `schedule:escalate` escalates the overdue tasks of before, and an occurrence of 0.5 can be
   completed and gets its successor. Generators of modules that require `tasks` should show the same
-(not part of this test).
+  (not part of the server test on 0.12.6).
 
 ## The module's account: `tasks:system`
 
