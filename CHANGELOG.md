@@ -8,9 +8,10 @@ read the entry of every version you skip.
 - New lifecycle hook `unlinkRoleSeries` (`activate`, `upgrade`, as `tasks:system`): removes the
   links `series`, `occurrences`, `current` and `currentOf` of tasks with a role, which versions up to
   0.7.0-alpha.9 let someone write by hand and which 0.7.0-alpha.10 refuses on every change of such a
-  task. It works in sections of 1,000 tasks, can run twice, and ends at once for an upgrade from
-  0.7.0-alpha.10 or later. A task whose unlinking the kernel refuses is reported in `failed` and
-  left for an administrator; the module sync goes through.
+  task. It works in sections well within the kernel's time limit (at most 10 orders each), can run
+  twice, and ends at once for an upgrade from 0.7.0-alpha.11 or later; a tenant on 0.7.0-alpha.10
+  gets the scan too. A task it cannot read or unlink is reported in `failed` and left for an
+  administrator; the module sync goes through.
 
 ## 0.7.0-alpha.10 — a task with a role is no part of a series (2026-12-20)
 

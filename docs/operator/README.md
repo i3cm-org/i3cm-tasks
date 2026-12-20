@@ -72,7 +72,7 @@ module room or carrier is created, and the carrier keeps its profile. From 0.7.0
 declares lifecycle hooks (`activate`, `upgrade`): they remove series links of tasks with a role
 that earlier versions let someone write by hand
 ([Tasks with a role linked into a series](#upgrading-to-070-alpha10-tasks-with-a-role-linked-into-a-series)),
-in sections, and end at once when the tenant ran 0.7.0-alpha.10 or later before. Apart from that an
+in sections, and end at once when the tenant ran 0.7.0-alpha.11 or later before. Apart from that an
 upgrade migrates no data, and all tasks, deadlines and series stay as they are. The series generators of existing series (see below) keep running, except
 after tasks 0.5 ran on the kernel 0.12.0: see [Upgrading from 0.5 to 0.6.0](#upgrading-from-05-to-060).
 

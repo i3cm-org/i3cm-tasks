@@ -2685,8 +2685,12 @@ mod tests;
 
 /// The ends that tie a task into a series; a task with a role has none of them.
 const SERIES_ENDS: [&str; 4] = ["series", "occurrences", "current", "currentOf"];
-/// Pages of 100 tasks one section of `unlinkRoleSeries` reads.
-const ROLE_SERIES_PAGES: usize = 10;
+/// Pages of 100 tasks one section of `unlinkRoleSeries` reads at most.
+const ROLE_SERIES_PAGES: usize = 5;
+/// Tasks with a role one section reads one by one, and orders it writes, at most: a section must
+/// end well within the kernel's time limit (a small order takes up to about 0.7 s).
+const ROLE_SERIES_READS: usize = 200;
+const ROLE_SERIES_ORDERS: usize = 10;
 
 /// `M.m.p` with an optional `-alpha.N`, ordered so that a release follows its pre-releases.
 fn version_key(text: &str) -> Option<(u64, u64, u64, u64)> {
@@ -2713,12 +2717,16 @@ fn version_key(text: &str) -> Option<(u64, u64, u64, u64)> {
 /// series links (`SERIES_ENDS`) of tasks with a role, which versions before 0.7.0-alpha.10 let
 /// someone write by hand and which later versions refuse on every change of such a task.
 ///
-/// - `upgrade` from a readable version of 0.7.0-alpha.10 or later ends at once: such links cannot
-///   have come up since.
-/// - Otherwise it reads the tasks in sections of `ROLE_SERIES_PAGES` pages, answering `{more:
-///   true, state: {after}}` until the last one; a section run twice finds nothing left to do.
-/// - A task whose unlinking the kernel refuses is named in `failed` (with the error) and left as
-///   it is, so that the upgrade itself goes through; the operator guide says how to repair it.
+/// - `upgrade` from a readable version of 0.7.0-alpha.11 or later ends at once: the hook ran then
+///   already, and such links cannot have come up since (0.7.0-alpha.10 refuses them but declared no
+///   hook, so a tenant on it still needs the scan).
+/// - Otherwise it reads the tasks in sections, answering `{more: true, state: {after}}` until the
+///   last one. A section ends after `ROLE_SERIES_PAGES` pages, `ROLE_SERIES_READS` tasks with a
+///   role or `ROLE_SERIES_ORDERS` orders, whichever comes first, with `after` the last task it
+///   finished; a section run twice finds nothing left to do.
+/// - A task the hook cannot read, or whose unlinking the kernel refuses, is named in `failed`
+///   (with the error) and left as it is, so that the upgrade itself goes through; the operator
+///   guide says how to repair it. Only a failing query of the tasks fails the hook.
 ///
 /// Answers `{unlinked: [{id, ends}], failed: [{id, error}]}` for the section, with `more` and
 /// `state` while tasks are left.
@@ -2727,13 +2735,14 @@ pub fn unlink_role_series(host: &dyn Host, params: &Value) -> Result<Value, Stri
         && params["from"]
             .as_str()
             .and_then(version_key)
-            .is_some_and(|v| v >= (0, 7, 0, 10))
+            .is_some_and(|v| v >= (0, 7, 0, 11))
     {
         return Ok(json!({ "skipped": "current" }));
     }
     let mut after = state_after(params).map(Value::from).unwrap_or(Value::Null);
     let mut unlinked = vec![];
     let mut failed = vec![];
+    let (mut reads, mut orders) = (0, 0);
     for _ in 0..ROLE_SERIES_PAGES {
         let page = host.query(TASK, &json!({ "where": "", "after": after, "limit": 100 }))?;
         for item in page["items"].as_array().into_iter().flatten() {
@@ -2741,37 +2750,58 @@ pub fn unlink_role_series(host: &dyn Host, params: &Value) -> Result<Value, Stri
                 continue;
             };
             if part(item, TASK).and_then(|t| text(t, "role")).is_none() {
+                after = json!(id);
                 continue;
             }
-            let view = host.get(id)?;
-            let mut ends = vec![];
-            for end in SERIES_ENDS {
-                if !end_of(host, &view, id, end)?.is_empty() {
-                    ends.push(end);
+            if reads >= ROLE_SERIES_READS || orders >= ROLE_SERIES_ORDERS {
+                return Ok(json!({ "more": true, "state": { "after": after },
+                    "unlinked": unlinked, "failed": failed }));
+            }
+            reads += 1;
+            let found = host.get(id).and_then(|view| {
+                let mut ends = vec![];
+                for end in SERIES_ENDS {
+                    if !end_of(host, &view, id, end)?.is_empty() {
+                        ends.push(end);
+                    }
                 }
-            }
+                Ok(ends)
+            });
+            let ends = match found {
+                Ok(ends) => ends,
+                Err(e) => {
+                    failed.push(json!({ "id": id, "error": error_id_of(e) }));
+                    after = json!(id);
+                    continue;
+                }
+            };
             if ends.is_empty() {
+                after = json!(id);
                 continue;
             }
+            orders += 1;
             let ops: Vec<Value> = ends
                 .iter()
                 .map(|end| json!({ "op": "unlink", "id": id, "end": end }))
                 .collect();
             match host.order(&Value::Array(ops)) {
                 Ok(_) => unlinked.push(json!({ "id": id, "ends": ends })),
-                Err(e) => {
-                    let error = serde_json::from_str::<Value>(&e)
-                        .ok()
-                        .and_then(|v| v.get("error_id").cloned())
-                        .unwrap_or(Value::String(e));
-                    failed.push(json!({ "id": id, "error": error }));
-                }
+                Err(e) => failed.push(json!({ "id": id, "error": error_id_of(e) })),
             }
+            after = json!(id);
         }
-        after = page["next"].clone();
-        if after.is_null() {
+        if page["next"].is_null() {
             return Ok(json!({ "unlinked": unlinked, "failed": failed }));
         }
+        after = page["next"].clone();
     }
     Ok(json!({ "more": true, "state": { "after": after }, "unlinked": unlinked, "failed": failed }))
+}
+
+/// The `error_id` of a kernel error, or its text when it is none.
+fn error_id_of(e: String) -> Value {
+    serde_json::from_str::<Value>(&e)
+        .ok()
+        .and_then(|v| v.get("error_id").cloned())
+        .unwrap_or(Value::String(e))
 }

@@ -6129,15 +6129,17 @@ fn the_upgrade_unlinks_series_links_of_tasks_with_a_role() {
 }
 
 #[test]
-fn the_upgrade_from_a_version_that_refuses_the_links_does_nothing() {
+fn the_upgrade_from_a_version_that_ran_the_hook_does_nothing() {
     let k = Kernel::with(vec![]);
     let c = k.who("tasks-system");
-    for from in ["0.7.0-alpha.10", "0.7.0-alpha.11", "0.7.0", "0.8.1"] {
+    for from in ["0.7.0-alpha.11", "0.7.0-alpha.12", "0.7.0", "0.8.1"] {
         let a = unlink_role_series(&c, &json!({ "on": "upgrade", "from": from })).unwrap();
         assert_eq!(a["skipped"], "current", "{from}");
     }
     assert!(k.query_log.borrow().is_empty());
+    // 0.7.0-alpha.10 refuses the links but did not remove them
     for from in [
+        json!("0.7.0-alpha.10"),
         json!("0.7.0-alpha.9"),
         json!("0.6.0"),
         json!(null),
@@ -6146,6 +6148,38 @@ fn the_upgrade_from_a_version_that_refuses_the_links_does_nothing() {
         let a = unlink_role_series(&c, &json!({ "on": "upgrade", "from": from })).unwrap();
         assert!(a.get("skipped").is_none(), "{from}");
     }
+}
+
+#[test]
+fn a_section_ends_after_a_few_orders_and_goes_on_from_there() {
+    let mut objects = vec![];
+    for i in 0..(ROLE_SERIES_ORDERS * 2 + 3) {
+        objects.push(attached(
+            &format!("r{i:03}"),
+            "backup:Run",
+            json!({ "subject": "s", "status": "open", "role": "backup:operator" }),
+            json!({ "occurrences": ["x"] }),
+        ));
+    }
+    let k = Kernel::with(objects);
+    let c = k.who("tasks-system");
+    let mut params = json!({ "on": "upgrade", "from": "0.7.0-alpha.9" });
+    let mut total = 0;
+    let mut sections = 0;
+    loop {
+        let a = unlink_role_series(&c, &params).unwrap();
+        let n = a["unlinked"].as_array().unwrap().len();
+        assert!(n <= ROLE_SERIES_ORDERS);
+        total += n;
+        sections += 1;
+        if a.get("more").is_none() {
+            break;
+        }
+        params["state"] = a["state"].clone();
+        params["section"] = json!(sections);
+    }
+    assert_eq!(total, ROLE_SERIES_ORDERS * 2 + 3);
+    assert_eq!(sections, 3);
 }
 
 #[test]

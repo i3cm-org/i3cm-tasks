@@ -400,14 +400,19 @@ arrives, as `tasks:system`, inside the order of the module sync. Up to 0.7.0-alp
 `role` could be linked with a series by hand; from 0.7.0-alpha.10 `checkRule` refuses every change
 of such a task. The hook removes these links:
 
-- an `upgrade` from a readable version of 0.7.0-alpha.10 or later ends at once (`{skipped:
-  "current"}`): such links cannot have come up since;
-- otherwise it reads the tasks, 1,000 per section (the kernel commits each section and calls the
-  hook again with `state`), and for each task with a `role` unlinks the ends `series`,
+- an `upgrade` from a readable version of 0.7.0-alpha.11 or later ends at once (`{skipped:
+  "current"}`): the hook ran then already. A tenant on 0.7.0-alpha.10, which refuses the links but
+  did not remove them, gets the scan;
+- otherwise it reads the tasks in sections that stay well within the kernel's time limit (at most
+  500 tasks, 200 tasks with a role and 10 orders each; the kernel commits each section and calls
+  the hook again with `state`), and for each task with a `role` unlinks the ends `series`,
   `occurrences`, `current` and `currentOf` in an order of its own. The tasks at the other end stay
   as they are (an occurrence loses its `series`). A section that runs twice finds nothing left;
-- a task whose unlinking the kernel refuses is named in `failed` with its error and left as it is,
-  so that the module sync goes through; the operator guide says how to repair it by hand.
+- a task the hook cannot read, or whose unlinking the kernel refuses, is named in `failed` with
+  its error and left as it is, so that the module sync goes through; the operator guide says how
+  to repair it by hand. Only a failing query of the tasks fails the hook. A frozen task keeps its
+  links (the kernel leaves out writes on frozen objects in a lifecycle hook) and may still be
+  named in `unlinked`; the sync's `frozenSkipped` names it.
 
 It answers `{unlinked: [{id, ends}], failed: [{id, error}]}` for its section, with `more: true`
 and `state: {after}` while tasks are left. Tasks without a role are not touched, series included.
