@@ -64,9 +64,11 @@ task will give access ([decision 0012](docs/decisions/0012-interim-version-witho
    rights.
 
 **Upgrading from 0.5:** install the signed 0.6.0 package explicitly before, or right at, the first
-start on kernel 0.12.0; the kernel image does not bundle it. If a server ran kernel 0.12.0 with
-tasks 0.5, series generators (also those of modules that require `tasks`) came to rest
-after three hours: resume them after installing 0.6.0 ([CHANGELOG](CHANGELOG.md)).
+start on a kernel of the 0.12 line; the kernel images up to 0.12.7 do not bundle it. Until then
+tasks 0.5 is not loaded. On kernel 0.12.1 and later its runs are skipped and nothing rests; only on
+kernel 0.12.0 did series generators (also those of modules that require `tasks`) come to rest
+after three hours and need resuming after installing 0.6.0
+([operator guide](docs/operator/README.md#upgrading-from-05-to-060)).
 
 **Giving access by hand:** a tenant administrator creates a room, places the tasks in it and assigns
 `tasks:assignee` to the person at that room (`POST /v1/assignments` with `room`). Giving
@@ -140,11 +142,10 @@ Details for tenant administrators: [Interim version 0.6.0](docs/tenant-admin/REA
   [the room of the next occurrence](docs/developer/operations.md#the-room-of-the-next-occurrence).
 - **Escalation:** every hour overdue tasks and deadlines against us whose reminder date has come
   get `escalatedAt`, and their `escalateTo` targets become assignees
-  ([operations.md](docs/developer/operations.md#escalate)). On kernel 0.12.0 a run fails as a
-  whole while another account holds a lock on an overdue task; after three such runs
-  `schedule:escalate` rests until a tenant administrator resumes it
-  (`POST /v1/generators/{id}/resume`). Kernel 0.12.1 is to count such conflicts no longer as
-  failures.
+  ([operations.md](docs/developer/operations.md#escalate)). A lock another account holds on an
+  overdue task makes the run write nothing; on kernel 0.12.1 and later that counts as no failure
+  and the run is repeated later (on kernel 0.12.0 three such runs rested `schedule:escalate` until
+  a tenant administrator resumed it).
 
 ## Frozen tasks
 

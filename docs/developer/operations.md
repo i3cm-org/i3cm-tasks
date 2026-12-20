@@ -316,8 +316,9 @@ may not write (`not_writable`; only `write@tasks:Task` is asked, so a type of an
 on the same task needs no right of the module's account), one too large for any run (`oversized`). Any other refusal ends the
 run with the kernel's error and `params.task`; nothing is escalated then. Such a failed run counts
 for the kernel: after three in a row `schedule:escalate` rests until a tenant administrator resumes
-it. On kernel 0.12.0 a lock another account holds on an overdue task is such a refusal (module code
-cannot see locks); kernel 0.12.1 is to count such conflicts no longer as failures.
+it. A lock another account holds on an overdue task is such a refusal (module code cannot see locks), but
+the kernel counts it as no failure from 0.12.1 and repeats the run later from 0.12.5; on kernel
+0.12.0 it counted.
 
 Answer `{"escalated": [ids], "skipped": [{"id", "reason"}], "truncated": true | false}`;
 `truncated` is true when the run stopped at the candidate limit.

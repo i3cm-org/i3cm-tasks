@@ -90,20 +90,26 @@ module sync creates `tasks-trays` also in tenants where the module is already ac
 
 ## Upgrading from 0.5 to 0.6.0
 
-Install the signed 0.6.0 package explicitly, before or right at the first start on the kernel 0.12.0
-(`i3cm-server module install tasks-0.6.0.tar.gz`, in force after the next start). The kernel image
-0.12.0 does not bundle 0.6.0, and a 0.5 you installed by hand would be kept; either way tasks would
-not load on that kernel and its series would come to rest. If that happened, the kernel left out tasks 0.5 and every module that requires `tasks`:
+Install the signed 0.6.0 package explicitly, before or right at the first start on a kernel of the
+0.12 line (`i3cm-server module install tasks-0.6.0.tar.gz`, in force after the next start). The kernel
+images up to 0.12.7 do not bundle 0.6.0, and a 0.5 you installed by hand would be kept. tasks 0.5
+does not load on the kernel 0.12 (`module.conditions_unsupported` for the profile
+`tasks:assignee`); the kernel leaves it out, and every module that requires `tasks`, until 0.6.0 is
+installed.
 
-- `schedule:escalate` (and the schedules of those modules) was deleted; installing 0.6.0 creates it
-  anew and active, without its earlier run log. Nothing was escalated meanwhile.
-- The series generators (and other generators that call those modules) failed every hour and came
-  to rest after three failed runs.
+**Kernel 0.12.1 and later** (checked on 0.12.6): while tasks is left out, its runs are logged as
+`skipped` and count as no failure. `schedule:escalate` and the series generators are kept and stay
+active; nothing rests and nothing is deleted. Nothing is escalated and no occurrence is created
+meanwhile. After installing 0.6.0 the next run of `schedule:escalate` escalates what became overdue,
+and completing a current occurrence creates its successor again. Nothing to resume.
 
-After installing 0.6.0, as tenant administrator in every tenant: list the generators
-(`GET /v1/generators`) and resume each resting one of `tasks` and of the modules that require it
-(`POST /v1/generators/{id}/resume`). Kernel 0.12.1 is to skip such runs without counting them as
-failures.
+**Kernel 0.12.0 only:** there, the kernel deleted `schedule:escalate` (and the schedules of the
+modules that require `tasks`); installing 0.6.0 creates it anew and active, without its earlier run
+log. The series generators (and other generators that call those modules) failed every hour and
+came to rest after three failed runs. After installing 0.6.0, as tenant administrator in every
+tenant: list the generators (`GET /v1/generators`) and resume each resting one of `tasks` and of the
+modules that require it (`POST /v1/generators/{id}/resume`). Better: do not run tasks 0.5 on the
+kernel 0.12.0 at all.
 
 ## Testing on a server
 
@@ -154,14 +160,15 @@ then check:
   `pending` and keep the generator active; once the right is given, the next run creates the
   successor. Three runs refused by the kernel (an owner who may create only in a room above the
   occurrence's) rest the generator, and no fourth run happens until it is resumed. A lock held by
-  another account on an overdue task for three runs rests `schedule:escalate` on kernel 0.12.0;
-  after the lock is released, nothing is escalated until `POST /v1/generators/{id}/resume`, then all
-  is. A resting series generator is replaced by an active one when someone who may write the
+  another account on an overdue task does not rest `schedule:escalate` on kernel 0.12.5 and later:
+  the run writes nothing, and a later pass runs it again; once the lock is released, the task is
+  escalated. (On kernel 0.12.0 three such runs rested it until resumed.) A resting series generator is replaced by an active one when someone who may write the
   template and create tasks adopts the series.
-- **Upgrade from 0.5:** on a server that ran kernel 0.12.0 with tasks 0.5 for more than three hours,
-  `GET /v1/generators` shows no `schedule:escalate` and the series generators resting; after
-  installing 0.6.0, `schedule:escalate` is new and active, the series generators rest until resumed
-  and then advance again. Generators of modules that require `tasks` show the same.
+- **Upgrade from 0.5:** on a kernel of 0.12.1 or later with tasks 0.5 kept, `GET /v1/modules`
+  shows tasks not loaded (`module.conditions_unsupported`), and the runs of `schedule:escalate` and
+  of the series generators are `skipped` without failures. After installing 0.6.0, the next run of
+  `schedule:escalate` escalates the overdue tasks of before, and an occurrence of 0.5 can be
+  completed and gets its successor. Generators of modules that require `tasks` show the same.
 
 ## The module's account: `tasks:system`
 
@@ -239,9 +246,9 @@ result and error). For module generators the kernel keeps a notice for the tenan
   `rights.denied` for an owner who may create only in single rooms) fails; after three failures in
   a row the generator rests. Remove the cause, then resume it, or let someone adopt the series.
 - `schedule:escalate` rests: check that `tasks:system` is active, then resume it. On kernel 0.12.0 a
-  run fails as a whole while someone holds a lock on an overdue task, so a lock held for three
-  hours rests the escalation of the whole tenant until it is resumed. Kernel 0.12.1 is to count
-  such conflicts no longer as failures.
+  run failed as a whole while someone held a lock on an overdue task, so a lock held for three
+  hours rested the escalation of the whole tenant until it was resumed. From kernel 0.12.1 such
+  conflicts count as no failure, and from 0.12.5 the run is simply repeated later.
 
 The module writes no log lines of its own. Answers of runs (for example the ids a run of `escalate`
 escalated) appear in the generator's run log.
