@@ -8,9 +8,12 @@ read the entry of every version you skip.
 - `checkRule` also runs at commit when a task is linked into a series (ends `series`,
   `occurrences`, `current` and `currentOf`) and refuses it for a task with a `role`:
   `tasks.role_not_allowed` with `with` naming the end. Before, only a rule, a parent or subtasks were refused, and
-  another task could be linked to an attached task as its occurrence by hand. A task with a role
-  that is already linked this way is refused on every update until the link is removed, as with
-  `parent` and subtasks.
+  another task could be linked to an attached task as its occurrence by hand.
+- **Upgrade note:** a task with a role that was already linked this way is refused on every update
+  until the link is removed, as with `parent` and subtasks. The upgrade does not remove it; an
+  administrator unlinks it (operator guide, "Upgrading to 0.7.0-alpha.10"). A module's own order
+  that unlinks the end and detaches the task in one go is not affected: the check runs on the end
+  state of the order.
 
 ## 0.7.0-alpha.9 — waitingFor follows the status (2026-12-20)
 

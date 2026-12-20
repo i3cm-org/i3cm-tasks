@@ -18,6 +18,7 @@ how the module is built is in [../architecture.md](../architecture.md).
 | backups | [Backups](#backups) |
 | the interim version 0.6.0 | [Interim version 0.6.0](#interim-version-060) |
 | upgrading from 0.5 | [Upgrading from 0.5 to 0.6.0](#upgrading-from-05-to-060) |
+| upgrading to 0.7.0-alpha.10 | [Tasks with a role linked into a series](#upgrading-to-070-alpha10-tasks-with-a-role-linked-into-a-series) |
 | checking 0.6.0 on a test instance | [Testing on a server](#testing-on-a-server) |
 | kernel 0.12 | [Planned](#planned-in-progress) |
 
@@ -89,6 +90,27 @@ module sync creates `tasks-trays` also in tenants where the module is already ac
 - **Where it fits:** test instances. It is not suitable for tenants in which people work on their
   tasks with `tasks:assignee` alone.
 - It declares no lifecycle hooks: installing it migrates no data.
+
+## Upgrading to 0.7.0-alpha.10: tasks with a role linked into a series
+
+From 0.7.0-alpha.10 a task with a `role` (a task another module attached to its object) is no part
+of a series. Up to 0.7.0-alpha.9 someone could still link such a task by hand with a series, at
+one of the ends `series`, `occurrences`, `current` or `currentOf`. After the upgrade, every
+change to such a task is refused with `tasks.role_not_allowed` (`params.with` names the end), the
+status included, until the link is gone. The module that attached the task can still detach it
+when the cause is gone, in an order that also removes the link.
+
+The upgrade does not remove these links itself: a pre-release declares no lifecycle hooks. To
+repair a task, a tenant administrator removes the link in an order, one operation per end the
+error names:
+
+```json
+[{ "op": "unlink", "id": "<task>", "end": "occurrences" }]
+```
+
+The task the link pointed to stays as it is (an occurrence loses its `series`). Links like these
+only came from writing the reference by hand; the module itself never links a task with a role
+into a series.
 
 ## Upgrading from 0.5 to 0.6.0
 
