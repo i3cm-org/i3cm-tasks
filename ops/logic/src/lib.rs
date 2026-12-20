@@ -1083,7 +1083,13 @@ fn needs_create(template: &str) -> String {
 /// when it is changed on a running series; a responsible role must be well formed and fit the
 /// object (`check_role`); a task attached to an existing object needs someone responsible.
 /// Refuses the whole order otherwise.
+///
+/// The same operation also runs as an `after` hook on create, update and a link of `parent`: there
+/// it makes only the checks that depend on what the operation wrote (both dates, the role's module,
+/// another module's object under a task), on the state right after it. Kernels before 0.12.9 give
+/// commit hooks no `op`, so the commit call alone would never see what was written.
 pub fn check_rule(host: &dyn Host, params: &Value) -> Result<Value, String> {
+    let commit = params["phase"] != "after";
     let Some(id) = params["id"].as_str() else {
         return Ok(json!({ "ok": true }));
     };
@@ -1102,27 +1108,15 @@ pub fn check_rule(host: &dyn Host, params: &Value) -> Result<Value, String> {
             json!({ "id": id }),
         ));
     }
-    if let Some(rule) = task.get("recurrence").and_then(Value::as_str) {
-        Rule::parse(rule.trim()).map_err(rule_error)?;
-    }
     let role = text(task, "role");
     if let Some(role) = role {
-        check_role(host, &view, id, task, role, writes_role(params))?;
-    } else if let Some(parent) = first_end(&view, "parent") {
-        // a parent the caller cannot read is left to the kernel's own checks
-        let parent_role = host
-            .get(&parent)
-            .ok()
-            .and_then(|p| part(&p, TASK).and_then(|t| text(t, "role").map(String::from)));
-        if parent_role.is_some() {
-            return Err(error_with(
-                "tasks.role_not_allowed",
-                422,
-                "a task with a responsible role cannot be the parent of subtasks",
-                "Create the task on its own and refer to the module's object with concerns.",
-                json!({ "id": id, "with": "parent", "parent": parent }),
-            ));
-        }
+        check_role_module(&view, id, role, writes_role(params))?;
+    }
+    if writes_role(params) {
+        check_role_writer(host, &view, id, role)?;
+    }
+    if commit {
+        check_end_state(host, params, &view, id, task, role)?;
     }
     // the task part of another module's object hung under a task would make that object a part of
     // the task's whole (rights over the whole); refused when an order creates, attaches or links
@@ -1139,9 +1133,44 @@ pub fn check_rule(host: &dyn Host, params: &Value) -> Result<Value, String> {
             json!({ "id": id, "type": foreign, "parent": parent }),
         ));
     }
+    Ok(json!({ "ok": true }))
+}
+
+/// The checks of `checkRule` on the end state of the order: the rule, a role's limits, a parent
+/// with a role, and someone responsible for an attached task (the attach is seen only from kernel
+/// 0.12.9 on, which gives commit hooks the operations).
+fn check_end_state(
+    host: &dyn Host,
+    params: &Value,
+    view: &Value,
+    id: &str,
+    task: &Map<String, Value>,
+    role: Option<&str>,
+) -> Result<(), String> {
+    if let Some(rule) = task.get("recurrence").and_then(Value::as_str) {
+        Rule::parse(rule.trim()).map_err(rule_error)?;
+    }
+    if role.is_some() {
+        check_role(host, view, id, task)?;
+    } else if let Some(parent) = first_end(view, "parent") {
+        // a parent the caller cannot read is left to the kernel's own checks
+        let parent_role = host
+            .get(&parent)
+            .ok()
+            .and_then(|p| part(&p, TASK).and_then(|t| text(t, "role").map(String::from)));
+        if parent_role.is_some() {
+            return Err(error_with(
+                "tasks.role_not_allowed",
+                422,
+                "a task with a responsible role cannot be the parent of subtasks",
+                "Create the task on its own and refer to the module's object with concerns.",
+                json!({ "id": id, "with": "parent", "parent": parent }),
+            ));
+        }
+    }
     if events(params).any(|op| op["op"] == "attach")
         && role.is_none()
-        && end_of(host, &view, id, "assignees")?.is_empty()
+        && end_of(host, view, id, "assignees")?.is_empty()
     {
         return Err(error_with(
             "tasks.no_responsible",
@@ -1151,7 +1180,7 @@ pub fn check_rule(host: &dyn Host, params: &Value) -> Result<Value, String> {
             json!({ "id": id }),
         ));
     }
-    Ok(json!({ "ok": true }))
+    Ok(())
 }
 
 /// The operations behind a hook call: in phase `commit` every event of the order on the object
@@ -1232,19 +1261,10 @@ fn role_namespace(role: &str) -> Option<&str> {
     (ns_ok && name_ok).then_some(ns)
 }
 
-/// A task with a responsible role belongs to a process of another module: the role is a profile
-/// name; when the order writes it (`written`), of a module whose type the object carries. The task
-/// is neither a series nor a subtask, nor the whole of subtasks. A series would not carry the
-/// module's type on, and `parent` is `@partOf`: the module's object would become part of another
-/// task, or other tasks part of it.
-fn check_role(
-    host: &dyn Host,
-    view: &Value,
-    id: &str,
-    task: &Map<String, Value>,
-    role: &str,
-    written: bool,
-) -> Result<(), String> {
+/// A role must be a profile name `<ns>:<name>`; when the operation writes it, of a module whose type
+/// the object carries. The module's type must be on the object by then: attach it before or
+/// together with the role.
+fn check_role_module(view: &Value, id: &str, role: &str, written: bool) -> Result<(), String> {
     let carried = view["parts"]
         .as_array()
         .into_iter()
@@ -1261,6 +1281,81 @@ fn check_role(
             json!({ "id": id, "role": role }),
         ));
     }
+    Ok(())
+}
+
+/// The role of another module's object is that module's to set: only its carrier writes `role`
+/// (also `null`), and a set role must be of the carrier's own module. Whoever holds the role may
+/// work on the task (status, notes) but not hand it on by changing the role.
+fn check_role_writer(
+    host: &dyn Host,
+    view: &Value,
+    id: &str,
+    role: Option<&str>,
+) -> Result<(), String> {
+    let owners: Vec<&str> = foreign_namespaces(view);
+    if owners.is_empty() {
+        return Ok(());
+    }
+    let writer = carrier_module(host);
+    let allowed = match (writer.as_deref(), role) {
+        (Some(w), Some(r)) => role_namespace(r) == Some(w) && owners.contains(&w),
+        (Some(w), None) => owners.contains(&w),
+        (None, _) => false,
+    };
+    if allowed {
+        return Ok(());
+    }
+    Err(error_with(
+        "tasks.role_reserved",
+        403,
+        "the role of another module's object is set only by that module",
+        "Work on the task (status, notes) and leave the role to the module; it hands the task on.",
+        json!({ "id": id }),
+    ))
+}
+
+/// The namespaces of the types of other modules the object carries (not `tasks` nor `base`).
+fn foreign_namespaces(view: &Value) -> Vec<&str> {
+    let listed = view["types"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .map(|t| &t["type"]);
+    let parts = view["parts"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .map(|p| &p["type"]);
+    let mut out: Vec<&str> = listed
+        .chain(parts)
+        .filter_map(Value::as_str)
+        .filter_map(|t| t.split_once(':').map(|(ns, _)| ns))
+        .filter(|ns| *ns != "tasks" && *ns != "base")
+        .collect();
+    out.sort_unstable();
+    out.dedup();
+    out
+}
+
+/// The module whose carrier the order runs as: the account carries `base:Registered` with the key
+/// `<module>:<name>`. `None` for anyone else, or when the account cannot be read.
+fn carrier_module(host: &dyn Host) -> Option<String> {
+    let account = host.get(&host.me()).ok()?;
+    let key = part(&account, "base:Registered").and_then(|r| text(r, "key").map(String::from))?;
+    key.split_once(':').map(|(ns, _)| ns.to_string())
+}
+
+/// A task with a responsible role belongs to a process of another module. It is neither a series
+/// nor a subtask, nor the whole of subtasks: a series would not carry the module's type on, and
+/// `parent` is `@partOf`: the module's object would become part of another task, or other tasks
+/// part of it.
+fn check_role(
+    host: &dyn Host,
+    view: &Value,
+    id: &str,
+    task: &Map<String, Value>,
+) -> Result<(), String> {
     let refuse = |with: &str| {
         Err(error_with(
             "tasks.role_not_allowed",

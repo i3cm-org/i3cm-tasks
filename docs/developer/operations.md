@@ -12,7 +12,7 @@ code is in the kernel's
 | `advance` | the generator of each series, hourly | `advance` |
 | `escalate` | the schedule, hourly, as `tasks:system` | `escalate` |
 | `onDone` | hook only (`hookOnly`): `tasks:Task`, `update`, phase `after` | `on_done` |
-| `checkRule` | hook: `tasks:Task`, `create` (also `attach`), `update`, and `link` at the ends `parent` and `subtasks`, phase `commit` | `check_rule` |
+| `checkRule` | hook: `tasks:Task`, `create` (also `attach`), `update`, and `link` at the ends `parent` and `subtasks`, phase `commit`; also phase `after` on `create`, `update` and `link` at the end `parent` | `check_rule` |
 | `onSeriesStart` | filter hook: `@seriesRoot`, `enter` | `on_series_start` |
 | `onSeriesEnd` | filter hook: `@seriesRoot`, `leave` | `on_series_end` |
 
@@ -96,7 +96,16 @@ under a parent (since 0.7.0-alpha.5; for the task at each end of the link), on t
   `tasks.unsupported_rrule` (`params`: `part`, `reason`);
 - the task has a `role` that is not a profile name `<ns>:<name>`, or, when the order writes the
   role, one of a module whose type the object carries as the identity sees it (`tasks` itself does
-  not count): `tasks.role_invalid` (`params`: `id`, `role`);
+  not count): `tasks.role_invalid` (`params`: `id`, `role`). The module's type must be on the
+  object when the role is written: attach it before or together with the role;
+- the order writes `role` (also `null`) on an object that carries a type of another module, and
+  the order does not run as the carrier of that module, or sets a role of another module:
+  `tasks.role_reserved` (403, `params`: `id`; since 0.7.0-alpha.6). Whoever holds the role works on
+  the task (status, notes) but does not hand it on; the module does. The carrier is recognised by
+  `base:Registered` on the order's account (`<module>:<name>`); an account the hook cannot read
+  counts as no carrier. Any write of `role` counts, also of the value it has: clients that send
+  whole parts leave `role` out unless they change it. A tenant administrator cannot change the role
+  either; the module's own operations do;
 - the task has a `role` and a `recurrence`, a `parent` or subtasks, or its parent task (when the
   identity may read it) has a `role`: `tasks.role_not_allowed` (`params`: `id`, `with`:
   `recurrence`, `parent` or `subtasks`; `with: "parent"` and `parent` when the parent has the role);
@@ -109,8 +118,21 @@ under a parent (since 0.7.0-alpha.5; for the task at each end of the link), on t
   `tasks.no_responsible` (`params`: `id`). Objects created together with the task are not checked
   for this. The attach is looked for among all events of the order (`triggers`).
 
-The hook does not run when only references change (`link`, `unlink`): a parent linked later is not
-checked. Answer `{"ok": true}`.
+Unlinking is not checked: it cannot break these rules. Answer `{"ok": true}`.
+
+**After each operation.** The checks that depend on what an operation wrote (both dates, the
+module of a written role, another module's object hung under a task) need the operation. Kernels
+before 0.12.9 give commit hooks only `{phase, on, type, id}` per event, without `op`. Therefore
+`checkRule` also runs as an `after` hook on `create`, `update` and `link` at the end
+`parent`, where the kernel passes `op`. There it makes only those checks (and `tasks.role_reserved`), on the state right after
+the operation; the checks on the end state (a rule, a role with a series, parent or subtasks, a
+parent with a role, someone responsible) stay at commit, because a later operation of the same
+order may still settle them. Consequences:
+
+- `due` and `dueDate` must be settled within the operation that writes one of them: write
+  `due: null` or `dueDate: null` in the same update, not in a later operation of the order.
+- `tasks.no_responsible` needs to see the attach and is checked from kernel 0.12.9 on; on earlier
+  kernels a task attached without a role or an assignee is not refused.
 
 ## Series
 
@@ -359,6 +381,7 @@ caller may read and write.
 | `tasks.unsupported_rrule` | 422 | the rule has parts the module does not support (`params`: `part`, `reason`) |
 | `tasks.no_room` | 422 | there is no room the next occurrence of a series may be created in (internal: `complete`, `onDone` and `adoptSeries` turn it into `"pending": true` without a reason, `advance` into `pending` with `reason: "no_room"`) |
 | `tasks.due_and_due_date` | 422 | an order wrote `due` or `dueDate`, and the task carries both; clear one in the same order (`params`: `id`) |
+| `tasks.role_reserved` | 403 | `role` of another module's object written by someone other than that module's carrier (`params`: `id`) |
 | `tasks.role_invalid` | 422 | `role` is not a profile name of a module whose type the object carries (`params`: `id`, `role`) |
 | `tasks.role_not_allowed` | 422 | a task with a `role` has a rule, a parent or subtasks, or a subtask is hung under it (`params`: `id`, `with`; `parent` in the second case) |
 | `tasks.part_not_allowed` | 422 | the task part of another module's object was hung under a task (`params`: `id`, `type`, `parent`) |

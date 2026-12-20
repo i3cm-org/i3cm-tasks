@@ -3,6 +3,25 @@
 Notable changes per version of the `tasks` module, newest first. i3cm is not stable before 1.0;
 read the entry of every version you skip.
 
+## 0.7.0-alpha.6 — checks on what was written run after the operation (2026-12-20)
+
+- Fix: on kernels before 0.12.9 commit hooks get no `op`, so `checkRule` at commit never saw what an
+  order wrote. A task could carry both `due` and `dueDate`, a written role was not checked against
+  the object's types, and `tasks.part_not_allowed` did not fire. `checkRule` now also runs as an
+  `after` hook on `create`, `update` and the `parent` link and makes these checks there, on the
+  state right after the operation. The end-state checks stay at commit.
+- `due` and `dueDate` must be settled in the operation that writes one of them (`due: null` or
+  `dueDate: null` in the same update).
+- `tasks.no_responsible` (attach without role or assignee) is only enforced from kernel 0.12.9 on.
+- New refusal `tasks.role_reserved` (403): on an object that carries another module's type, only
+  that module's carrier writes `role` (also `null`), and only a role of its own module. The holder
+  of a role may work on the task but no longer hand it on by changing the role. Any write of
+  `role` counts, also of an unchanged value: send `role` only to change it.
+- A role is checked against the object's types right after the operation that writes it: attach
+  the module's type before or together with the role.
+- Upgrade: tasks created on alpha.4 or alpha.5 may carry both dates; find them with
+  `due.exists() and dueDate.exists()` and clear one (`due: null` for a task due on a day).
+
 ## 0.7.0-alpha.5 — checkRule on parent links (2026-12-20)
 
 - `checkRule` also runs when a task is linked under a parent (hooks on `link` at the ends `parent`

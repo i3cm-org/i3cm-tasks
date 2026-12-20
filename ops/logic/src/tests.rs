@@ -195,6 +195,12 @@ fn task_view(id: &str, attrs: Value) -> Value {
     json!({ "id": id, "room": "r1", "parts": [{ "type": TASK, "attributes": attrs }], "references": {}, "_version": 1 })
 }
 
+/// The account of a module's carrier: it carries `base:Registered` with the key `<module>:system`.
+fn carrier(id: &str, module: &str) -> Value {
+    json!({ "id": id, "parts": [{ "type": "base:Registered", "attributes": { "key": format!("{module}:system") } }],
+        "references": {}, "_version": 1 })
+}
+
 fn other(id: &str) -> Value {
     json!({ "id": id, "parts": [], "references": {}, "_version": 1 })
 }
@@ -5112,7 +5118,10 @@ fn a_role_must_name_a_profile_of_a_module_the_object_carries() {
             json!({ "subject": "s", "status": "open", "role": "mail:processOwner" }),
         ),
     ]);
-    let c = k.who("caller");
+    k.objects
+        .borrow_mut()
+        .insert("mail-carrier".into(), carrier("mail-carrier", "mail"));
+    let c = k.who("mail-carrier");
     let role_of = |id: &str| {
         k.objects.borrow()[id]["parts"]
             .as_array()
@@ -5515,4 +5524,207 @@ fn a_task_on_an_object_with_base_types_may_be_hung_under_a_task() {
     let link = json!({ "id": "person", "on": "link", "end": "parent",
         "triggers": [{ "on": "link", "end": "parent", "op": { "op": "link", "reference": "tasks:Task.parent", "from": "person", "to": "mine" } }] });
     assert!(check_rule(&k.who("caller"), &link).is_ok());
+}
+
+/// Parameters as kernel 0.12.8 gives a commit hook: `triggers` without the operation.
+fn commit_without_op(id: &str, on: &str) -> Value {
+    json!({ "phase": "commit", "on": on, "type": TASK, "id": id,
+        "triggers": [{ "phase": "commit", "on": on, "type": TASK, "id": id }] })
+}
+
+fn after(id: &str, op: Value) -> Value {
+    json!({ "phase": "after", "on": "update", "type": TASK, "id": id, "op": op })
+}
+
+#[test]
+fn the_checks_on_what_was_written_run_after_the_operation_where_the_kernel_gives_it() {
+    let k = Kernel::with(vec![
+        task_view(
+            "both",
+            json!({ "status": "open", "dueDate": "2026-12-24", "due": "2026-12-24T09:00:00Z" }),
+        ),
+        attached(
+            "chan",
+            "dms:Channel",
+            json!({ "subject": "s", "status": "open", "role": "mail:processOwner" }),
+            json!({}),
+        ),
+    ]);
+    let c = k.who("caller");
+    // the commit call cannot see what was written without the operation
+    assert!(check_rule(&c, &commit_without_op("both", "update")).is_ok());
+    let e = check_rule(
+        &c,
+        &after(
+            "both",
+            json!({ "op": "update", "id": "both", "types": { TASK: { "due": "2026-12-24T09:00:00Z" } } }),
+        ),
+    );
+    assert_eq!(err_id(e), "tasks.due_and_due_date");
+    let e = check_rule(
+        &c,
+        &after(
+            "chan",
+            json!({ "op": "update", "id": "chan", "types": { TASK: { "role": "mail:processOwner" } } }),
+        ),
+    );
+    assert_eq!(err_id(e), "tasks.role_invalid");
+    // an operation that writes neither passes after it, too
+    assert!(
+        check_rule(
+            &c,
+            &after(
+                "both",
+                json!({ "op": "update", "id": "both", "types": { TASK: { "status": "done" } } })
+            )
+        )
+        .is_ok()
+    );
+}
+
+#[test]
+fn after_an_operation_only_what_it_wrote_is_checked_the_end_state_at_commit() {
+    let k = Kernel::with(vec![
+        attached(
+            "series",
+            "mail:CutRecord",
+            json!({ "subject": "s", "status": "open", "role": "mail:processOwner", "recurrence": "FREQ=WEEKLY" }),
+            json!({}),
+        ),
+        attached(
+            "bare",
+            "mail:CutRecord",
+            json!({ "subject": "s", "status": "open" }),
+            json!({}),
+        ),
+    ]);
+    k.objects
+        .borrow_mut()
+        .insert("mail-carrier".into(), carrier("mail-carrier", "mail"));
+    let c = k.who("mail-carrier");
+    let role = json!({ "op": "update", "id": "series", "types": { TASK: { "role": "mail:processOwner" } } });
+    // a later operation of the order may still clear the rule: not refused after the first one
+    assert!(check_rule(&c, &after("series", role)).is_ok());
+    assert_eq!(
+        err_id(check_rule(&c, &commit_without_op("series", "update"))),
+        "tasks.role_not_allowed"
+    );
+    // an assignee may still be linked later in the order
+    let attach = json!({ "phase": "after", "on": "create", "type": TASK, "id": "bare",
+        "op": { "op": "attach", "id": "bare", "types": { TASK: { "subject": "s" } } } });
+    assert!(check_rule(&c, &attach).is_ok());
+}
+
+#[test]
+fn another_modules_object_linked_under_a_task_is_refused_after_the_link() {
+    let k = Kernel::with(vec![
+        attached(
+            "record",
+            "dms:Record",
+            json!({ "subject": "s", "status": "open" }),
+            json!({ "parent": ["mine"] }),
+        ),
+        task_view("mine", json!({ "subject": "m", "status": "open" })),
+    ]);
+    let c = k.who("caller");
+    let link = json!({ "phase": "after", "on": "link", "type": TASK, "id": "record", "end": "parent", "other": "mine",
+        "reference": "tasks:Task.parent", "op": { "op": "link", "reference": "tasks:Task.parent", "from": "record", "to": "mine" } });
+    assert_eq!(err_id(check_rule(&c, &link)), "tasks.part_not_allowed");
+    // the commit call of kernel 0.12.8 does not know it was a link: nothing to hold it to
+    assert!(check_rule(&c, &commit_without_op("record", "link")).is_ok());
+}
+
+#[test]
+fn only_the_carrier_of_the_objects_module_writes_its_role() {
+    let k = Kernel::with(vec![
+        attached(
+            "chan",
+            "dms:Channel",
+            json!({ "subject": "s", "status": "open", "role": "dms:stockResponsible" }),
+            json!({}),
+        ),
+        task_view("plain", json!({ "subject": "s", "status": "open" })),
+        carrier("dms-carrier", "dms"),
+        carrier("mail-carrier", "mail"),
+    ]);
+    let writes = |values: Value| {
+        after(
+            "chan",
+            json!({ "op": "update", "id": "chan", "types": { TASK: values } }),
+        )
+    };
+    let role = writes(json!({ "role": "dms:stockResponsible" }));
+    // the holder of the role hands the task on within the same module: refused
+    assert_eq!(
+        err_id(check_rule(&k.who("caller"), &role)),
+        "tasks.role_reserved"
+    );
+    assert_eq!(
+        err_id(check_rule(&k.who("mail-carrier"), &role)),
+        "tasks.role_reserved"
+    );
+    assert!(check_rule(&k.who("dms-carrier"), &role).is_ok());
+    // clearing the role is the module's, too
+    let cleared = writes(json!({ "role": null }));
+    {
+        let mut o = k.objects.borrow_mut();
+        let parts = o.get_mut("chan").unwrap()["parts"].as_array_mut().unwrap();
+        parts[1]["attributes"]
+            .as_object_mut()
+            .unwrap()
+            .remove("role");
+    }
+    assert_eq!(
+        err_id(check_rule(&k.who("caller"), &cleared)),
+        "tasks.role_reserved"
+    );
+    assert!(check_rule(&k.who("dms-carrier"), &cleared).is_ok());
+    // work on the task without the role stays open to the holder
+    assert!(check_rule(&k.who("caller"), &writes(json!({ "status": "done" }))).is_ok());
+}
+
+#[test]
+fn the_modules_own_writes_pass_after_the_operation() {
+    let k = Kernel::with(vec![
+        task_view(
+            "legacy",
+            json!({ "status": "open", "dueDate": "2026-12-24", "due": "2026-12-24T09:00:00Z" }),
+        ),
+        task_view("next", json!({ "status": "open", "dueDate": "2026-12-31" })),
+    ]);
+    let c = k.who("caller");
+    // completing or escalating a task of an earlier version that carries both dates
+    let done = after(
+        "legacy",
+        json!({ "op": "update", "id": "legacy", "types": { TASK: { "status": "done", "doneAt": "2026-12-20T10:00:00Z" } } }),
+    );
+    assert!(check_rule(&c, &done).is_ok());
+    let escalated = after(
+        "legacy",
+        json!({ "op": "update", "id": "legacy", "types": { TASK: { "escalatedAt": "2026-12-20T10:00:00Z" } } }),
+    );
+    assert!(check_rule(&c, &escalated).is_ok());
+    // a successor due on a day
+    let created = json!({ "phase": "after", "on": "create", "type": TASK, "id": "next",
+        "op": { "op": "create", "ref": "next", "types": { TASK: { "status": "open", "dueDate": "2026-12-31" } } } });
+    assert!(check_rule(&c, &created).is_ok());
+}
+
+#[test]
+fn an_account_the_hook_cannot_read_is_no_carrier() {
+    let k = Kernel::with(vec![attached(
+        "chan",
+        "dms:Channel",
+        json!({ "subject": "s", "status": "open", "role": "dms:stockResponsible" }),
+        json!({}),
+    )]);
+    // "ghost" is not among the objects: reading the account fails
+    let role = after(
+        "chan",
+        json!({ "op": "update", "id": "chan", "types": { TASK: { "role": "dms:stockResponsible" } } }),
+    );
+    assert_eq!(
+        err_id(check_rule(&k.who("ghost"), &role)),
+        "tasks.role_reserved"
+    );
 }
