@@ -27,7 +27,7 @@ naming an escalation target gives nobody access to it.** Read [Interim version 0
 before you install it; it is meant for test instances, not for tenants in which people work on their
 tasks with `tasks:assignee` alone.
 
-**Tasks of other modules (0.7.0-alpha.1).** A module can attach a task to one of its objects and name
+**Tasks of other modules (since 0.7.0-alpha.1; views since 0.7.0-alpha.2).** A module can attach a task to one of its objects and name
 a responsible role: one of its own profiles, such as `mail:processOwner`. Whoever holds that profile
 is responsible for that module's tasks, and the profile, not `tasks`, gives them access; they find these tasks in the views
 `open` and `roles` (by role), not yet in `mine` ([Where the task shows](../developer/types.md#where-the-task-shows)). Assign it like any

@@ -5,7 +5,7 @@ a mandatory module: it ships with the i3cm base, is active in every tenant from 
 other modules may depend on it (`import { Task } from "@i3cm/tasks"`).
 
 In one paragraph: one type `tasks:Task` serves for to-dos and tasks alike, with assignees, status,
-dates and subtasks; a weighted deadline is the facet `tasks:Deadline` on the same object; eleven
+dates and subtasks; a weighted deadline is the facet `tasks:Deadline` on the same object; thirteen
 views list tasks by what matters now (mine, due, overdue, deadline book, resubmissions, ...); a
 calendar page shows all dates; tasks with a recurrence rule produce their next occurrence when the
 current one is done; overdue tasks are escalated every hour. The module's code is a WebAssembly

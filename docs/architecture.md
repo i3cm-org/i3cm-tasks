@@ -12,7 +12,7 @@ flowchart TB
   subgraph Decl["i3cm/ (read by the kernel)"]
     M["module.ts<br/>profiles, carrier, filter,<br/>operations, hooks, schedule"]
     T["types/tasks.ts<br/>Task, Deadline"]
-    A["aspects/tasks.ts<br/>11 views"]
+    A["aspects/tasks.ts<br/>13 views"]
     I["i18n/de.ftl, en.ftl"]
     U["ui/tasks.html + ui/*.ts<br/>templates, calendar page"]
   end
@@ -40,7 +40,7 @@ flowchart TB
 | `module.ts` | Name `tasks`, `requires: ["base"]`, `mandatory: true`, `version: "0.7.0-alpha.2"`; the rooms `tasks` and `tasks-trays`; the module colour (`color`, starting at entry 1 of the colour set the modules share; declared for the kernel to come, the current kernel ignores it); five profiles; the carrier `system`; the named filters `seriesRoot` and `open`; eight operations (`onDone` for hooks only), five hooks, one schedule |
 | `types/tasks.ts` | `tasks:Task` and the facet `tasks:Deadline` ([types](developer/types.md)) |
 | `index.ts` | Re-exports the types, so other modules import them from `@i3cm/tasks` |
-| `aspects/tasks.ts` | Eleven views ([ui](developer/ui.md#views)) |
+| `aspects/tasks.ts` | Thirteen views ([ui](developer/ui.md#views)) |
 | `i18n/{de,en}.ftl` | Display texts of types, enum values, view labels and the calendar |
 | `ui/tasks.html` | Snippet templates per view and type, and the page `tasks` (calendar) |
 | `ui/tasks.ts`, `calendar.ts`, `calendar-model.ts` | Browser code: the component `<tasks-calendar>` |
