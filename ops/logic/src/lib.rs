@@ -12,7 +12,7 @@
 
 pub mod rrule;
 
-use chrono::{DateTime, Duration, SecondsFormat, Utc};
+use chrono::{DateTime, Duration, NaiveDate, SecondsFormat, Utc};
 use serde_json::{Map, Value, json};
 
 pub use rrule::{Rule, RuleError};
@@ -121,6 +121,24 @@ fn time(v: Option<&Value>) -> Option<DateTime<Utc>> {
 /// Attributes of one type part of an object view.
 fn part<'a>(view: &'a Value, t: &str) -> Option<&'a Map<String, Value>> {
     view["parts"].as_array()?.iter().find(|p| p["type"] == t)?["attributes"].as_object()
+}
+
+/// A task is closed when it is done or cancelled: it leaves the views of open tasks, is not
+/// escalated, and its series goes on.
+fn is_closed(task: &Map<String, Value>) -> bool {
+    matches!(text(task, "status"), Some("done" | "cancelled"))
+}
+
+/// The `due` of a task due on a day without a time: noon UTC of that day, so that the day in UTC
+/// (by which views group) is the day itself, and it lies on that day in every zone from UTC-11 to
+/// UTC+11.
+pub fn noon_of(day: NaiveDate) -> DateTime<Utc> {
+    day.and_hms_opt(12, 0, 0).expect("noon exists").and_utc()
+}
+
+fn day(v: Option<&Value>) -> Option<NaiveDate> {
+    v.and_then(Value::as_str)
+        .and_then(|s| NaiveDate::parse_from_str(s, "%Y-%m-%d").ok())
 }
 
 fn text<'a>(attrs: &'a Map<String, Value>, key: &str) -> Option<&'a str> {
@@ -300,8 +318,7 @@ fn template_of(view: &Value, id: &str) -> Option<String> {
 }
 
 fn needs_next(view: &Value) -> bool {
-    part(view, TASK)
-        .is_some_and(|t| text(t, "status") == Some("done") && text(t, "advancedAt").is_none())
+    part(view, TASK).is_some_and(|t| is_closed(t) && text(t, "advancedAt").is_none())
 }
 
 /// A series whose template, or the parent task of whose current occurrence, is frozen ends: the
@@ -1242,8 +1259,8 @@ pub fn complete(host: &dyn Host, params: &Value) -> Result<Value, String> {
     ))
 }
 
-/// Hook `onDone` (after update of a task): a done task without `doneAt` gets it, and the series
-/// goes on as after `complete`; a task set back from done loses `doneAt`. Its own updates find
+/// Hook `onDone` (after update of a task): a closed task (done or cancelled) without `doneAt` gets
+/// it, and the series goes on as after `complete`; a task opened again loses `doneAt`. Its own updates find
 /// nothing left to do, which ends the chain of hooks.
 pub fn on_done(host: &dyn Host, params: &Value) -> Result<Value, String> {
     let Some(id) = params["id"].as_str() else {
@@ -1253,7 +1270,7 @@ pub fn on_done(host: &dyn Host, params: &Value) -> Result<Value, String> {
     let Some(task) = part(&view, TASK) else {
         return Ok(json!({ "changed": false }));
     };
-    let done = text(task, "status") == Some("done");
+    let done = is_closed(task);
     let has_done_at = text(task, "doneAt").is_some();
     if !done && has_done_at {
         host.order(&json!([{ "op": "update", "id": id, "types": { TASK: { "doneAt": null } } }]))?;
@@ -1274,6 +1291,40 @@ pub fn on_done(host: &dyn Host, params: &Value) -> Result<Value, String> {
         }
         Err(e) => Err(e),
     }
+}
+
+/// Hook `onDue` (after create and update of a task): keeps `due` at noon UTC of `dueDate`. An order
+/// that writes `dueDate` sets `due` to that noon; one that writes another `due` without `dueDate`
+/// makes the task due at that time and clears `dueDate`. Its own update writes exactly that noon,
+/// so the next call finds nothing to do, which ends the chain of hooks.
+pub fn on_due(host: &dyn Host, params: &Value) -> Result<Value, String> {
+    let Some(id) = params["id"].as_str() else {
+        return Ok(json!({ "changed": false }));
+    };
+    let written = &params["op"]["types"][TASK];
+    let writes_day = written.get("dueDate").is_some_and(|v| !v.is_null());
+    let writes_due = written.get("due").is_some();
+    if !writes_day && !writes_due {
+        return Ok(json!({ "id": id, "changed": false }));
+    }
+    let view = host.get(id)?;
+    let Some(task) = part(&view, TASK) else {
+        return Ok(json!({ "id": id, "changed": false }));
+    };
+    let Some(d) = day(task.get("dueDate")) else {
+        return Ok(json!({ "id": id, "changed": false }));
+    };
+    let noon = noon_of(d);
+    if time(task.get("due")) == Some(noon) {
+        return Ok(json!({ "id": id, "changed": false }));
+    }
+    let values = if writes_day {
+        json!({ "due": stamp(noon) })
+    } else {
+        json!({ "dueDate": null })
+    };
+    host.order(&json!([{ "op": "update", "id": id, "types": { TASK: values } }]))?;
+    Ok(json!({ "id": id, "changed": true }))
 }
 
 /// Filter hook `onSeriesStart` (a task entered `@seriesRoot`): a template gets its generator in the
@@ -1429,10 +1480,10 @@ fn latest_occurrence(host: &dyn Host, template: &str) -> Result<Option<String>, 
 }
 
 /// Deadlines against us whose reminder date has come (or, without one, whose due date passed).
-pub const ESCALATE_DEADLINES: &str = "direction = 'against_us' and status != 'done' and escalatedAt.empty() and (reminderAt <= now() or (reminderAt.empty() and due < now())) and _frozen = false";
+pub const ESCALATE_DEADLINES: &str = "direction = 'against_us' and status != 'done' and status != 'cancelled' and escalatedAt.empty() and (reminderAt <= now() or (reminderAt.empty() and ((dueDate.exists() and dueDate < today()) or (dueDate.empty() and due < now())))) and _frozen = false";
 /// Overdue tasks; those with a deadline facet are left to `ESCALATE_DEADLINES`.
-pub const ESCALATE_TASKS: &str =
-    "due < now() and status != 'done' and escalatedAt.empty() and _frozen = false";
+/// A task due on a day is overdue from the next day on, in the tenant's time zone.
+pub const ESCALATE_TASKS: &str = "((dueDate.exists() and dueDate < today()) or (dueDate.empty() and due < now())) and status != 'done' and status != 'cancelled' and escalatedAt.empty() and _frozen = false";
 
 /// Why a task cannot be escalated now, as far as can be told before writing: gone since the query,
 /// frozen, or its task part not writable for the handle's identity. Only `tasks:Task` is asked: a
@@ -1721,7 +1772,7 @@ pub fn escalate_with(host: &dyn Host, places: bool) -> Result<Value, String> {
 }
 
 /// The type parts of the next occurrence: `subject` and `description` (not the rule, which stays on
-/// the template), status `open`, the new `due`, `plannedAt`, `deferredTo` and a deadline's
+/// the template), status `open`, the new `due` (and `dueDate`, for a task due on a day), `plannedAt`, `deferredTo` and a deadline's
 /// `reminderAt` shifted by the same distance (dropped when the completed task had no `due`), and
 /// the deadline facet if the completed task carried one.
 pub fn next_occurrence(
@@ -1738,6 +1789,14 @@ pub fn next_occurrence(
         }
     }
     t.insert("status".into(), json!("open"));
+    // a task due on a day keeps being due on a day: the day of the next date, at noon UTC
+    let next_due = if day(task.get("dueDate")).is_some() {
+        let d = next_due.date_naive();
+        t.insert("dueDate".into(), json!(d.to_string()));
+        noon_of(d)
+    } else {
+        next_due
+    };
     t.insert("due".into(), json!(stamp(next_due)));
     if let Some(s) = shift {
         for k in ["plannedAt", "deferredTo"] {

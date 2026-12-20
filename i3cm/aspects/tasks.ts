@@ -1,7 +1,7 @@
 import { aspect } from "@i3cm/lib";
 
 const taskNode = {
-  attributes: { subject: "subject", status: "status", due: "due", deferredTo: "deferredTo",
+  attributes: { subject: "subject", status: "status", due: "due", dueDate: "dueDate", deferredTo: "deferredTo",
     followUpAt: "followUpAt", plannedAt: "plannedAt", waitingFor: "waitingFor", escalatedAt: "escalatedAt", role: "role",
     subtaskCount: "subtasks.count()" },
   subNodes: { subtasks: { path: "subtasks", folder: true, dropType: "tasks:Task" } },
@@ -15,49 +15,49 @@ const taskNode = {
 
 /** My tasks: open tasks assigned to me or one of my groups, by status. */
 export const mine = aspect("mine", {
-  entry: { type: "tasks:Task", groupBy: ["status"], where: "assignees = %me and status != 'done'" },
+  entry: { type: "tasks:Task", groupBy: ["status"], where: "assignees = %me and status != 'done' and status != 'cancelled'" },
   nodes: { "tasks:Task": taskNode },
 });
 
 /** Due and overdue: open tasks with a due date, by due day. */
 export const due = aspect("due", {
-  entry: { type: "tasks:Task", groupBy: ["due.toString().substring(0, 10)"], where: "due.exists() and status != 'done'" },
+  entry: { type: "tasks:Task", groupBy: ["due.toString().substring(0, 10)"], where: "due.exists() and status != 'done' and status != 'cancelled'" },
   nodes: { "tasks:Task": taskNode },
 });
 
 /** Upcoming: open tasks due within the next seven days. */
 export const upcoming = aspect("upcoming", {
-  entry: { type: "tasks:Task", groupBy: ["due.toString().substring(0, 10)"], where: "due >= now() and due <= today() + 7 days and status != 'done'" },
+  entry: { type: "tasks:Task", groupBy: ["due.toString().substring(0, 10)"], where: "((dueDate.exists() and dueDate >= today() and dueDate <= today() + 7 days) or (dueDate.empty() and due >= now() and due <= today() + 7 days)) and status != 'done' and status != 'cancelled'" },
   nodes: { "tasks:Task": taskNode },
 });
 
-/** Overdue: open tasks whose due date has passed. */
+/** Overdue: open tasks whose due date has passed (a task due on a day: from the next day on). */
 export const overdue = aspect("overdue", {
-  entry: { type: "tasks:Task", groupBy: ["due.toString().substring(0, 10)"], where: "due < now() and status != 'done'" },
+  entry: { type: "tasks:Task", groupBy: ["due.toString().substring(0, 10)"], where: "((dueDate.exists() and dueDate < today()) or (dueDate.empty() and due < now())) and status != 'done' and status != 'cancelled'" },
   nodes: { "tasks:Task": taskNode },
 });
 
 const deadlineNode = {
-  attributes: { subject: "subject", due: "due", direction: "direction", reminderAt: "reminderAt",
+  attributes: { subject: "subject", due: "due", dueDate: "dueDate", direction: "direction", reminderAt: "reminderAt",
     status: "status", basis: "basis", escalatedAt: "escalatedAt" },
   tabs: { assignees: { path: "assignees" }, concerns: { path: "concerns" }, escalateTo: { path: "escalateTo" } },
 };
 
 /** Deadline book: open weighted deadlines, by month of the task's due date. */
 export const deadlines = aspect("deadlines", {
-  entry: { type: "tasks:Deadline", groupBy: ["due.toString().substring(0, 7)"], where: "status != 'done'" },
+  entry: { type: "tasks:Deadline", groupBy: ["due.toString().substring(0, 7)"], where: "status != 'done' and status != 'cancelled'" },
   nodes: { "tasks:Deadline": deadlineNode },
 });
 
 /** Deadline reminders: open weighted deadlines whose advance reminder date has come. */
 export const deadlineReminders = aspect("deadlineReminders", {
-  entry: { type: "tasks:Deadline", groupBy: ["reminderAt.toString().substring(0, 10)"], where: "reminderAt <= now() and status != 'done'" },
+  entry: { type: "tasks:Deadline", groupBy: ["reminderAt.toString().substring(0, 10)"], where: "reminderAt <= now() and status != 'done' and status != 'cancelled'" },
   nodes: { "tasks:Deadline": deadlineNode },
 });
 
 /** Resubmissions: open tasks put aside until a date, by that day. */
 export const resubmissions = aspect("resubmissions", {
-  entry: { type: "tasks:Task", groupBy: ["deferredTo.toString().substring(0, 10)"], where: "deferredTo.exists() and status != 'done'" },
+  entry: { type: "tasks:Task", groupBy: ["deferredTo.toString().substring(0, 10)"], where: "deferredTo.exists() and status != 'done' and status != 'cancelled'" },
   nodes: { "tasks:Task": taskNode },
 });
 
@@ -67,16 +67,16 @@ export const followUps = aspect("followUps", {
   nodes: { "tasks:Task": taskNode },
 });
 
-/** Open: every task that is not done, by status. */
+/** Open: every task that is neither done nor cancelled, by status. */
 export const open = aspect("open", {
-  entry: { type: "tasks:Task", groupBy: ["status"], where: "status != 'done'" },
+  entry: { type: "tasks:Task", groupBy: ["status"], where: "status != 'done' and status != 'cancelled'" },
   nodes: { "tasks:Task": taskNode },
 });
 
 /** By role: open tasks another module attached to an object of its process, by responsible role.
  *  Whoever holds the role reads them through the module's profile. */
 export const roles = aspect("roles", {
-  entry: { type: "tasks:Task", groupBy: ["role"], where: "role.exists() and status != 'done'" },
+  entry: { type: "tasks:Task", groupBy: ["role"], where: "role.exists() and status != 'done' and status != 'cancelled'" },
   nodes: { "tasks:Task": taskNode },
 });
 
@@ -88,13 +88,13 @@ export const projects = aspect("projects", {
 
 /** Escalated: open tasks that were escalated, by day of escalation. */
 export const escalated = aspect("escalated", {
-  entry: { type: "tasks:Task", groupBy: ["escalatedAt.toString().substring(0, 10)"], where: "escalatedAt.exists() and status != 'done'" },
+  entry: { type: "tasks:Task", groupBy: ["escalatedAt.toString().substring(0, 10)"], where: "escalatedAt.exists() and status != 'done' and status != 'cancelled'" },
   nodes: { "tasks:Task": taskNode },
 });
 
 /** Escalated to me: open tasks that name me or one of my groups as escalation target, by due day.
  *  Escalation targets see such tasks before and after the escalation. */
 export const escalatedToMe = aspect("escalatedToMe", {
-  entry: { type: "tasks:Task", groupBy: ["due.toString().substring(0, 10)"], where: "escalateTo = %me and status != 'done'" },
+  entry: { type: "tasks:Task", groupBy: ["due.toString().substring(0, 10)"], where: "escalateTo = %me and status != 'done' and status != 'cancelled'" },
   nodes: { "tasks:Task": taskNode },
 });

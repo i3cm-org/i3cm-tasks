@@ -12,6 +12,7 @@ code is in the kernel's
 | `advance` | the generator of each series, hourly | `advance` |
 | `escalate` | the schedule, hourly, as `tasks:system` | `escalate` |
 | `onDone` | hook only (`hookOnly`): `tasks:Task`, `update`, phase `after` | `on_done` |
+| `onDue` | hook only (`hookOnly`): `tasks:Task`, `create` and `update`, phase `after` | `on_due` |
 | `checkRule` | hook: `tasks:Task`, `create` (also `attach`) and `update`, phase `commit` | `check_rule` |
 | `onSeriesStart` | filter hook: `@seriesRoot`, `enter` | `on_series_start` |
 | `onSeriesEnd` | filter hook: `@seriesRoot`, `leave` | `on_series_end` |
@@ -21,9 +22,10 @@ generator owner, or the carrier for the schedule). Calling an operation needs no
 each read and write inside is checked against that identity. No operation is marked
 `impersonates` and none is a data source (`dataSource`).
 
-- `onDone` is marked `hookOnly`: only its hook runs it. A request, a schedule or a call from module
-  code is refused by the kernel with `module.hook_only` (400) before it runs, and `GET /v1/modules`
-  leaves it out. To complete a task from outside, call `complete` or set `status` to `done`.
+- `onDone` and `onDue` are marked `hookOnly`: only their hooks run them. A request, a schedule or a
+  call from module code is refused by the kernel with `module.hook_only` (400) before it runs, and
+  `GET /v1/modules` leaves them out. To complete a task from outside, call `complete` or set
+  `status` to `done`; to cancel it, set `status` to `cancelled`.
 - The other hook and schedule handlers (`checkRule`, `onSeriesStart`, `onSeriesEnd`, `escalate`) can
   still be called directly (`POST /v1/modules/tasks/ops/{op}`); they then do in the caller's identity
   what the hook or schedule would do.
@@ -41,7 +43,7 @@ Answers and errors are JSON. Errors of the module carry `error_id`, `status`, `d
 - **Parameters:** `id` only. A missing `id` or any other key fails with `tasks.bad_params`; the
   next occurrence takes its references from the task, not from parameters.
 - **Rights:** read and write on the task.
-- **Effect:** a task already `done` stays unchanged. Otherwise one update sets `status: "done"`
+- **Effect:** a task already `done` stays unchanged. Otherwise (also a `cancelled` one) one update sets `status: "done"`
   and `doneAt` (now, UTC, seconds). If the task belongs to a series whose rule cannot be parsed,
   `tasks.unsupported_rrule` is returned before anything is written. Then the series step runs
   (below).
@@ -58,8 +60,8 @@ Answers and errors are JSON. Errors of the module carry `error_id`, `status`, `d
 | `"next": null, "seriesNeedsAdoption": true, "series": "<template>"` | the series has no generator; someone must adopt it |
 
 **Series step** (shared with `onDone`): for the template of the task's series (its `series`, or
-the task itself if it carries a rule), if the task is the current occurrence, is done and has no
-`advancedAt`, the next occurrence is created at once only when the identity owns the series
+the task itself if it carries a rule), if the task is the current occurrence, is closed (`done` or
+`cancelled`) and has no `advancedAt`, the next occurrence is created at once only when the identity owns the series
 generator, may create a `tasks:Task` beside it (`may create@tasks:Task`), and the
 task has no deadline facet. Whether a new object may carry `tasks:Deadline` cannot be asked before
 it exists, and a failed write would abort the completion too, so such occurrences are left to the
@@ -70,13 +72,31 @@ generator.
 After every update of a task, in the identity of the order. Parameters from the kernel (`id`).
 Marked `hookOnly`: it cannot be called directly.
 
-- done without `doneAt`: sets `doneAt`, then runs the series step; an unusable rule does not block
-  the status change (`"skipped": "tasks.unsupported_rrule"` in the answer);
-- not done but with `doneAt`: clears `doneAt` (`"reopened": true`);
-- otherwise nothing. Its own writes trigger the hook again and find nothing to do.
+- closed (`done` or `cancelled`) without `doneAt`: sets `doneAt`, then runs the series step; an
+  unusable rule does not block the status change (`"skipped": "tasks.unsupported_rrule"` in the
+  answer);
+- open (`open`, `in_progress`, `waiting`) but with `doneAt`: clears `doneAt` (`"reopened": true`);
+- otherwise nothing (also from `done` to `cancelled` or back). Its own writes trigger the hook
+  again and find nothing to do.
 
-So setting `status` to `done` by form, view, `PATCH` or file has the same effect as `complete`.
-A task created as `done` runs no update hook and gets neither `doneAt` nor a next occurrence.
+So setting `status` to `done` by form, view, `PATCH` or file has the same effect as `complete`, and
+setting it to `cancelled` closes the task the same way: a series goes on with its next occurrence.
+A task created closed runs no update hook and gets neither `doneAt` nor a next occurrence.
+
+## `onDue` (hook)
+
+After every create, attach and update of a task, in the identity of the order. Parameters from the
+kernel (`id`, `op`). Marked `hookOnly`. It keeps `due` at noon UTC of `dueDate`:
+
+- the order wrote `dueDate` (not null) and `due` is not noon UTC of it: sets `due` to that noon
+  (`"changed": true`), also when the order wrote another `due` along with it;
+- the order wrote `due` without `dueDate`, and `due` is not noon UTC of the task's `dueDate`: clears
+  `dueDate`, so the task is due at the time written;
+- otherwise nothing (`"changed": false`), also for an order that writes neither, and for a task
+  without `dueDate`. Its own write is exactly that noon, so the next call finds nothing to do.
+
+Writing `due` needs the same right as writing `dueDate`, so the hook needs no right beyond the
+order's.
 
 ## `checkRule` (commit hook)
 
@@ -297,10 +317,15 @@ UTC. Any other part is refused with `tasks.unsupported_rrule`.
 Schedule, `FREQ=HOURLY`, as the module's carrier `tasks:system` (no parameters). Candidates, in
 this order:
 
-1. `tasks:Deadline` where `direction = 'against_us' and status != 'done' and escalatedAt.empty()
-   and (reminderAt <= now() or (reminderAt.empty() and due < now())) and _frozen = false`;
-2. `tasks:Task` where `due < now() and status != 'done' and escalatedAt.empty() and _frozen =
+1. `tasks:Deadline` where `direction = 'against_us' and status != 'done' and status != 'cancelled'
+   and escalatedAt.empty() and (reminderAt <= now() or (reminderAt.empty() and ((dueDate.exists()
+   and dueDate < today()) or (dueDate.empty() and due < now())))) and _frozen = false`;
+2. `tasks:Task` where `((dueDate.exists() and dueDate < today()) or (dueDate.empty() and due <
+   now())) and status != 'done' and status != 'cancelled' and escalatedAt.empty() and _frozen =
    false`, skipping tasks with a deadline facet (deadlines for us are therefore never escalated).
+
+A task due on a day (`dueDate`) is escalated from the first run of the next day in the tenant's
+time zone (`today()`), not at noon UTC.
 
 For each candidate, the run sets `escalatedAt` and links every `escalateTo` carrier that is not yet
 an assignee to `assignees`. A task without targets is only marked. Emptying `escalatedAt` arms a

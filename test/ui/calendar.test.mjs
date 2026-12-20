@@ -105,6 +105,32 @@ test("done tasks are left out unless asked for; unreadable ones always", async (
   assert.deepEqual((await load(api, from, to, true)).entries.map((e) => e.id).sort(), ["done", "open"]);
 });
 
+test("cancelled tasks are left out like done ones, unless asked for", async () => {
+  const api = fakeApi(({ method, body, query }) => {
+    if (method === "POST") return { objects: body.ids.map((id) => task(id, { subject: id, status: id })) };
+    return query.get("attr") === "due" ? ["open", "cancelled"].map((id) => ({ id, types: ["tasks:Task"], value: "2026-12-07T09:00:00Z" })) : [];
+  });
+  const { from, to } = range("month", new Date(2026, 11, 1));
+  assert.deepEqual((await load(api, from, to)).entries.map((e) => e.id), ["open"]);
+  assert.deepEqual((await load(api, from, to, true)).entries.map((e) => e.id).sort(), ["cancelled", "open"]);
+});
+
+test("a task due on a day stands on that day, without a time; other dates of it keep theirs", async () => {
+  const api = fakeApi(({ method, body, query }) => {
+    if (method === "POST") return { objects: body.ids.map((id) => task(id, { subject: id, status: "open", dueDate: "2026-12-24" }, id === "d" ? { direction: "against_us" } : undefined)) };
+    if (query.get("attr") === "due") return ["t", "d"].map((id) => ({ id, types: id === "d" ? ["tasks:Task", "tasks:Deadline"] : ["tasks:Task"], value: "2026-12-24T12:00:00Z" }));
+    if (query.get("attr") === "plannedAt") return [{ id: "t", types: ["tasks:Task"], value: "2026-12-22T23:30:00Z" }];
+    return [];
+  });
+  const { from, to } = range("month", new Date(2026, 11, 1));
+  const { entries } = await load(api, from, to);
+  assert.deepEqual(entries.map((e) => [e.id, e.kind, e.day, e.allDay]), [
+    ["t", "planned", "2026-12-23", false],
+    ["d", "deadline", "2026-12-24", true],
+    ["t", "due", "2026-12-24", true],
+  ]);
+});
+
 test("full pages are followed with after, at most MAX_PAGES, then the view says it is incomplete", async () => {
   let n = 0;
   const api = fakeApi(({ method, body, query }) => {

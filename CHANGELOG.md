@@ -5,6 +5,16 @@ read the entry of every version you skip.
 
 ## Unreleased
 
+- New status `cancelled` on `tasks:Task` ("Cancelled"): ends a task without a result. Like `done`
+  it closes the task: it leaves the views of open tasks, the named filter `open` and the calendar
+  (unless closed tasks are asked for), is not escalated, gets `doneAt`, and a series goes on with
+  its next occurrence. Views and filters that used `status != 'done'` now also leave out
+  `cancelled`; modules that list open tasks with their own filter should do the same.
+- New attribute `dueDate` (`LocalDate`) on `tasks:Task` for a task due on a day without a time. The
+  new hook `onDue` keeps `due` at noon UTC of that day; writing another `due` without `dueDate`
+  clears it. Such a task is overdue (views `overdue`, `upcoming`, escalation) from the next day on in
+  the tenant's time zone, the calendar shows it on its day without a time, and the next occurrence
+  of a series is due on a day too. The views show `dueDate` ("Due day").
 - Documentation: the operator guide and the README describe the upgrade from 0.5 and locks on
   overdue tasks as the kernel 0.12.1 and later handle them (runs of a module that is not loaded are
   skipped, conflicts count as no failure, nothing rests); the behaviour of the kernel 0.12.0 stays

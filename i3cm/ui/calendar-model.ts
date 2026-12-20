@@ -18,8 +18,10 @@ export interface Entry {
   kind: Kind;
   /** The date as the server gave it (RFC 3339). */
   at: string;
-  /** The local day of `at`, `YYYY-MM-DD`. */
+  /** The local day of `at`, `YYYY-MM-DD`; for a task due on a day, that day (`dueDate`). */
   day: string;
+  /** A due date or deadline on a day without a time (`dueDate`): shown without a clock time. */
+  allDay: boolean;
   title: string;
   status: string | null;
   /** For deadlines and reminders: `against_us` or `for_us`. */
@@ -93,7 +95,8 @@ const attrs = (o: ObjectView | undefined, type: string) => o?.parts?.find((p) =>
 const str = (v: unknown) => (typeof v === "string" ? v : null);
 
 /** All entries between `from` and `to` (exclusive) that the caller may read, sorted by date, then
- *  kind, then title. Tasks that are done are left out unless `done` is set, as in the views.
+ *  kind, then title. Tasks that are closed (done or cancelled) are left out unless `done` is set,
+ *  as in the views.
  *  `truncated` says that a source had more rows than the calendar reads (`PAGE` × `MAX_PAGES`). */
 export async function load(api: Fetch, from: Date, to: Date, done = false): Promise<{ entries: Entry[]; truncated: boolean }> {
   const last = stamp(new Date(to.getTime() - 1000));
@@ -129,11 +132,12 @@ export async function load(api: Fetch, from: Date, to: Date, done = false): Prom
     if (!o) continue;
     const task = attrs(o, "tasks:Task");
     const status = str(task.status);
-    if (status === "done" && !done) continue;
+    if ((status === "done" || status === "cancelled") && !done) continue;
     const hasDeadline = (s.types ?? []).includes("tasks:Deadline") || o.parts?.some((p) => p.type === "tasks:Deadline") === true;
     const k: Kind = kind === "due" && hasDeadline ? "deadline" : kind;
+    const dueDay = kind === "due" ? str(task.dueDate) : null;
     entries.push({
-      id: s.id, kind: k, at, day: dayKey(new Date(at)),
+      id: s.id, kind: k, at, day: dueDay ?? dayKey(new Date(at)), allDay: dueDay !== null,
       title: str(task.subject) ?? s.displayName ?? s.id,
       status,
       direction: k === "deadline" || k === "reminder" ? str(attrs(o, "tasks:Deadline").direction) : null,

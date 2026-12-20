@@ -1,4 +1,4 @@
-import { ns, requires, indexed, partOf, ordered, Ref, Text, DateTime, Enum, Recurrence, AnyObject } from "@i3cm/lib";
+import { ns, requires, indexed, partOf, ordered, Ref, Text, DateTime, LocalDate, Enum, Recurrence, AnyObject } from "@i3cm/lib";
 import { Carrier, Person, Room } from "@i3cm/base";
 
 /**
@@ -6,23 +6,34 @@ import { Carrier, Person, Room } from "@i3cm/base";
  * types of their own: a project is a task with subtasks, a checklist is an ordered list of
  * subtasks, a series is a task with a recurrence that later produces its occurrences.
  *
- * Dates: `due` is the due date of every task. `deferredTo` puts a task aside until that time
+ * Dates: `due` is the due date of every task. A task due on a day without a time carries the day
+ * in `dueDate`; its `due` is then noon UTC of that day, kept by the module, so that everything
+ * reading `due` still finds the task on its day. `deferredTo` puts a task aside until that time
  * (resubmission), `followUpAt` is when to follow up on a task that waits for someone else,
  * `plannedAt` is an appointment for doing it. "Overdue" is not a status; it is derived from
- * `due` and the current time. Completing a task (the operation `complete` or setting `status` to
- * `done` on an existing task) sets `doneAt`; the next occurrence of a series follows (see
- * `recurrence`). A task created as `done` gets no `doneAt`.
+ * `due` and the current time, for a task with `dueDate` from the day in the tenant's time zone.
+ *
+ * A task ends `done` (completed) or `cancelled` (ended without a result). Both close it: it leaves
+ * the views of open tasks and is not escalated. Closing a task (the operation `complete`, or
+ * setting `status` to `done` or `cancelled` on an existing task) sets `doneAt`; the next
+ * occurrence of a series follows in both cases (see `recurrence`). A task created closed gets no
+ * `doneAt`.
  */
 @ns("tasks")
 export class Task {
   @indexed subject!: string;
   description?: Text<"MD" | "HTML">;
-  @indexed status!: Enum<"open" | "in_progress" | "waiting" | "done">;
+  @indexed status!: Enum<"open" | "in_progress" | "waiting" | "done" | "cancelled">;
   @indexed due?: DateTime;
+  /**
+   * The day the task is due, for a task due on a day without a time. Writing it sets `due` to noon
+   * UTC of that day; writing another `due` without it clears it.
+   */
+  @indexed dueDate?: LocalDate;
   @indexed deferredTo?: DateTime;
   @indexed followUpAt?: DateTime;
   @indexed plannedAt?: DateTime;
-  /** Set when the task is completed, cleared when it is set back from `done`. */
+  /** Set when the task is closed (`done` or `cancelled`), cleared when it is opened again. */
   doneAt?: DateTime;
   /** Whom or what the task waits for while its status is `waiting`. */
   waitingFor?: string;

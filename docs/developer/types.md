@@ -15,7 +15,28 @@ own:
 - a **series** is a task with a `recurrence` rule (its template) that produces occurrences.
 
 "Overdue" is not a status; it is derived from `due` and the current time (views `overdue`, `due`;
-escalation).
+escalation). A task due on a day without a time carries the day in `dueDate`; it is overdue from
+the next day on, counted in the tenant's time zone (`today()`).
+
+**Closed tasks.** A task ends `done` (completed) or `cancelled` (ended without a result; since
+0.7.0-alpha.3). Both close it: it leaves every view of open tasks and the calendar (unless asked
+for), is not escalated, gets `doneAt`, and a series goes on with its next occurrence in both
+cases. Setting a closed task back to `open`, `in_progress` or `waiting` opens it again and clears
+`doneAt`.
+
+**Due on a day** (since 0.7.0-alpha.3). Write `dueDate` (`"2026-12-24"`) for a task due on a day
+without a time. The module then keeps `due` at noon UTC of that day (`2026-12-24T12:00:00Z`), so
+everything that reads `due` (sorting, grouping by day, other modules) still finds the task on its
+day, in every zone from UTC-11 to UTC+11. Rules of the hook `onDue`:
+
+- an order that writes `dueDate` sets `due` to noon UTC of it, also when it writes another `due`
+  along with it;
+- an order that writes another `due` without `dueDate` makes the task due at that time and clears
+  `dueDate`;
+- clearing `dueDate` keeps `due` (noon UTC of the former day) as a time.
+
+The next occurrence of a series of a task due on a day is due on a day too: the day of the date the
+rule gives, at noon UTC.
 
 ### Attributes
 
@@ -23,12 +44,13 @@ escalation).
 |---|---|---|
 | `subject` | `string`, `@indexed` | Subject; also the display name (`tasks-Task-name = { $subject }`) |
 | `description?` | `Text<"MD" \| "HTML">` | Description |
-| `status` | `Enum<"open" \| "in_progress" \| "waiting" \| "done">`, `@indexed` | Status. "Open" in views means any status but `done` |
-| `due?` | `DateTime`, `@indexed` | Due date, on every task; for a task with a deadline facet it is the deadline |
+| `status` | `Enum<"open" \| "in_progress" \| "waiting" \| "done" \| "cancelled">`, `@indexed` | Status. `done` and `cancelled` close the task (see Closed tasks above); "open" in views means neither of them |
+| `due?` | `DateTime`, `@indexed` | Due date, on every task; for a task with a deadline facet it is the deadline. With `dueDate`, noon UTC of that day, kept by the module |
+| `dueDate?` | `LocalDate`, `@indexed` | The day a task is due on, for a task due on a day without a time (since 0.7.0-alpha.3) |
 | `deferredTo?` | `DateTime`, `@indexed` | Resubmission: the task is put aside until then |
 | `followUpAt?` | `DateTime`, `@indexed` | When to follow up on a task that waits for someone else |
 | `plannedAt?` | `DateTime`, `@indexed` | Appointment for doing the task |
-| `doneAt?` | `DateTime` | Set when the task is completed, cleared when it is set back from `done`. A task created as `done` gets none |
+| `doneAt?` | `DateTime` | Set when the task is closed (`done` or `cancelled`), cleared when it is opened again. A task created closed gets none |
 | `waitingFor?` | `string` | Whom or what the task waits for while its status is `waiting` |
 | `origin?` | `string` | Where the task came from (a mail, a meeting, a module) |
 | `role?` | `string`, `@indexed` | Responsible role of a task another module attaches to an object of its process: a profile name `<ns>:<name>` of that module (since 0.7.0-alpha.1; see [Tasks from other modules](#tasks-from-other-modules)) |
@@ -120,7 +142,7 @@ export const carriers: CarrierDef[] = [ { name: "system", profiles: ["system"] }
 
 ### Where the task shows
 
-Since 0.7.0-alpha.2 the views `open` (every task that is not done) and `roles` (open tasks with a
+Since 0.7.0-alpha.2 the views `open` (every task that is not closed) and `roles` (open tasks with a
 role, grouped by role) show an attached task to everyone who may read it, so whoever holds the
 role finds it there through the module's profile. Besides, `mine` shows it when the person is among
 the `assignees`, and the views by date when `due` or `deferredTo` is set (`followUps` shows only
@@ -142,8 +164,8 @@ Checked by `checkRule` on create, update and attach ([operations](operations.md#
 Conventions the module keeps, not enforced:
 
 - It ends the task by detaching it once nothing is open on its own attributes, and does not set
-  `done`. Anyone with `write` on the task part can still set `done`; the module then either detaches
-  the task or sets it back to `open` with a new message.
+  `done` or `cancelled`. Anyone with `write` on the task part can still set either; the module then
+  either detaches the task or sets it back to `open` with a new message.
 - A role cleared or an assignee unlinked later is not checked again, nor is a `parent` linked later
   (the hook does not run on links).
 - A frozen object cannot get a type: attach the task to the object in which the module keeps the
@@ -183,14 +205,14 @@ escalated ([operations](operations.md#escalate)).
 
 | Enum | Values (English display text) |
 |---|---|
-| `tasks:Task.status` | `open` (Open), `in_progress` (In progress), `waiting` (Waiting), `done` (Done) |
+| `tasks:Task.status` | `open` (Open), `in_progress` (In progress), `waiting` (Waiting), `done` (Done), `cancelled` (Cancelled) |
 | `tasks:Deadline.direction` | `against_us` (Against us), `for_us` (For us) |
 
 ## Named filters
 
 | Filter | Type | Condition | Used by |
 |---|---|---|---|
-| `@open` (`@tasks:open`) | `tasks:Task` | `status != 'done'` | Lists of tasks that are not done; the view `open` has the same condition |
+| `@open` (`@tasks:open`) | `tasks:Task` | `status != 'done' and status != 'cancelled'` | Lists of tasks that are not closed; the view `open` has the same condition |
 | `@seriesRoot` (`@tasks:seriesRoot` in other modules) | `tasks:Task` | `recurrence.exists()` | The filter hooks `onSeriesStart` (enter) and `onSeriesEnd` (leave). Matches occurrences with a stray rule too; the code ignores those |
 
 ## Display texts

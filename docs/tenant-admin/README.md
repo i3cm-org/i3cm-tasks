@@ -216,10 +216,15 @@ date. The supported rules are listed under [supported rules](../developer/operat
 
 - **Views** (in the navigation of the web interface; also through the API and the file system):
   "My tasks", "Due and overdue", "Due within 7 days", "Overdue", "Deadline book",
-  "Deadline reminders", "Resubmissions", "Follow-ups", "Projects" (tasks with subtasks), "Escalated" and
-  "Escalated to me". Every view shows only what the user may read; done tasks are left out, except in Projects.
+  "Deadline reminders", "Resubmissions", "Follow-ups", "Open", "By role", "Projects" (tasks with
+  subtasks), "Escalated" and "Escalated to me". Every view shows only what the user may read; closed
+  tasks (done or cancelled) are left out, except in Projects.
 - **A "Done" button** on every task. Completing records when the task was done; setting the status back
-  clears it.
+  clears it. The status "Cancelled" ends a task without a result; it counts as closed like a done
+  one, and a series goes on with its next occurrence.
+- **Due on a day:** a task can be due on a day instead of at a time ("Due day"). It is overdue and
+  escalated from the next day on, in the tenant's time zone (`PUT /v1/tenant/time-zone`; without
+  one, UTC).
 - **The page "Calendar"** (button in the header): due dates, deadlines with their direction, advance
   reminders, appointments, resubmissions and follow-ups by month or week, in the browser's time zone.
   It shows what the user may read, like the views.
