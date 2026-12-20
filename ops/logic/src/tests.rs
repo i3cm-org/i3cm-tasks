@@ -5054,8 +5054,10 @@ fn a_task_attached_to_an_object_needs_someone_responsible() {
             json!({ "subject": "Channel failing", "status": "open", "role": "  " }),
             json!({}),
         ),
+        carrier("dms-carrier", "dms"),
     ]);
-    let c = k.who("caller");
+    // attaching to a dms object is the carrier of dms's
+    let c = k.who("dms-carrier");
     assert_eq!(
         err_id(check_rule(&c, &attach_op("c1"))),
         "tasks.no_responsible"
@@ -5174,13 +5176,17 @@ fn an_assignee_who_cannot_see_the_modules_type_may_still_work_on_the_task() {
 
 #[test]
 fn attaching_is_found_among_all_events_of_the_order() {
-    let k = Kernel::with(vec![attached(
-        "c1",
-        "dms:Channel",
-        json!({ "subject": "Channel failing", "status": "open" }),
-        json!({}),
-    )]);
-    let c = k.who("caller");
+    let k = Kernel::with(vec![
+        attached(
+            "c1",
+            "dms:Channel",
+            json!({ "subject": "Channel failing", "status": "open" }),
+            json!({}),
+        ),
+        carrier("dms-carrier", "dms"),
+    ]);
+    // attaching to a dms object is the carrier of dms's
+    let c = k.who("dms-carrier");
     // attached, then updated in the same order
     let mut p = attach_op("c1");
     let later = update_with("c1", json!({ "status": "open" }))["triggers"][0].clone();
@@ -5483,8 +5489,10 @@ fn another_modules_object_cannot_be_hung_under_a_task_by_a_link() {
         },
         task_view("mine", json!({ "subject": "m", "status": "open" })),
         other("p1"),
+        carrier("dms-carrier", "dms"),
     ]);
-    let c = k.who("caller");
+    // attaching to a dms object is the carrier of dms's
+    let c = k.who("dms-carrier");
     let link = |id: &str| {
         json!({ "phase": "commit", "on": "link", "type": TASK, "id": id, "end": "parent", "other": "mine",
             "triggers": [{ "phase": "commit", "on": "link", "end": "parent", "other": "mine",
@@ -5883,8 +5891,14 @@ fn a_role_brought_back_is_cleared_only_when_the_modules_carrier_attaches() {
     let attach = json!({ "phase": "after", "on": "create", "type": TASK, "id": "rec",
         "op": { "op": "attach", "id": "rec", "types": { TASK: { "subject": "s" } } } });
     let role = || k.objects.borrow()["rec"]["parts"][1]["attributes"]["role"].clone();
-    // a person attaching leaves it: only the module writes the role
-    assert!(check_rule(&k.handle("caller", declared("checkRule")), &attach).is_ok());
+    // a person does not attach the task of a dms object at all, so the role stays
+    assert_eq!(
+        err_id(check_rule(
+            &k.handle("caller", declared("checkRule")),
+            &attach
+        )),
+        "tasks.part_reserved"
+    );
     assert_eq!(role(), "dms:intakeResponsible");
     assert!(check_rule(&k.handle("dms-carrier", declared("checkRule")), &attach).is_ok());
     assert!(role().is_null());
@@ -6199,4 +6213,69 @@ fn the_upgrade_works_in_sections() {
     let next = json!({ "on": "upgrade", "from": "0.7.0-alpha.9", "state": first["state"].clone(), "section": 1 });
     let second = unlink_role_series(&c, &next).unwrap();
     assert!(second.get("more").is_none());
+}
+
+/// An object of several modules with a task part.
+fn shared_object(id: &str, types: &[&str]) -> Value {
+    let mut parts: Vec<Value> = types
+        .iter()
+        .map(|t| json!({ "type": t, "attributes": {} }))
+        .collect();
+    parts.push(json!({ "type": TASK, "attributes": { "subject": "s", "status": "open" } }));
+    json!({ "id": id, "room": "r1", "_version": 1, "references": {}, "parts": parts })
+}
+
+#[test]
+fn the_task_of_another_modules_object_is_attached_and_detached_only_by_its_modules() {
+    let drone = json!({ "id": "dms-drone", "parts": [{ "type": "base:Registered",
+        "attributes": { "key": "dms:drone:intake" } }], "references": {}, "_version": 1 });
+    let k = Kernel::with(vec![
+        shared_object("doc", &["dms:Document", "tpl:Rendering"]),
+        shared_object("mail", &["mail:Mail", "dms:Document"]),
+        shared_object("note", &["base:Note"]),
+        carrier("dms-carrier", "dms"),
+        carrier("tpl-carrier", "tpl"),
+        carrier("mail-carrier", "mail"),
+        carrier("crm-carrier", "crm"),
+        drone,
+        other("p1"),
+    ]);
+    let attach = |id: &str| {
+        json!({ "phase": "after", "on": "create", "type": TASK, "id": id,
+            "op": { "op": "attach", "id": id, "types": { TASK: { "subject": "s" } } } })
+    };
+    let detach = |id: &str| {
+        json!({ "phase": "before", "on": "delete", "type": TASK, "id": id,
+            "op": { "op": "detach", "id": id, "type": TASK } })
+    };
+    let by = |who: &'static str, p: &Value| check_rule(&k.handle(who, declared("checkRule")), p);
+    for p in [attach("doc"), detach("doc")] {
+        // every module whose type the object carries: tpl on a dms document, and dms itself
+        assert!(by("tpl-carrier", &p).is_ok());
+        assert!(by("dms-carrier", &p).is_ok());
+        assert!(by("dms-drone", &p).is_ok());
+        // a person, or a module the object has nothing of
+        assert_eq!(err_id(by("p1", &p)), "tasks.part_reserved");
+        assert_eq!(err_id(by("crm-carrier", &p)), "tasks.part_reserved");
+        assert_eq!(err_id(by("mail-carrier", &p)), "tasks.part_reserved");
+    }
+    // dms on a mail, and mail itself
+    for p in [attach("mail"), detach("mail")] {
+        assert!(by("dms-carrier", &p).is_ok());
+        assert!(by("mail-carrier", &p).is_ok());
+        assert_eq!(err_id(by("tpl-carrier", &p)), "tasks.part_reserved");
+    }
+    // the attach among the events of a commit call (kernel 0.12.9) counts as well
+    let mut commit = attach("doc");
+    commit["phase"] = json!("commit");
+    commit["triggers"] = json!([{ "op": commit["op"].clone() }]);
+    commit.as_object_mut().unwrap().remove("op");
+    assert_eq!(err_id(by("p1", &commit)), "tasks.part_reserved");
+    // deleting the whole object is the kernel's to decide
+    let delete = json!({ "phase": "before", "on": "delete", "type": TASK, "id": "doc",
+        "op": { "op": "delete", "id": "doc" } });
+    assert!(by("p1", &delete).is_ok());
+    // an object without another module's type: anyone with the rights
+    assert!(by("p1", &attach("note")).is_ok());
+    assert!(by("p1", &detach("note")).is_ok());
 }

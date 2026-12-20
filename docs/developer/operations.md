@@ -127,11 +127,26 @@ end of the link, on the end state. The whole order is refused when:
   `id`, `type`, `parent`; since 0.7.0-alpha.5). Through `parent` the object would become a part of
   the parent's whole and be read and deleted with it. Orders that only update such an object, or
   link a subtask under it, are not held to it;
+- `tasks:Task` is attached to an object that carries a type of another module (neither `tasks` nor
+  `base`), and the order does not run as the carrier of one of those modules (from kernel 0.12.9
+  also a drone of one): `tasks.part_reserved` (`params`: `id`, `modules`; since 0.7.0-alpha.12).
+  The carrier of any module whose type the object carries counts, e.g. `tpl` on a `dms:Document`
+  or `dms` on a `mail:Mail`; it is recognised as for `tasks.role_reserved`. The same holds for
+  detaching (below). Checked before anything else, in every phase that sees the attach. A task of
+  one's own about such an object is a `tasks:Task` object of its own that refers to it with
+  `concerns`;
 - `tasks:Task` was attached to an existing object with neither a `role` nor an assignee:
   `tasks.no_responsible` (`params`: `id`). Objects created together with the task are not checked
   for this. The attach is looked for among all events of the order (`triggers`).
 
 Unlinking is not checked: it cannot break these rules. Answer `{"ok": true}`.
+
+**Detaching.** `checkRule` also runs as a `before` hook on `delete` of `tasks:Task`, which the
+kernel runs for a `detach` (since 0.7.0-alpha.12). It refuses detaching the task part of an object
+that carries another module's type, unless the order runs as the carrier (or, from kernel 0.12.9,
+a drone) of one of those modules: `tasks.part_reserved`. Otherwise a holder of `tasks:worker`
+could take a module's task away. Deleting the whole object is not checked; it needs the rights on
+every type it carries anyway.
 
 **After each operation.** The checks that depend on what an operation wrote (both dates, the
 module of a written role, another module's object hung under a task) need the operation. Kernels
@@ -435,6 +450,7 @@ and `state: {after}` while tasks are left. Tasks without a role are not touched,
 | `tasks.role_reserved` | 422 | `role` of another module's object written by someone other than that module's carrier (`params`: `id`) |
 | `tasks.role_invalid` | 422 | `role` is not a profile name of a module whose type the object carries (`params`: `id`, `role`) |
 | `tasks.role_not_allowed` | 422 | a task with a `role` has a rule, a parent, subtasks or a link of a series, or a subtask is hung under it (`params`: `id`, `with`; `parent` in the second case) |
+| `tasks.part_reserved` | 422 | `tasks:Task` attached to or detached from an object carrying another module's type by someone other than the carrier of one of those modules (`params`: `id`, `modules`) |
 | `tasks.part_not_allowed` | 422 | the task part of another module's object was hung under a task (`params`: `id`, `type`, `parent`) |
 | `tasks.no_responsible` | 422 | `tasks:Task` attached to an existing object without `role` and without assignees (`params`: `id`) |
 | `tasks.parent_not_writable` | 422 | the next occurrence cannot be hung under the parent task, which the identity may read but not write (internal: `complete`, `onDone`, `adoptSeries` and `advance` turn it into `pending` with `reason: "parent_not_writable"`; `params`: `parent`) |

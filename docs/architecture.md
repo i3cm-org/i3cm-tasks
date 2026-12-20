@@ -37,7 +37,7 @@ flowchart TB
 
 | File | Content |
 |---|---|
-| `module.ts` | Name `tasks`, `requires: ["base"]`, `mandatory: true`, `version: "0.7.0-alpha.11"`; the rooms `tasks` and `tasks-trays`; the module colour (`color`, starting at entry 1 of the colour set the modules share; declared for the kernel to come, the current kernel ignores it); five profiles; the carrier `system`; the named filters `seriesRoot` and `open`; nine operations (`onDone`, `checkRule` and `unlinkRoleSeries` for hooks only), sixteen hooks (two of them lifecycle hooks), one schedule |
+| `module.ts` | Name `tasks`, `requires: ["base"]`, `mandatory: true`, `version: "0.7.0-alpha.12"`; the rooms `tasks` and `tasks-trays`; the module colour (`color`, starting at entry 1 of the colour set the modules share; declared for the kernel to come, the current kernel ignores it); five profiles; the carrier `system`; the named filters `seriesRoot` and `open`; nine operations (`onDone`, `checkRule` and `unlinkRoleSeries` for hooks only), sixteen hooks (two of them lifecycle hooks), one schedule |
 | `types/tasks.ts` | `tasks:Task` and the facet `tasks:Deadline` ([types](developer/types.md)) |
 | `index.ts` | Re-exports the types, so other modules import them from `@i3cm/tasks` |
 | `aspects/tasks.ts` | Thirteen views ([ui](developer/ui.md#views)) |

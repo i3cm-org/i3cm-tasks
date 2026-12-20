@@ -1,7 +1,7 @@
 import type { ProfileDef, OperationDef, HookDef, ScheduleDef, CarrierDef, FilterDef } from "@i3cm/lib";
 
 /** Mandatory module: delivered with the base and active in every tenant from its creation. */
-export const module = { name: "tasks", requires: ["base"], mandatory: true, version: "0.7.0-alpha.11" };
+export const module = { name: "tasks", requires: ["base"], mandatory: true, version: "0.7.0-alpha.12" };
 /** `tasks`: the module's room for tasks. `tasks-trays`: reserved for the rooms the module will keep
  *  per assignee and escalation target; this version places nothing there. */
 export const rooms: string[] = ["tasks", "tasks-trays"];
@@ -44,7 +44,7 @@ export const filters: Record<string, FilterDef> = {
  * runs `advance` hourly: it creates the next occurrence once the current one is closed (done or cancelled) (the owner of
  * the generator gets it at once on completing, unless the task carries a deadline). Leaving
  * `@seriesRoot` removes the generator (`onSeriesEnd`). `adoptSeries` lets someone take over a
- * series. `checkRule` refuses a rule the module cannot run, a task with both `due` and `dueDate`, and checks the responsible role. `escalate` marks overdue tasks and
+ * series. `checkRule` refuses a rule the module cannot run, a task with both `due` and `dueDate`, checks the responsible role, and lets only the carrier of a module whose type the object carries attach or detach the task there. `escalate` marks overdue tasks and
  * deadlines against us whose reminder date has come and adds `escalateTo` to the assignees.
  */
 export const operations: OperationDef[] = [
@@ -63,6 +63,8 @@ export const hooks: HookDef[] = [
   { type: "tasks:Task", on: "create", phase: "after", op: "checkRule" },
   { type: "tasks:Task", on: "update", phase: "after", op: "checkRule" },
   { type: "tasks:Task", on: "link", end: "parent", phase: "after", op: "checkRule" },
+  /** Detaching runs the delete hooks: only the owner module takes the task off its object. */
+  { type: "tasks:Task", on: "delete", phase: "before", op: "checkRule" },
   { type: "tasks:Task", on: "create", phase: "commit", op: "checkRule" },
   { type: "tasks:Task", on: "update", phase: "commit", op: "checkRule" },
   { type: "tasks:Task", on: "link", end: "parent", phase: "commit", op: "checkRule" },

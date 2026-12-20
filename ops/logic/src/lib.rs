@@ -1093,6 +1093,18 @@ pub fn check_rule(host: &dyn Host, params: &Value) -> Result<Value, String> {
     let Some(id) = params["id"].as_str() else {
         return Ok(json!({ "ok": true }));
     };
+    match params["op"]["op"].as_str() {
+        // detaching runs the delete hooks: only the part's owner takes it off another module's object
+        Some("detach") => {
+            check_part_writer(host, &host.get(id)?, id)?;
+            return Ok(json!({ "ok": true }));
+        }
+        Some("delete") => return Ok(json!({ "ok": true })),
+        _ => {}
+    }
+    if events(params).any(|op| op["op"] == "attach") {
+        check_part_writer(host, &host.get(id)?, id)?;
+    }
     if !commit && params["op"]["op"] == "attach" {
         reset_on_attach(host, id, &params["op"])?;
     }
@@ -1379,6 +1391,24 @@ fn check_role_writer(
         "the role of another module's object is set only by that module",
         "Work on the task (status, notes) and leave the role to the module; it hands the task on.",
         json!({ "id": id }),
+    ))
+}
+
+/// The task part of another module's object is that module's: only its carrier (from kernel 0.12.9
+/// also its drones) attaches `tasks:Task` there or detaches it. Otherwise a holder of
+/// `tasks:worker` could put a task on the object before the module does, or take the module's
+/// task away. Deleting the whole object is left to the kernel's rights.
+fn check_part_writer(host: &dyn Host, view: &Value, id: &str) -> Result<(), String> {
+    let owners = foreign_namespaces(view);
+    if owners.is_empty() || carrier_module(host).is_some_and(|w| owners.contains(&w.as_str())) {
+        return Ok(());
+    }
+    Err(error_with(
+        "tasks.part_reserved",
+        422,
+        "the task of another module's object is attached and detached only by that module",
+        "Create a task of your own and refer to the object with concerns.",
+        json!({ "id": id, "modules": owners }),
     ))
 }
 
