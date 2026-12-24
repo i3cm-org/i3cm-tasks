@@ -11,7 +11,7 @@ code is in the kernel's
 | `adoptSeries` | callers | `adopt_series` |
 | `advance` | the generator of each series, hourly | `advance` |
 | `escalate` | the schedule, hourly, as `tasks:system` | `escalate` |
-| `onTaskStep` | object hook only (`hookOnly`, `impersonates: ["system"]`): `tasks:Task`, phase `after`, on `create`, `update`, `attach`, `detach`, and `link` at the ends `parent` and `subtasks` | `on_task_step` |
+| `onTaskStep` | object hook only (`hookOnly`, `impersonates: ["system"]`): `tasks:Task`, phase `after`, on `create`, `update`, `attach`, `detach`, and `link` at the ends `parent` and `subtasks`; phase `before` on `update` (only reads) | `on_task_step` |
 | `checkTasks` | transaction hook only (`hookOnly`): `tasks:Task`, phase `transaction`, on `create`, `update`, `attach`, `detach`, `link` and `part` | `check_tasks` |
 | `onSeriesStart` | filter hook: `@seriesRoot`, `enter` | `on_series_start` |
 | `onSeriesEnd` | filter hook: `@seriesRoot`, `leave` | `on_series_end` |
@@ -77,6 +77,17 @@ or detaching any type of its object (the kernel runs the create hooks of `tasks:
 attach, with `op.op` = `"attach"`, and the attach and detach hooks for every type of the object,
 with `typeName`), and linking it under a parent or a subtask under it. Marked `hookOnly`: it cannot
 be called directly. It does two things.
+
+**Before an update** (phase `before`, on the state before the step, only reading): a step that
+writes `role` (also `null`, also the value it has) of a task whose role is of another module is
+refused with `tasks.role_reserved` (422, `params`: `id`) unless the order runs as that module's
+carrier. This holds whatever types of the object the identity of the step may read.
+
+**Whose object it is** is told by the object as the identity of the step reads it together with
+what the module's account reads of it. Where neither sees another module's type, a type the
+identity cannot see still counts: it may write every type it sees but not the whole object
+(`may(id, "write")`). Then `role` is written only by a module's carrier, with a role of its own
+module, and `tasks:Task` is attached or detached only by a module's carrier.
 
 **It checks what depends on the step**, on the state right after it; a refusal aborts the whole
 order:
@@ -551,7 +562,7 @@ It answers `{marked: [ids], frozen, failed: [{id, error}]}` for its section, wit
 | `tasks.no_room` | 422 | there is no room the next occurrence of a series may be created in (internal: `complete`, `onTaskStep` and `adoptSeries` turn it into `"pending": true` without a reason, `advance` into `pending` with `reason: "no_room"`) |
 | `tasks.due_and_due_date` | 422 | the task carries both `due` and `dueDate` at the end of an order; clear one in the same order (`params`: `id`) |
 | `tasks.status_reserved` | 422 | a task with a `role` set to `done` or `cancelled` (`params`: `id`, `status`) |
-| `tasks.role_reserved` | 422 | `role` of another module's object written by someone other than that module's carrier (`params`: `id`) |
+| `tasks.role_reserved` | 422 | `role` of another module's object written by someone other than that module's carrier, or a role of another module changed or cleared by anyone else (checked before the update) (`params`: `id`) |
 | `tasks.role_invalid` | 422 | `role` is not a profile name of a module whose type the object carries (`params`: `id`, `role`) |
 | `tasks.role_not_allowed` | 422 | a task with a `role` has a rule, a parent, subtasks or a link of a series, or a subtask is hung under it (`params`: `id`, `with`; `parent` in the second case) |
 | `tasks.part_reserved` | 422 | `tasks:Task` attached to or detached from an object carrying another module's type by someone who may neither write the whole object nor runs as the carrier of one of those modules (`params`: `id`, `modules`) |

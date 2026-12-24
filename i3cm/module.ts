@@ -81,6 +81,9 @@ export const hooks: HookDef[] = [
   { type: "tasks:Task", on: "detach", phase: "after", op: "onTaskStep" },
   { type: "tasks:Task", on: "link", end: "parent", phase: "after", op: "onTaskStep" },
   { type: "tasks:Task", on: "link", end: "subtasks", phase: "after", op: "onTaskStep" },
+  /** Before an update, on the state before it: a role of another module is changed or cleared only
+   *  by that module's carrier, whatever types of the object the writer may read. */
+  { type: "tasks:Task", on: "update", phase: "before", op: "onTaskStep" },
   { type: "tasks:Task", phase: "transaction", on: ["create", "update", "attach", "detach", "link", "part"], op: "checkTasks" },
   { filter: "@seriesRoot", on: "enter", op: "onSeriesStart" },
   { filter: "@seriesRoot", on: "leave", op: "onSeriesEnd" },

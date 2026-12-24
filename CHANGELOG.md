@@ -16,6 +16,13 @@ Needs kernel 0.13.0-alpha.2 or later with explicit transactions for module code 
   the module no longer writes. The targets are no references, so a record of an escalation never
   holds a person or a group back from being deleted. It goes with `tasks:Task`; detaching it arms
   the escalation again (before: emptying `escalatedAt`).
+- **Security fix:** whether a task belongs to another module's object no longer depends on what
+  the writer may read. An account that could not read the other module's type on the object saw
+  no owner and could clear or change the task's `role` (`role: null` passed). Now a new `before`
+  hook of `onTaskStep` on `update` refuses any write of a role of another module by anyone but that
+  module's carrier (`tasks.role_reserved`), on the state before the step; the checks of the role,
+  of attaching and detaching the task and of subtasks read the object's types also as the
+  module's account, and count a type the writer cannot see as another module's.
 - Only the module's account writes the record: an update of `tasks:Escalation` by anyone else is
   refused (`tasks.escalation_reserved`, 422), and so is setting `escalatedAt` to a value
   (`tasks.escalated_at_reserved`, 422); detaching the record and clearing `escalatedAt` stay open.
@@ -47,6 +54,9 @@ Needs kernel 0.13.0-alpha.2 or later with explicit transactions for module code 
   the object's own rooms and under its whole would succeed.
 - **Upgrade notes:**
   - Kernel: 0.13.0-alpha.2 or later; on 0.13.0-alpha.1 every run of `escalate` fails.
+  - Hooks: `onTaskStep` also runs in phase `before` on `update` of `tasks:Task`; it only reads.
+    Writing `role` of another module's task now needs that module's carrier even where the writer
+    does not see the module's type.
   - Profiles: `tasks:reader` reads `tasks:Escalation`; `tasks:worker` writes and deletes it (the
     kernel asks `delete` on every type of an object it deletes, and `may(id, "write")` asks write
     on every type, as `setParent` and `adoptSeries` do; detaching the record arms the escalation

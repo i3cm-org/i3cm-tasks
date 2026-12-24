@@ -1227,7 +1227,7 @@ fn world() -> Kernel {
                     vec!["read", "write", "create", "delete"],
                     vec![OPEN, ESCALATION],
                 ),
-                (vec!["read"], vec![HOLDER]),
+                (vec!["read"], vec![HOLDER, "base:Registered"]),
                 (vec!["read", "write", "create", "delete"], vec![TRAY]),
             ],
         ),
@@ -1709,6 +1709,9 @@ impl<'a> As<'a> {
         for op in ops.as_array().unwrap() {
             // the module's task hooks run after each operation, on the state it left
             let before = (!k.no_task_hooks).then(|| k.objects.borrow().clone());
+            if before.is_some() {
+                self.before_hooks(op, &created)?;
+            }
             self.apply_one(op, &mut created, &mut detached)?;
             if let Some(before) = before {
                 let done = Value::Object(created.clone());
@@ -1719,6 +1722,38 @@ impl<'a> As<'a> {
         }
         self.check_detached(&detached)?;
         Ok(Value::Object(created))
+    }
+
+    /// Runs `onTaskStep` in phase `before` of an update of a task, as declared in `module.ts`: in
+    /// the identity of the order, on the state before the operation; it only reads and may refuse.
+    fn before_hooks(&self, op: &Value, created: &Map<String, Value>) -> Result<(), String> {
+        let k = self.k;
+        if op["op"] != "update" {
+            return Ok(());
+        }
+        let id = op["id"].as_str().unwrap_or_default();
+        let id = created
+            .get(id)
+            .and_then(Value::as_str)
+            .unwrap_or(id)
+            .to_string();
+        if !k
+            .objects
+            .borrow()
+            .get(&id)
+            .is_some_and(|o| part(o, TASK).is_some())
+        {
+            return Ok(());
+        }
+        let mut o = op.clone();
+        o["id"] = json!(id);
+        let params = json!({ "phase": "before", "on": "update", "type": TASK, "id": id, "op": o });
+        dispatch(
+            &k.handle(self.who, declared("onTaskStep")),
+            "onTaskStep",
+            &params,
+        )
+        .map(|_| ())
     }
 
     /// One operation of an order call.
@@ -8513,4 +8548,73 @@ fn escalation_comes_before_the_migration() {
     assert_eq!(r["escalated"], json!(["t0", "t1"]));
     assert!(r.get("migration").is_none());
     assert_eq!(k.attr("old", "escalatedAt"), "2026-11-20T08:00:00Z");
+}
+
+// ---------- whose role it is, whatever the writer may read ----------
+
+/// A task of the module `ext` on an object of its type `ext:Request`, which neither `worker` nor
+/// the module's account reads; the carrier of `ext` reads and writes it.
+fn foreign_request() -> Kernel {
+    let mut k = world();
+    k.profiles.insert(
+        "ext",
+        vec![(vec!["read", "write"], vec!["ext:Request", TASK, OPEN])],
+    );
+    k.add_task(
+        "req",
+        "r1",
+        json!({ "subject": "s", "status": "open", "role": "ext:owner" }),
+        json!({}),
+    );
+    k.objects.borrow_mut().get_mut("req").unwrap()["parts"]
+        .as_array_mut()
+        .unwrap()
+        .push(json!({ "type": "ext:Request", "attributes": {} }));
+    k.objects
+        .borrow_mut()
+        .insert("ext-carrier".into(), carrier("ext-carrier", "ext"));
+    k.placements.borrow_mut().insert(
+        "ext-carrier".into(),
+        vec![(ROOT.to_string(), String::new())],
+    );
+    k.assign("ext-carrier", "ext", ROOT);
+    k
+}
+
+#[test]
+fn a_writer_who_cannot_read_the_modules_type_does_not_change_its_role() {
+    let k = foreign_request();
+    // the worker sees only the task: it may work on it
+    assert!(part(&k.who("worker").get("req").unwrap(), "ext:Request").is_none());
+    for role in [json!(null), json!("ext:other"), json!("tasks:mine")] {
+        let op = json!([{ "op": "update", "id": "req", "types": { TASK: { "role": role } } }]);
+        let e = k.who("worker").order(&op).unwrap_err();
+        assert!(e.contains("tasks.role_reserved"), "{role}: {e}");
+        assert_eq!(k.attr("req", "role"), "ext:owner");
+    }
+    let work =
+        json!([{ "op": "update", "id": "req", "types": { TASK: { "status": "in_progress" } } }]);
+    assert!(k.who("worker").order(&work).is_ok());
+    // the module's carrier goes on: another role of its own, and clearing it
+    let op = json!([{ "op": "update", "id": "req", "types": { TASK: { "role": "ext:other" } } }]);
+    k.who("ext-carrier").order(&op).unwrap();
+    assert_eq!(k.attr("req", "role"), "ext:other");
+    let op = json!([{ "op": "update", "id": "req", "types": { TASK: { "role": null } } }]);
+    k.who("ext-carrier").order(&op).unwrap();
+    assert_eq!(k.attr("req", "role"), Value::Null);
+}
+
+#[test]
+fn without_a_role_a_hidden_type_still_reserves_setting_one() {
+    let k = foreign_request();
+    let op = json!([{ "op": "update", "id": "req", "types": { TASK: { "role": null } } }]);
+    k.who("ext-carrier").order(&op).unwrap();
+    // no role before the step, and no type of another module the worker sees
+    let op = json!([{ "op": "update", "id": "req", "types": { TASK: { "role": "ext:owner" } } }]);
+    let e = k.who("worker").order(&op).unwrap_err();
+    assert!(
+        e.contains("tasks.role_reserved") || e.contains("tasks.role_invalid"),
+        "{e}"
+    );
+    assert_eq!(k.attr("req", "role"), Value::Null);
 }

@@ -1155,6 +1155,10 @@ pub fn on_task_step(host: &dyn Host, params: &Value) -> Result<Value, String> {
     let Some(id) = params["id"].as_str() else {
         return Ok(json!({ "changed": false }));
     };
+    if params["phase"] == "before" {
+        check_role_before(host, params, id)?;
+        return Ok(unchanged(id));
+    }
     match params["on"].as_str() {
         // the create hooks of the attach handle the task's own attach
         Some("attach") if params["typeName"] == TASK => return Ok(unchanged(id)),
@@ -1190,7 +1194,7 @@ pub fn on_task_step(host: &dyn Host, params: &Value) -> Result<Value, String> {
     let role = text(task, "role");
     if writes(params, "role") {
         if let Some(role) = role {
-            check_role_module(&view, id, role, true)?;
+            check_role_module(&carried_view(host, id, &view), id, role, true)?;
         }
         check_role_writer(host, &view, id, role)?;
     }
@@ -1205,7 +1209,7 @@ pub fn on_task_step(host: &dyn Host, params: &Value) -> Result<Value, String> {
         ));
     }
     if role.is_none() && matches!(kind, "create" | "attach") {
-        check_not_under_parent(&view, id)?;
+        check_not_under_parent(host, &view, id)?;
     }
     if kind == "attach" {
         reset_on_attach(host, id, &params["op"])?;
@@ -1427,10 +1431,10 @@ fn check_foreign_attach(host: &dyn Host, id: &str, t: &str) -> Result<(), String
         return Ok(());
     };
     if text(task, "role").is_none() {
-        check_not_under_parent(&view, id)?;
+        check_not_under_parent(host, &view, id)?;
     }
     if let Some(sub) = end_of(host, &view, id, "subtasks")?.into_iter().next() {
-        check_takes_subtasks(&view, id, &sub)?;
+        check_takes_subtasks(host, &view, id, &sub)?;
     }
     Ok(())
 }
@@ -1444,19 +1448,19 @@ fn check_link(host: &dyn Host, params: &Value, id: &str) -> Result<(), String> {
         Some("parent") => {
             let view = host.get(id)?;
             if part(&view, TASK).is_some_and(|t| text(t, "role").is_none()) {
-                check_not_under_parent(&view, id)?;
+                check_not_under_parent(host, &view, id)?;
             }
             // the parent is checked by its own hook too; a parent the identity cannot read is left
             // to that one
             if let Some(parent) = other
                 && let Ok(pview) = host.get(parent)
             {
-                check_takes_subtasks(&pview, parent, id)?;
+                check_takes_subtasks(host, &pview, parent, id)?;
             }
         }
         Some("subtasks") => {
             let view = host.get(id)?;
-            check_takes_subtasks(&view, id, other.unwrap_or_default())?;
+            check_takes_subtasks(host, &view, id, other.unwrap_or_default())?;
         }
         _ => {}
     }
@@ -1466,8 +1470,11 @@ fn check_link(host: &dyn Host, params: &Value, id: &str) -> Result<(), String> {
 /// The task part of another module's object hung under a task would make that object a part of
 /// the task's whole (rights over the whole): refused when the task is created, attached or linked
 /// there, so that objects of earlier versions are not stuck on updates.
-fn check_not_under_parent(view: &Value, id: &str) -> Result<(), String> {
-    if let (Some(parent), Some(foreign)) = (first_end(view, "parent"), foreign_type(view)) {
+fn check_not_under_parent(host: &dyn Host, view: &Value, id: &str) -> Result<(), String> {
+    let Some(parent) = first_end(view, "parent") else {
+        return Ok(());
+    };
+    if let Some(foreign) = foreign_type(&carried_view(host, id, view)) {
         return Err(error_with(
             "tasks.part_not_allowed",
             422,
@@ -1482,11 +1489,16 @@ fn check_not_under_parent(view: &Value, id: &str) -> Result<(), String> {
 /// A task at an object that carries another module's type takes no subtasks, with or without a
 /// role: that module could no longer detach its task, since a subtask without a room of its own
 /// cannot be unlinked from it.
-fn check_takes_subtasks(view: &Value, id: &str, subtask: &str) -> Result<(), String> {
+fn check_takes_subtasks(
+    host: &dyn Host,
+    view: &Value,
+    id: &str,
+    subtask: &str,
+) -> Result<(), String> {
     if part(view, TASK).is_none() {
         return Ok(());
     }
-    if let Some(foreign) = foreign_type(view) {
+    if let Some(foreign) = foreign_type(&carried_view(host, id, view)) {
         return Err(error_with(
             "tasks.subtask_not_allowed",
             422,
@@ -1778,15 +1790,25 @@ fn check_role_writer(
     id: &str,
     role: Option<&str>,
 ) -> Result<(), String> {
-    let owners: Vec<&str> = foreign_namespaces(view);
-    if owners.is_empty() {
-        return Ok(());
-    }
-    let writer = carrier_module(host);
-    let allowed = match (writer.as_deref(), role) {
-        (Some(w), Some(r)) => role_namespace(r) == Some(w) && owners.contains(&w),
-        (Some(w), None) => owners.contains(&w),
-        (None, _) => false,
+    let carried = carried_view(host, id, view);
+    let owners: Vec<&str> = foreign_namespaces(&carried);
+    let writer = carrier_module(host).filter(|w| w != "tasks");
+    let allowed = if !owners.is_empty() {
+        match (writer.as_deref(), role) {
+            (Some(w), Some(r)) => role_namespace(r) == Some(w) && owners.contains(&w),
+            (Some(w), None) => owners.contains(&w),
+            (None, _) => false,
+        }
+    } else if has_hidden_type(host, id, view) {
+        // a type neither the identity nor the module's account reads: some module's object, whose
+        // role only a module's carrier writes, and only one of its own
+        match (writer.as_deref(), role) {
+            (Some(w), Some(r)) => role_namespace(r) == Some(w),
+            (Some(_), None) => true,
+            (None, _) => false,
+        }
+    } else {
+        true
     };
     if allowed {
         return Ok(());
@@ -1811,14 +1833,10 @@ fn check_part_writer(host: &dyn Host, view: &Value, id: &str) -> Result<(), Stri
     if host.may(id, "write").unwrap_or(false) {
         return Ok(());
     }
-    let owners = foreign_namespaces(view);
+    let carried = carried_view(host, id, view);
+    let owners = foreign_namespaces(&carried);
     if owners.is_empty() {
-        let seen = visible_types(view);
-        let hidden = !seen.is_empty()
-            && seen
-                .iter()
-                .all(|t| host.may(id, &format!("write@{t}")).unwrap_or(false));
-        if !hidden {
+        if !has_hidden_type(host, id, view) {
             return Ok(());
         }
     } else if carrier_module(host).is_some_and(|w| owners.contains(&w.as_str())) {
@@ -1830,6 +1848,66 @@ fn check_part_writer(host: &dyn Host, view: &Value, id: &str) -> Result<(), Stri
         "the task of another module's object is attached and detached only by that module",
         "Create a task of your own and refer to the object with concerns.",
         json!({ "id": id, "modules": owners }),
+    ))
+}
+
+/// Whether the object carries a type the identity cannot see: it may write every type it sees, but
+/// not the whole object (`may(id, "write")` asks every type the object carries).
+fn has_hidden_type(host: &dyn Host, id: &str, view: &Value) -> bool {
+    let seen = visible_types(view);
+    !seen.is_empty()
+        && !host.may(id, "write").unwrap_or(false)
+        && seen
+            .iter()
+            .all(|t| host.may(id, &format!("write@{t}")).unwrap_or(false))
+}
+
+/// The object `view` (as the identity reads it) with the types the module's account reads on it
+/// besides: whose object it is must not depend on what the identity of the step may read. Where
+/// the module's account cannot read the object, the identity's view alone.
+fn carried_view(host: &dyn Host, id: &str, view: &Value) -> Value {
+    let mut out = view.clone();
+    let Ok(other) = host.as_carrier("system").and_then(|c| c.get(id)) else {
+        return out;
+    };
+    for key in ["types", "parts"] {
+        let mut list = out[key].as_array().cloned().unwrap_or_default();
+        for item in other[key].as_array().into_iter().flatten() {
+            if !list.iter().any(|x| x["type"] == item["type"]) {
+                list.push(item.clone());
+            }
+        }
+        out[key] = json!(list);
+    }
+    out
+}
+
+/// Phase `before` of an update that writes `role`, on the state before the step: a role of another
+/// module may be changed or cleared only by that module's carrier (`tasks.role_reserved`), also
+/// where neither the identity nor the module's account sees that module's type on the object.
+fn check_role_before(host: &dyn Host, params: &Value, id: &str) -> Result<(), String> {
+    if !writes(params, "role") {
+        return Ok(());
+    }
+    let Ok(view) = host.get(id) else {
+        return Ok(());
+    };
+    let Some(ns) = part(&view, TASK)
+        .and_then(|t| text(t, "role"))
+        .and_then(role_namespace)
+        .filter(|ns| *ns != "tasks")
+    else {
+        return Ok(());
+    };
+    if carrier_module(host).as_deref() == Some(ns) {
+        return Ok(());
+    }
+    Err(error_with(
+        "tasks.role_reserved",
+        422,
+        "the role of another module's object is set only by that module",
+        "Work on the task (status, notes) and leave the role to the module; it hands the task on.",
+        json!({ "id": id }),
     ))
 }
 
