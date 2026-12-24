@@ -31,7 +31,8 @@ Needs kernel 0.13.0 or later (`minKernel: "0.13.0"`; the alpha 0.13.0-alpha.1 lo
   another module's type to the object of a task with subtasks is refused the same way, and to one
   without a role that hangs under a parent with `tasks.part_not_allowed`. A series whose occurrence
   an earlier version hung under such a task gets its next occurrence without that parent
-  (`parentLeft` in the answer), so closing goes on working.
+  (`parentLeft` in the answer), so closing goes on working. Known limit: a type another module's rule brings
+  along (imprinted or implied) runs no attach hook, so these checks do not see it.
 - Detaching `tasks:Task` also detaches `tasks:Open` in the same order (and an escalation facet once
   a later version brings that type).
 - New lifecycle hook `markOpenTasks` (`activate`, `upgrade`, as `tasks:system`, in sections):

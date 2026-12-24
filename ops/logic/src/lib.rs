@@ -1210,7 +1210,7 @@ pub fn on_task_step(host: &dyn Host, params: &Value) -> Result<Value, String> {
         && was_open.unwrap_or_else(|| text(task, "doneAt").is_none());
     // the consequences on the task's own attributes, in the identity of the step, which wrote the
     // task part and so may write it; a step that wrote other types only leaves them
-    let wrote = written(params).is_some() && consequences(host, id, closing)?;
+    let wrote = written(params).is_some() && consequences(host, id, kind, closing)?;
     let mut out = marked(host, id)?;
     if wrote {
         out["changed"] = json!(true);
@@ -1246,7 +1246,24 @@ fn task_detached(host: &dyn Host, id: &str) -> Result<Value, String> {
 /// step itself was) and only what is missing: `doneAt` set when `closing`, cleared on an open
 /// task, and `waitingFor` cleared unless the task waits. Answers whether it wrote. A frozen object,
 /// or one whose task part the identity does not read, is left as it is.
-fn consequences(host: &dyn Host, id: &str, closing: bool) -> Result<bool, String> {
+///
+/// After a create or an attach the identity may have the right to create the task but not to
+/// write it: then the carrier of `tasks` writes, if it reads the object, and else nothing is
+/// written.
+fn consequences(host: &dyn Host, id: &str, kind: &str, closing: bool) -> Result<bool, String> {
+    let carrier;
+    let host: &dyn Host = if matches!(kind, "create" | "attach")
+        && !host.may(id, "write@tasks:Task").unwrap_or(false)
+    {
+        carrier = host.as_carrier("system")?;
+        match carrier.get(id) {
+            Ok(_) => &*carrier,
+            Err(e) if is_not_found(&e) => return Ok(false),
+            Err(e) => return Err(e),
+        }
+    } else {
+        host
+    };
     let view = host.get(id)?;
     if is_frozen(&view) {
         return Ok(false);
@@ -3227,10 +3244,16 @@ pub fn unlink_role_series(host: &dyn Host, params: &Value) -> Result<Value, Stri
     Ok(json!({ "more": true, "state": { "after": after }, "unlinked": unlinked, "failed": failed }))
 }
 
-/// Pages of 100 tasks one section of `markOpenTasks` reads at most, and orders it writes at most:
-/// a section must end well within the kernel's time limit.
+/// Pages of 100 tasks one section of `markOpenTasks` reads at most, and orders it writes at most.
+/// A section must end well within the kernel's time limit for one order (10 s): each marker is an
+/// order of its own, runs `onTaskStep` (which reads the task again) and adds the task to the
+/// check of `checkTasks` at the end, so a section writes no more than `unlinkRoleSeries` does. A
+/// section that runs too long would fail on every retry and hold the module's upgrade back.
 const MARK_PAGES: usize = 5;
-const MARK_ORDERS: usize = 50;
+const MARK_ORDERS: usize = 10;
+/// The tasks `markOpenTasks` looks at: open ones and those with a role. A kernel that refuses the
+/// filter gets the query over all tasks instead; the cursor is the task's id either way.
+pub const MARK_FILTER: &str = "(status != 'done' and status != 'cancelled') or role.exists()";
 
 /// Lifecycle hooks `activate` and `upgrade` (`markOpenTasks`, as the carrier): attaches the marker
 /// `tasks:Open` to every task that is open or has a role and does not carry it yet, the tasks of
@@ -3260,8 +3283,19 @@ pub fn mark_open_tasks(host: &dyn Host, params: &Value) -> Result<Value, String>
     let mut failed = vec![];
     let mut frozen = 0;
     let mut orders = 0;
+    let mut filter = MARK_FILTER;
     for _ in 0..MARK_PAGES {
-        let page = host.query(TASK, &json!({ "where": "", "after": after, "limit": 100 }))?;
+        let page = match host.query(
+            TASK,
+            &json!({ "where": filter, "after": after, "limit": 100 }),
+        ) {
+            Ok(p) => p,
+            Err(e) if !filter.is_empty() && is_filter_refusal(&e) => {
+                filter = "";
+                host.query(TASK, &json!({ "where": "", "after": after, "limit": 100 }))?
+            }
+            Err(e) => return Err(e),
+        };
         for item in page["items"].as_array().into_iter().flatten() {
             let Some(id) = item["id"].as_str() else {
                 continue;
@@ -3299,6 +3333,13 @@ pub fn mark_open_tasks(host: &dyn Host, params: &Value) -> Result<Value, String>
     Ok(
         json!({ "more": true, "state": { "after": after }, "marked": marked, "frozen": frozen, "failed": failed }),
     )
+}
+
+/// Whether the kernel refused a query for its filter (a syntax or a path it does not take).
+fn is_filter_refusal(e: &str) -> bool {
+    error_id(e).is_some_and(|id| {
+        id.starts_with("query.") || id == "path.bad_filter" || id == "filter.invalid"
+    })
 }
 
 /// The `error_id` of a kernel error, or its text when it is none.

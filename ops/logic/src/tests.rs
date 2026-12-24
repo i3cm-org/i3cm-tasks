@@ -1857,7 +1857,19 @@ impl Host for As<'_> {
                 json!({ "error_id": "path.bad_filter", "params": { "where": wh } }).to_string(),
             );
         }
-        let known = ["", HELD_FILTER, ESCALATE_DEADLINES, ESCALATE_TASKS].contains(&wh.as_str());
+        if wh == MARK_FILTER && self.k.no_named_filters {
+            return Err(
+                json!({ "error_id": "query.bad_filter", "params": { "where": wh } }).to_string(),
+            );
+        }
+        let known = [
+            "",
+            HELD_FILTER,
+            ESCALATE_DEADLINES,
+            ESCALATE_TASKS,
+            MARK_FILTER,
+        ]
+        .contains(&wh.as_str());
         if !known {
             return Err(
                 json!({ "error_id": "query.bad_filter", "params": { "where": wh } }).to_string(),
@@ -1875,6 +1887,7 @@ impl Host for As<'_> {
             match wh.as_str() {
                 "" => true,
                 HELD_FILTER => has(o, "assignees") || has(o, "escalateTo"),
+                MARK_FILTER => is_open_attrs(&json!(part(o, TASK).cloned().unwrap_or_default())),
                 _ => {
                     let task = part(o, TASK).cloned().unwrap_or_default();
                     // `_frozen = false` leaves frozen objects out
@@ -7187,10 +7200,11 @@ fn marking_open_tasks_works_in_sections() {
     let h = k.handle(SYSTEM, declared("markOpenTasks"));
     let first = mark_open_tasks(&h, &upgrade_from("0.7.0-alpha.12")).unwrap();
     assert_eq!(first["more"], true);
-    assert_eq!(first["marked"].as_array().unwrap().len(), 50);
+    // ten orders a section, well within the kernel's time limit for one order
+    assert_eq!(first["marked"].as_array().unwrap().len(), 10);
     let mut params = upgrade_from("0.7.0-alpha.12");
     params["state"] = first["state"].clone();
-    let mut marked = 50;
+    let mut marked = 10;
     loop {
         let r = mark_open_tasks(&h, &params).unwrap();
         marked += r["marked"].as_array().unwrap().len();
@@ -7367,4 +7381,84 @@ fn an_order_that_only_unlinks_runs_no_check() {
     )
     .unwrap();
     assert!(k.check_pages.borrow().is_empty());
+}
+
+#[test]
+fn the_upgrade_asks_only_for_open_tasks_and_falls_back_to_all() {
+    let mut k = Kernel::with(vec![
+        legacy(task_view("a", json!({ "subject": "s", "status": "open" }))),
+        legacy(task_view("b", json!({ "subject": "s", "status": "done" }))),
+    ]);
+    let h = k.handle(SYSTEM, declared("markOpenTasks"));
+    let r = mark_open_tasks(&h, &upgrade_from("0.7.0-alpha.12")).unwrap();
+    assert_eq!(r["marked"], json!(["a"]));
+    assert!(
+        k.query_log
+            .borrow()
+            .iter()
+            .all(|(_, wh, _)| wh == MARK_FILTER)
+    );
+    // a kernel that refuses the filter: all tasks, the same outcome
+    let mut objects = vec![
+        legacy(task_view("a", json!({ "subject": "s", "status": "open" }))),
+        legacy(task_view("b", json!({ "subject": "s", "status": "done" }))),
+    ];
+    k = Kernel::with(std::mem::take(&mut objects));
+    k.no_named_filters = true;
+    let h = k.handle(SYSTEM, declared("markOpenTasks"));
+    let r = mark_open_tasks(&h, &upgrade_from("0.7.0-alpha.12")).unwrap();
+    assert_eq!(r["marked"], json!(["a"]));
+    assert!(k.query_log.borrow().iter().any(|(_, wh, _)| wh.is_empty()));
+}
+
+#[test]
+fn a_creator_who_may_not_write_leaves_the_consequences_to_the_module() {
+    let mut k = world();
+    k.profiles.insert(
+        "creator",
+        vec![(vec!["read", "create"], vec![TASK, DEADLINE])],
+    );
+    k.assign("c", "creator", ROOT);
+    k.order_as(
+        "c",
+        &json!([{ "op": "create", "ref": "t", "room": "r1", "types": { TASK: {
+            "subject": "s", "status": "open", "waitingFor": "the customer", "doneAt": "2026-11-01T00:00:00Z" } } }]),
+    )
+    .unwrap();
+    let id = k
+        .objects
+        .borrow()
+        .iter()
+        .find(|(_, o)| part(o, TASK).is_some_and(|t| t["subject"] == "s"))
+        .map(|(id, _)| id.clone())
+        .unwrap();
+    assert!(k.attr(&id, "waitingFor").is_null());
+    assert!(k.attr(&id, "doneAt").is_null());
+    assert!(part(&k.obj(&id), OPEN).is_some());
+    // written by the module's account, not by the creator
+    assert!(
+        k.log
+            .borrow()
+            .iter()
+            .all(|(who, ops)| { *who != "c" || !ops.to_string().contains("waitingFor\":null") })
+    );
+}
+
+#[test]
+fn an_order_that_only_marks_an_old_task_is_not_held_to_its_other_rules() {
+    let both = json!({ "subject": "s", "status": "open", "dueDate": "2026-12-24", "due": "2026-12-24T09:00:00Z" });
+    let k = Kernel::with(vec![
+        legacy(task_view("a", both.clone())),
+        legacy(task_view("b", both)),
+    ]);
+    let mark = |id: &str| json!({ "op": "attach", "id": id, "type": OPEN, "values": {} });
+    k.order_as(SYSTEM, &json!([mark("a")])).unwrap();
+    assert!(part(&k.obj("a"), OPEN).is_some());
+    // the same order with a change of the task: the end state is checked in full
+    let update = json!({ "op": "update", "id": "b", "types": { TASK: { "subject": "t" } } });
+    assert_eq!(
+        err_id(k.order_as(SYSTEM, &json!([mark("b"), update]))),
+        "tasks.due_and_due_date"
+    );
+    assert!(part(&k.obj("b"), OPEN).is_none());
 }

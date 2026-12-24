@@ -120,9 +120,10 @@ order:
 
 **It writes the step's consequences**, one operation per order and only what is missing; each of
 these writes runs the hooks again, and they find nothing more to do. The task's own attributes are
-written in the identity of the step, which wrote the task part and so may write it (a step that
-wrote other types only, such as `tasks:Deadline`, leaves them); the marker is written as the
-carrier `tasks:system`:
+written in the identity of the step, which wrote the task part (a step that wrote other types only,
+such as `tasks:Deadline`, leaves them); after a create or an attach by an identity that may create
+the task but not write it, the carrier `tasks:system` writes them instead. The marker is written as
+the carrier:
 
 - closed (`done` or `cancelled`) by the step: a task that was open before (the marker shows it)
   gets `doneAt` unless the step wrote it, then the series step runs: the next occurrence is
@@ -158,7 +159,9 @@ either. Give `tasks:system` a profile there, or keep tasks in rooms it reads.
 
 **Another module's type attached** to an object with a task makes the task that module's: the step
 refuses it when the task has no role and hangs under a parent (`tasks.part_not_allowed`), and when
-the task has subtasks (`tasks.subtask_not_allowed`).
+the task has subtasks (`tasks.subtask_not_allowed`). Known limit: a type that a rule of another
+module brings along (imprinted or implied with another type) runs no attach hook of its own, so
+these two checks do not see it arrive, and the task stays in its tree.
 
 So setting `status` to `done` by form, view, `PATCH` or file has the same effect as `complete`, and
 setting it to `cancelled` closes the task the same way: a series goes on with its next occurrence.
@@ -472,9 +475,10 @@ hooks (`module.upgrade_pending`), so after it every open task the carrier can re
 marker.
 
 - an `upgrade` from 0.8.0-alpha.1 or later ends at once (`{skipped: "current"}`);
-- otherwise it reads the tasks in sections (at most 500 tasks and 50 orders each; the kernel
-  commits each section and calls the hook again with `state`); a section that runs twice finds
-  nothing left;
+- otherwise it reads the open tasks and those with a role (all tasks on a kernel that refuses
+  that filter) in sections of at most 500 tasks and 10 orders, one marker each, well within the
+  kernel's time limit for an order; the kernel commits each section and calls the hook again with
+  `state`. A section that runs twice finds nothing left;
 - a frozen task is left out and counted in `frozen`: it cannot change any more. A marker the kernel
   refuses (such as `lock.held`) fails the whole section, although the hook catches it and names
   the task in `failed`: the kernel fails the outer order with any refused inner one. The sync then
