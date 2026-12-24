@@ -7075,7 +7075,7 @@ fn an_order_without_tasks_runs_no_check() {
     assert!(k.reads.borrow().iter().all(|(who, _)| *who != SYSTEM));
 }
 
-// ---------- review: deleting, the upgrade, the carrier's reach, foreign types, closing ----------
+// ---------- deleting, the upgrade, the carrier's reach, foreign types, closing ----------
 
 #[test]
 fn a_worker_deletes_an_open_task_with_its_marker() {
