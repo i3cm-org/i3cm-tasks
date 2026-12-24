@@ -247,14 +247,14 @@ adds the targets to `assignees` ([operations](operations.md#escalate)).
 
 | Attribute | Type | Meaning |
 |---|---|---|
-| `at` | `DateTime`, required, `@indexed` | When the task was escalated |
-| `targets?` | `string[]` | The IDs of the task's `escalateTo` targets at that time, as text |
-| `reason` | `Enum<"overdue" \| "reminder">`, required | `overdue`: the task was past its due date or day; `reminder`: the reminder date of a deadline against us came first |
+| `escalationAt` | `DateTime`, required, `@indexed` | When the task was escalated |
+| `escalationTargets?` | `string[]` | The IDs of the task's `escalateTo` targets at that time, as text |
+| `escalationReason` | `Enum<"overdue" \| "reminder">`, required | `overdue`: the task was past its due date or day; `reminder`: the reminder date of a deadline against us came first |
 
 - **Escalated once.** A task that carries it (or an `escalatedAt` of an earlier version) is no
   candidate of `escalate`. Detaching it arms the escalation again: the next run escalates the task
   anew if it is still overdue.
-- **No references.** `targets` names the targets by ID as text, so the record holds nobody back
+- **No references.** `escalationTargets` names the targets by ID as text, so the record holds nobody back
   from being deleted; the reference `escalateTo` of the task still does while the task is not
   frozen.
 - **Rights.** Profiles give `read` (`tasks:reader`, and the tray profiles), `write` and `delete`
@@ -265,9 +265,8 @@ adds the targets to `assignees` ([operations](operations.md#escalate)).
   deleted. It does not hold its object open: a closed, escalated task freezes as any other.
 - **Copies.** A copy of a task should start without the record; the kernel has no marker for types
   a copy leaves out yet, so the type carries none.
-- **Filters.** Its attributes are filtered by name on `tasks:Task` (`at.exists()`). If another
-  module's facet on tasks declares an attribute of the same name, the kernel refuses such filters
-  as ambiguous (`path.ambiguous`); `escalate` then looks for the facet in each candidate.
+- **Filters.** Its attributes are filtered by name on `tasks:Task` (`escalationAt.exists()`); the
+  prefix `escalation` keeps them apart from attributes of other modules' facets on tasks.
 
 ## `tasks:Tray` (planned)
 
@@ -305,7 +304,7 @@ escalated ([operations](operations.md#escalate)).
 |---|---|
 | `tasks:Task.status` | `open` (Open), `in_progress` (In progress), `waiting` (Waiting), `done` (Done), `cancelled` (Cancelled) |
 | `tasks:Deadline.direction` | `against_us` (Against us), `for_us` (For us) |
-| `tasks:Escalation.reason` | `overdue` (Overdue), `reminder` (Reminder date) |
+| `tasks:Escalation.escalationReason` | `overdue` (Overdue), `reminder` (Reminder date) |
 
 ## Named filters
 

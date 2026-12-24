@@ -34,8 +34,8 @@ kernel can group by either of two attributes.
 Every view shows only what the caller may read; the filter narrows, it grants nothing.
 
 **Nodes.** Task views share one node definition (`taskNode`): attributes `subject`, `status`,
-`due`, `dueDate`, `deferredTo`, `followUpAt`, `plannedAt`, `waitingFor`, `escalatedAt`, `escalationAt` (`at`
-of `tasks:Escalation`), `escalationReason` (its `reason`), `role` and `subtaskCount`
+`due`, `dueDate`, `deferredTo`, `followUpAt`, `plannedAt`, `waitingFor`, `escalatedAt`, `escalationAt` and
+`escalationReason` (of `tasks:Escalation`), `role` and `subtaskCount`
 (`subtasks.count()`); sub-nodes `subtasks` as a folder that accepts dropped tasks
 (`dropType: "tasks:Task"`); tabs `subtasks` (columns subject, status, due), `assignees`,
 `concerns` and `escalateTo`. The deadline views use `deadlineNode`: attributes `subject`, `due`, `dueDate`,

@@ -297,8 +297,6 @@ struct Kernel {
     /// Deleting an object is refused while another object that is not frozen refers to it (an
     /// assumption of the kernel's rule; the record of an escalation must not count).
     refs_block_delete: bool,
-    /// The kernel refuses filters on the attribute `at` of `tasks:Escalation` (`path.ambiguous`).
-    ambiguous_at: bool,
     /// Opening a transaction is refused (`server.busy`).
     refuse_begin: bool,
 }
@@ -2090,12 +2088,6 @@ impl Host for As<'_> {
                 json!({ "error_id": "query.bad_filter", "params": { "where": wh } }).to_string(),
             );
         }
-        if self.k.ambiguous_at && wh.contains("at.empty()") {
-            return Err(
-                json!({ "error_id": "path.ambiguous", "params": { "name": "at" } }).to_string(),
-            );
-        }
-        let plain = |f: &str| f.replace(NOT_ESCALATED, "");
         let known = [
             "",
             HELD_FILTER,
@@ -2104,8 +2096,7 @@ impl Host for As<'_> {
             MARK_FILTER,
             LEGACY_ESCALATED,
         ]
-        .contains(&wh.as_str())
-            || [plain(ESCALATE_DEADLINES), plain(ESCALATE_TASKS)].contains(&wh);
+        .contains(&wh.as_str());
         if !known {
             return Err(
                 json!({ "error_id": "query.bad_filter", "params": { "where": wh } }).to_string(),
@@ -2136,7 +2127,7 @@ impl Host for As<'_> {
                         && (!wh.contains("status != 'cancelled'")
                             || task.get("status") != Some(&json!("cancelled")))
                         && task.get("escalatedAt").is_none()
-                        && (!wh.contains("at.empty()") || part(o, ESCALATION).is_none())
+                        && (!wh.contains("escalationAt.empty()") || part(o, ESCALATION).is_none())
                         && task.get("eligible") == Some(&json!(true))
                         && (t != DEADLINE
                             || part(o, DEADLINE).unwrap().get("direction")
@@ -3382,10 +3373,10 @@ fn escalation_marks_and_assigns_once() {
     );
     assert_eq!(
         escalation(&k, "a-task"),
-        json!({ "at": "2026-11-27T15:00:00Z", "targets": ["p1", "boss"], "reason": "overdue" })
+        json!({ "escalationAt": "2026-11-27T15:00:00Z", "escalationTargets": ["p1", "boss"], "escalationReason": "overdue" })
     );
     // a deadline without a due date came by its reminder date
-    assert_eq!(escalation(&k, "b-deadline")["reason"], "reminder");
+    assert_eq!(escalation(&k, "b-deadline")["escalationReason"], "reminder");
     assert_eq!(k.attr("a-task", "escalatedAt"), Value::Null);
     // one transaction per task, none left open
     assert_eq!((k.txs_in("committed"), k.txs_in("open")), (2, 0));
@@ -3456,7 +3447,7 @@ fn escalation_skips_a_frozen_or_unwritable_task() {
     );
     assert_eq!(escalation(&k, "b"), Value::Null);
     assert_eq!(k.refs("b", "assignees"), json!([]));
-    assert_eq!(escalation(&k, "c")["at"], "2026-11-27T15:00:00Z");
+    assert_eq!(escalation(&k, "c")["escalationAt"], "2026-11-27T15:00:00Z");
 
     // the middle one not writable for the carrier
     let mut k = three_overdue();
@@ -7871,7 +7862,7 @@ fn escalated_closed_frozen_and_deadlines_for_us_are_left_out() {
         .as_array_mut()
         .unwrap()
         .push(json!({ "type": ESCALATION,
-        "attributes": { "at": "2026-11-01T00:00:00Z", "targets": [], "reason": "overdue" } }));
+        "attributes": { "escalationAt": "2026-11-01T00:00:00Z", "escalationTargets": [], "escalationReason": "overdue" } }));
     let old = task_view(
         "b",
         json!({ "status": "open", "eligible": true, "escalatedAt": "2026-11-01T00:00:00Z" }),
@@ -7889,34 +7880,11 @@ fn escalated_closed_frozen_and_deadlines_for_us_are_left_out() {
     let r = run_escalate(&k);
     assert_eq!(r["escalated"], json!(["f"]));
     assert_eq!(r["migration"]["migrated"], 1);
-    assert_eq!(escalation(&k, "a")["at"], "2026-11-01T00:00:00Z");
-    assert_eq!(escalation(&k, "b")["at"], "2026-11-01T00:00:00Z");
+    assert_eq!(escalation(&k, "a")["escalationAt"], "2026-11-01T00:00:00Z");
+    assert_eq!(escalation(&k, "b")["escalationAt"], "2026-11-01T00:00:00Z");
     for id in ["c", "d", "e"] {
         assert_eq!(escalation(&k, id), Value::Null, "{id}");
     }
-}
-
-#[test]
-fn a_kernel_that_refuses_the_facets_attribute_gets_the_filter_without_it() {
-    let mut escalated = task_view("a", json!({ "status": "open", "eligible": true }));
-    escalated["parts"]
-        .as_array_mut()
-        .unwrap()
-        .push(json!({ "type": ESCALATION,
-        "attributes": { "at": "2026-11-01T00:00:00Z", "targets": [], "reason": "overdue" } }));
-    let mut k = Kernel::with(vec![
-        escalated,
-        task_view("b", json!({ "status": "open", "eligible": true })),
-    ]);
-    k.ambiguous_at = true;
-    let r = run_escalate(&k);
-    assert_eq!(r["escalated"], json!(["b"]));
-    assert!(
-        k.query_log
-            .borrow()
-            .iter()
-            .any(|(_, wh, _)| *wh == ESCALATE_TASKS.replace(NOT_ESCALATED, ""))
-    );
 }
 
 #[test]
@@ -7961,7 +7929,7 @@ fn deleting_a_target_named_in_an_escalation_is_not_blocked() {
         json!({ "escalateTo": ["e"] }),
     );
     assert_eq!(run_escalate(&k)["escalated"], json!(["t"]));
-    assert_eq!(escalation(&k, "t")["targets"], json!(["e"]));
+    assert_eq!(escalation(&k, "t")["escalationTargets"], json!(["e"]));
     let delete = json!([{ "op": "delete", "id": "e" }]);
     // the references of the task protect the target; the record of the escalation does not
     assert_eq!(err_id(k.order_as("admin", &delete)), "object.referenced");
@@ -7972,7 +7940,7 @@ fn deleting_a_target_named_in_an_escalation_is_not_blocked() {
     .unwrap();
     k.order_as("admin", &delete).unwrap();
     assert!(!k.objects.borrow().contains_key("e"));
-    assert_eq!(escalation(&k, "t")["targets"], json!(["e"]));
+    assert_eq!(escalation(&k, "t")["escalationTargets"], json!(["e"]));
 }
 
 #[test]
@@ -8065,10 +8033,10 @@ fn the_migration_turns_escalated_at_into_the_record() {
     assert_eq!(r["escalated"], json!([]));
     assert_eq!(
         escalation(&k, "a"),
-        json!({ "at": "2026-11-20T08:00:00Z", "targets": ["boss", "p1"], "reason": "overdue" })
+        json!({ "escalationAt": "2026-11-20T08:00:00Z", "escalationTargets": ["boss", "p1"], "escalationReason": "overdue" })
     );
-    assert_eq!(escalation(&k, "b")["reason"], "reminder");
-    assert_eq!(escalation(&k, "d")["reason"], "overdue");
+    assert_eq!(escalation(&k, "b")["escalationReason"], "reminder");
+    assert_eq!(escalation(&k, "d")["escalationReason"], "overdue");
     for id in ["a", "b", "d"] {
         assert_eq!(k.attr(id, "escalatedAt"), Value::Null, "{id}");
     }
@@ -8094,10 +8062,10 @@ fn a_task_with_both_forms_only_loses_the_old_one() {
         .as_array_mut()
         .unwrap()
         .push(json!({ "type": ESCALATION,
-        "attributes": { "at": "2026-11-21T00:00:00Z", "targets": [], "reason": "overdue" } }));
+        "attributes": { "escalationAt": "2026-11-21T00:00:00Z", "escalationTargets": [], "escalationReason": "overdue" } }));
     let k = Kernel::with(vec![t]);
     assert_eq!(run_escalate(&k)["migration"]["migrated"], 1);
-    assert_eq!(escalation(&k, "a")["at"], "2026-11-21T00:00:00Z");
+    assert_eq!(escalation(&k, "a")["escalationAt"], "2026-11-21T00:00:00Z");
     assert_eq!(k.attr("a", "escalatedAt"), Value::Null);
 }
 

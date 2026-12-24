@@ -2159,16 +2159,12 @@ fn latest_occurrence(host: &dyn Host, template: &str) -> Result<Option<String>, 
 }
 
 /// Deadlines against us whose reminder date has come (or, without one, whose due date passed),
-/// neither escalated by this version (`at` of `tasks:Escalation`) nor by an earlier one
+/// neither escalated by this version (`escalationAt` of `tasks:Escalation`) nor by an earlier one
 /// (`escalatedAt`).
-pub const ESCALATE_DEADLINES: &str = "direction = 'against_us' and status != 'done' and status != 'cancelled' and escalatedAt.empty() and at.empty() and (reminderAt <= now() or (reminderAt.empty() and (dueDate < today() or due < now()))) and _frozen = false";
+pub const ESCALATE_DEADLINES: &str = "direction = 'against_us' and status != 'done' and status != 'cancelled' and escalatedAt.empty() and escalationAt.empty() and (reminderAt <= now() or (reminderAt.empty() and (dueDate < today() or due < now()))) and _frozen = false";
 /// Overdue tasks; those with a deadline facet are left to `ESCALATE_DEADLINES`.
 /// A task due on a day is overdue from the next day on, in the tenant's time zone.
-pub const ESCALATE_TASKS: &str = "(dueDate < today() or due < now()) and status != 'done' and status != 'cancelled' and escalatedAt.empty() and at.empty() and _frozen = false";
-/// The term of the escalation filters that names the attribute of the facet. A kernel that
-/// refuses it (another module's facet on tasks with an attribute of that name makes it
-/// ambiguous) gets the filters without it, and the facet is looked for in each candidate.
-pub const NOT_ESCALATED: &str = " and at.empty()";
+pub const ESCALATE_TASKS: &str = "(dueDate < today() or due < now()) and status != 'done' and status != 'cancelled' and escalatedAt.empty() and escalationAt.empty() and _frozen = false";
 /// Tasks an earlier version escalated (`escalatedAt`) that can still change: the stock the
 /// migration turns into `tasks:Escalation`. Frozen ones keep `escalatedAt` for good.
 pub const LEGACY_ESCALATED: &str = "escalatedAt.exists() and _frozen = false";
@@ -2392,21 +2388,11 @@ fn escalation_reason(task: &Map<String, Value>, at: DateTime<Utc>) -> &'static s
     if overdue { "overdue" } else { "reminder" }
 }
 
-/// The facet `tasks:Escalation` as attached: `targets` are the IDs of `escalateTo` as text, so
+/// The facet `tasks:Escalation` as attached: `escalationTargets` are the IDs of `escalateTo` as text, so
 /// that the record holds no target back from being deleted.
 fn escalation_op(id: &str, at: &str, targets: &[String], reason: &str) -> Value {
     json!({ "op": "attach", "id": id, "type": ESCALATION,
-        "values": { "at": at, "targets": targets, "reason": reason } })
-}
-
-/// The escalation filter `wh` as the kernel takes it: without the facet's term once the kernel
-/// refused it (`plain`).
-fn escalation_filter(wh: &str, plain: bool) -> String {
-    if plain {
-        wh.replace(NOT_ESCALATED, "")
-    } else {
-        wh.to_string()
-    }
+        "values": { "escalationAt": at, "escalationTargets": targets, "escalationReason": reason } })
 }
 
 /// What `escalate` did with one candidate.
@@ -2490,22 +2476,13 @@ pub fn escalate(host: &dyn Host) -> Result<Value, String> {
     let mut failed = vec![];
     let mut seen: Vec<String> = vec![];
     let mut stopped = migration.stopped.clone();
-    let mut plain = false;
     'scan: for (t, wh, deadline) in [
         (DEADLINE, ESCALATE_DEADLINES, true),
         (TASK, ESCALATE_TASKS, false),
     ] {
         let mut after = Value::Null;
         while stopped.is_none() {
-            let filter = |plain| json!({ "where": escalation_filter(wh, plain), "after": after, "limit": 100 });
-            let page = match host.query(t, &filter(plain)) {
-                Ok(p) => p,
-                Err(e) if !plain && is_filter_refusal(&e) => {
-                    plain = true;
-                    host.query(t, &filter(true))?
-                }
-                Err(e) => return Err(e),
-            };
+            let page = host.query(t, &json!({ "where": wh, "after": after, "limit": 100 }))?;
             for item in page["items"].as_array().into_iter().flatten() {
                 if !deadline && part(item, DEADLINE).is_some() {
                     continue;
@@ -3665,10 +3642,7 @@ pub fn mark_open_tasks(host: &dyn Host, params: &Value) -> Result<Value, String>
 /// Whether the kernel refused a query for its filter (a syntax or a path it does not take).
 fn is_filter_refusal(e: &str) -> bool {
     error_id(e).is_some_and(|id| {
-        id.starts_with("query.")
-            || id == "path.bad_filter"
-            || id == "path.ambiguous"
-            || id == "filter.invalid"
+        id.starts_with("query.") || id == "path.bad_filter" || id == "filter.invalid"
     })
 }
 

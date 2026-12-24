@@ -194,9 +194,9 @@ test("tasks:Escalation records an escalation without references and goes with it
   const types = stripComments(readFileSync(root + "i3cm/types/tasks.ts", "utf8"));
   const m = types.match(/@ns\("tasks"\)\s*@requires\(Task\)\s*@movesWithHost\s*export class Escalation \{([^}]*)\}/);
   assert.ok(m, "tasks:Escalation is a facet of tasks:Task that moves with it");
-  assert.match(m[1], /\bat!: DateTime;/);
-  assert.match(m[1], /\btargets\?: string\[\];/);
-  assert.match(m[1], /\breason!: Enum<"overdue" \| "reminder">;/);
+  assert.match(m[1], /\bescalationAt!: DateTime;/);
+  assert.match(m[1], /\bescalationTargets\?: string\[\];/);
+  assert.match(m[1], /\bescalationReason!: Enum<"overdue" \| "reminder">;/);
   // the targets are text: a record of an escalation holds nobody back from being deleted
   assert.doesNotMatch(m[1], /Ref</);
   assert.doesNotMatch(types, /@noFreeze\s*(@\w+\s*)*export class Escalation/);
@@ -214,5 +214,5 @@ test("the view of escalated tasks reads both forms", () => {
   const aspects = stripComments(readFileSync(root + "i3cm/aspects/tasks.ts", "utf8"));
   const escalated = aspects.match(/export const escalated = aspect\("escalated", \{[\s\S]*?\}\);/);
   assert.ok(escalated, "the aspect escalated is declared");
-  assert.match(escalated[0], /escalatedAt\.exists\(\) or at\.exists\(\)/);
+  assert.match(escalated[0], /escalatedAt\.exists\(\) or escalationAt\.exists\(\)/);
 });

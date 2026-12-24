@@ -99,18 +99,18 @@ export class Open {}
 /**
  * The escalation of a task: when the module escalated it, to whom and why. The module's account
  * attaches it when it escalates the task and adds the targets to the assignees; detaching it arms
- * the escalation again, and it goes with `tasks:Task`. `targets` names the escalation targets by
+ * the escalation again, and it goes with `tasks:Task`. `escalationTargets` names the escalation targets by
  * their IDs as text, not as references, so a record of an escalation never holds a person or a
  * group back from being deleted.
  */
 @ns("tasks") @requires(Task) @movesWithHost
 export class Escalation {
   /** When the task was escalated. */
-  @indexed at!: DateTime;
+  @indexed escalationAt!: DateTime;
   /** The IDs of the targets (`escalateTo`) at that time. */
-  targets?: string[];
+  escalationTargets?: string[];
   /** `overdue`: the task was past its due date; `reminder`: the reminder date of a deadline came. */
-  reason!: Enum<"overdue" | "reminder">;
+  escalationReason!: Enum<"overdue" | "reminder">;
 }
 
 /**

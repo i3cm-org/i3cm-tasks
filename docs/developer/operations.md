@@ -400,21 +400,19 @@ Schedule, `FREQ=HOURLY`, as the module's carrier `tasks:system` (no parameters).
 this order:
 
 1. `tasks:Deadline` where `direction = 'against_us' and status != 'done' and status != 'cancelled'
-   and escalatedAt.empty() and at.empty() and (reminderAt <= now() or (reminderAt.empty() and
+   and escalatedAt.empty() and escalationAt.empty() and (reminderAt <= now() or (reminderAt.empty() and
    (dueDate < today() or due < now()))) and _frozen = false`;
 2. `tasks:Task` where `(dueDate < today() or due < now()) and status != 'done' and status !=
-   'cancelled' and escalatedAt.empty() and at.empty() and _frozen = false`, skipping tasks with a
+   'cancelled' and escalatedAt.empty() and escalationAt.empty() and _frozen = false`, skipping tasks with a
    deadline facet (deadlines for us are therefore never escalated).
 
-`at.empty()` leaves out tasks that carry [`tasks:Escalation`](types.md#tasksescalation),
-`escalatedAt.empty()` those an earlier version escalated. A kernel that refuses `at` as ambiguous
-(another module's facet on tasks with an attribute of that name) gets the filters without that
-term, and the run passes over candidates that carry the facet. A task due on a day (`dueDate`) is
+`escalationAt.empty()` leaves out tasks that carry [`tasks:Escalation`](types.md#tasksescalation),
+`escalatedAt.empty()` those an earlier version escalated. A task due on a day (`dueDate`) is
 escalated from the first run of the next day in the tenant's time zone (`today()`).
 
 **One transaction per task.** For each candidate the run opens a transaction of its own
 (`begin-transaction`, kernel 0.13), writes one order into it and ends it: the order attaches
-`tasks:Escalation` (`at` now, `targets` the IDs of `escalateTo`, `reason` `overdue` for an overdue
+`tasks:Escalation` (`escalationAt` now, `escalationTargets` the IDs of `escalateTo`, `escalationReason` `overdue` for an overdue
 task and for a deadline past its date, `reminder` for a deadline whose reminder date came first)
 and links every `escalateTo` carrier that is not yet an assignee to `assignees`. A task without
 targets only gets the record. Detaching the record arms a task again.
@@ -439,7 +437,7 @@ targets only gets the record. Detaching the record arms a task again.
 
 **The old form.** Before it escalates, the run turns tasks a version before 0.8.0-alpha.2
 escalated (`escalatedAt.exists() and _frozen = false`) into the new form: it attaches
-`tasks:Escalation` with `at = escalatedAt`, `targets` the task's `escalateTo` and `reason`
+`tasks:Escalation` with `escalationAt = escalatedAt`, `escalationTargets` the task's `escalateTo` and `escalationReason`
 `overdue` where the due date (or day) lies before `escalatedAt`, else `reminder`, and clears
 `escalatedAt`. A task that carries the facet already only loses `escalatedAt`.
 
