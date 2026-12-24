@@ -26,8 +26,9 @@ cases. Setting a closed task back to `open`, `in_progress` or `waiting` opens it
 
 **Due on a day** (since 0.7.0-alpha.3; without a mirror in `due` since 0.7.0-alpha.4). A task is
 due either at a time (`due`) or on a day without a time (`dueDate`, `"2026-12-24"`), never both:
-`checkRule` refuses a task that carries both when an order writes `due` or `dueDate` (422 `tasks.due_and_due_date`). To turn one into the
-other, write the new attribute and `null` for the old one in the same order. A task due on a day is
+`checkTasks` refuses an order that leaves a task with both (422 `tasks.due_and_due_date`). To turn one into the
+other, write the new attribute and `null` for the old one in the same order; the order may pass
+through both in between. A task due on a day is
 overdue from the next day on in the tenant's time zone. The next occurrence of a series of a task
 due on a day is due on a day too (the day, in UTC, of the date the rule gives; the rule counts
 from noon UTC of the former day).
@@ -123,8 +124,20 @@ Attaching, with an assignee in the same order, and taking the task off again:
 ```
 
 ```json
-[{"op": "detach", "id": "<object>", "type": "tasks:Task"}]
+[{"op": "unlink", "id": "<object>", "end": "assignees"},
+ {"op": "detach", "id": "<object>", "type": "tasks:Task"}]
 ```
+
+Before detaching a task with people in `assignees`, unlink all its ends (`assignees`,
+`escalateTo`, `concerns`, `editor`, and any other end the task holds) in the same order, before
+the `detach`: the kernel refuses to detach a type whose ends are still linked
+(`reference.type_lost`). Detaching `tasks:Task` also detaches the marker `tasks:Open` (as the
+account of `tasks`, so the module needs no rights on it), and an escalation facet once a later
+version brings that type.
+
+**Deleting an object that carries a task.** The kernel asks `delete` on every type of an object it
+deletes, the marker included. Either detach `tasks:Task` first (in the same order, before the
+`delete`; the marker goes with it), or give the module's account `delete` on `tasks:Open` too.
 
 ### Rights
 
@@ -136,6 +149,12 @@ The task part grants nothing; rights come only from profiles.
 - The profile that stands for the role gives `read` and `write` on `tasks:Task`, and what the module
   wants to show of its own types, in those rooms. The tenant decides who holds it. Writing only the
   task part needs `write` on `tasks:Task`, not on the module's type.
+- Attaching, updating and detaching the task need no rights on the marker `tasks:Open`: the
+  module `tasks` attaches and detaches it itself. Deleting the whole object needs `delete` on it
+  (or detach the task first, above). A profile that should let its holder write the whole object
+  (every type it carries) adds `read` and `write` on `tasks:Open`.
+- Where the account of `tasks` cannot read the object (a room it holds no profile in, a hidden
+  object), the marker is not kept: see [operations](operations.md#ontaskstep-object-hook).
 - Assignees and escalation targets are only named: in the interim version they read the object only
   through a profile they hold (see [README](../../README.md)). Holders of `tasks:reader` and
   `tasks:worker`, which act from the root room, read or write the task part of attached tasks too.
@@ -165,7 +184,8 @@ holders of the role as assignees to make up for it.
 
 ### What `tasks` checks, and what is left to the module
 
-Checked by `checkRule` on create, update, attach and detach ([operations](operations.md#checkrule-commit-hook)):
+Checked by `onTaskStep` after each step and by `checkTasks` at the end of each order
+([operations](operations.md#ontaskstep-object-hook)):
 
 - on an object that carries another module's type, only whoever may write the whole object (a
   module's operation in its user's identity, for instance) or the carrier of one of those modules
@@ -184,7 +204,11 @@ Checked by `checkRule` on create, update, attach and detach ([operations](operat
 - a task with a role is not closed (`done`, `cancelled`) by anyone (`tasks.status_reserved`, since
   0.7.0-alpha.8): it ends when the module detaches it;
 - a task with a role has no `recurrence`, no `parent`, no subtasks, and no link of a series
-  (`series`, occurrences, `current`, `currentOf`; `tasks.role_not_allowed`).
+  (`series`, occurrences, `current`, `currentOf`; `tasks.role_not_allowed`), checked on the end
+  state of the order;
+- no subtask is hung under the task of an object that carries another module's type, with or
+  without a role (`tasks.subtask_not_allowed`, since 0.8.0-alpha.1): the task is the module's, and
+  subtasks would keep it from detaching it.
 
 Conventions the module keeps, not enforced:
 
@@ -192,12 +216,29 @@ Conventions the module keeps, not enforced:
   `done` or `cancelled`. Anyone with `write` on the task part can still set either; the module then
   either detaches the task or sets it back to `open` with a new message.
 - A role cleared or an assignee unlinked later is not checked again. A `parent` linked later is
-  (since 0.7.0-alpha.5): `checkRule` also runs when either end of `parent` is linked, so a task
+  (since 0.7.0-alpha.5): the hooks also run when either end of `parent` is linked, so a task
   with a role cannot be hung under a task, nor get subtasks, by any module or person; nor can the
   task part of any object that carries another module's type be hung under a task
   (`tasks.part_not_allowed`).
 - A frozen object cannot get a type: attach the task to the object in which the module keeps the
   state of its processing instead.
+
+## `tasks:Open`
+
+Since 0.8.0-alpha.1. A marker facet (`@requires(Task)`, `@noFreeze`, `@movesWithHost`) without
+attributes. The module keeps it on every task that is open (`open`, `in_progress`, `waiting`) or
+has a `role`, and takes it off when the task is closed or `tasks:Task` is detached; it writes it as
+its own account within the order that changes the task. `@noFreeze` holds the object open: the
+kernel refuses to freeze it, or a whole it is part of, with `object.no_freeze` (409, `params`:
+`type`, `id`, `whole`) while an open task is in it. A closed task of one's own, with all its
+subtasks closed, freezes as before.
+
+Nobody else attaches it: profiles give `read` (`tasks:reader`), `write` and `delete`
+(`tasks:worker`, so that whoever may write or delete a task may still write or delete the whole
+object: the kernel asks `delete` on every type of an object it deletes); only the module's account
+has `create`. `checkTasks` refuses an order that leaves it out of step with the task
+(`tasks.open_marker`). Tasks of earlier versions get it from the lifecycle hook `markOpenTasks`
+when the module is upgraded ([operations](operations.md#markopentasks-lifecycle-hook)).
 
 ## `tasks:Tray` (planned)
 

@@ -3,6 +3,68 @@
 Notable changes per version of the `tasks` module, newest first. i3cm is not stable before 1.0;
 read the entry of every version you skip.
 
+## 0.8.0-alpha.1 — hooks for kernel 0.13: one step hook, one check at the end of the order (2026-12-24)
+
+Needs kernel 0.13.0 or later (`minKernel: "0.13.0"`; the alpha 0.13.0-alpha.1 loads it).
+
+- The object hook `onTaskStep` (phase `after`) replaces `onDone` and the `after` part of
+  `checkRule`. It runs after every create and update of a task, every attach and detach of a type
+  of its object, and every link at `parent` and `subtasks`. It checks what depends on the step
+  (who writes the role, who attaches or detaches the task at another module's object, that a task
+  with a role is not closed, nothing hung under it) and writes the step's consequences: `doneAt`
+  and `waitingFor` in the identity of the step, the marker `tasks:Open` as the module's account,
+  and the next occurrence of a series. `complete` now writes only `status`; the hook adds the rest
+  in the same order. Whether a step closes a task is told by the marker (the state before the
+  step): a task created closed, and a change from `done` to `cancelled` or back, are no closing.
+- The transaction hook `checkTasks` (phase `transaction`, read-only, as the module's account)
+  replaces the commit part of `checkRule`: the rules on the end state of an order (both dates, a
+  rule that does not parse, a role with a series, parent or subtasks, someone responsible for an
+  attached task), with the objects the kernel names in `changed`, in pages of 100. Both dates on a
+  task are now refused only at the end of the order; an order may pass through both.
+- New facet `tasks:Open` (`@requires(Task)`, `@noFreeze`, `@movesWithHost`, no attributes): the
+  module keeps it on every open task and every task with a role, and takes it off when the task is
+  closed or detached. While it is there the kernel does not freeze the object or a whole it belongs
+  to (`object.no_freeze`). `checkTasks` refuses an order that leaves it out of step
+  (`tasks.open_marker`, 422).
+- New rule: no subtask under the task of an object that carries another module's type, with or
+  without a role (`tasks.subtask_not_allowed`, 422, `params`: `id`, `type`, `subtask`). Attaching
+  another module's type to the object of a task with subtasks is refused the same way, and to one
+  without a role that hangs under a parent with `tasks.part_not_allowed`. A series whose occurrence
+  an earlier version hung under such a task gets its next occurrence without that parent
+  (`parentLeft` in the answer), so closing goes on working. Known limit: a type another module's rule brings
+  along (imprinted or implied) runs no attach hook, so these checks do not see it.
+- Detaching `tasks:Task` also detaches `tasks:Open` in the same order (and an escalation facet once
+  a later version brings that type).
+- New lifecycle hook `markOpenTasks` (`activate`, `upgrade`, as `tasks:system`, in sections):
+  attaches the marker to open tasks and tasks with a role of earlier versions; frozen tasks are
+  left out.
+- A series never gets two occurrences from one closing: closing, opening and closing again, also
+  within one order, creates one; from `done` to `cancelled` or back creates none. Whoever closes a
+  task without the right to create the next occurrence closes it all the same; the generator
+  creates the occurrence at its next run. A used-up rule (`COUNT`, `UNTIL`) only marks the closed
+  occurrence and removes the generator.
+- The commit hooks and the `before` hook on `delete` are gone; the workarounds for kernels before
+  0.12.9 (checks repeated after each operation) are removed. `onSeriesStart` and `onSeriesEnd`
+  are unchanged.
+- **Upgrade notes:**
+  - Profiles: `tasks:reader` reads `tasks:Open`; `tasks:worker` writes and deletes it (the kernel
+    asks `delete` on every type of an object it deletes); `tasks:assignee` reads and writes it and
+    `tasks:escalation` reads it, as they do tasks; the module's account also creates it.
+  - Other modules: attaching, updating and detaching a task need no rights on the marker. To delete
+    an object that carries an open task or one with a role, detach `tasks:Task` first in the same
+    order, or give the deleting account `delete` on `tasks:Open`. A profile meant to write the
+    whole object adds `read` and `write` on `tasks:Open`. Before detaching a task with assignees,
+    unlink all of the task's ends in the same order (the kernel refuses to detach a type whose ends
+    are still linked).
+  - Open tasks of earlier versions get the marker from `markOpenTasks` during the upgrade; until
+    it has run the kernel holds orders on tasks back (`module.upgrade_pending`).
+  - Where the module's account cannot read a task (a room it holds no profile in, a hidden object)
+    the marker is not kept, and `checkTasks` does not check the task.
+  - Operators: the audit trail now names a second writer on many task orders: `tasks:system`
+    writes the marker (and, after an attach, clears the old run), while `doneAt` and `waitingFor`
+    are written by the account of the order. A transaction entry's `by` may name both.
+  - `onDone` and `checkRule` no longer exist.
+
 ## 0.7.0-alpha.12 — the task of another module's object is that module's (2026-12-20)
 
 - `checkRule` refuses attaching `tasks:Task` to an object that carries another module's type
