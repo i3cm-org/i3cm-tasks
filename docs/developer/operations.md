@@ -11,22 +11,23 @@ code is in the kernel's
 | `adoptSeries` | callers | `adopt_series` |
 | `advance` | the generator of each series, hourly | `advance` |
 | `escalate` | the schedule, hourly, as `tasks:system` | `escalate` |
-| `onDone` | hook only (`hookOnly`): `tasks:Task`, `update`, phase `after` | `on_done` |
-| `checkRule` | hook only (`hookOnly`, `impersonates: ["system"]`): `tasks:Task`, `create` (also `attach`), `update`, and `link` at the ends `parent`, `subtasks`, `series`, `occurrences`, `current` and `currentOf`, phase `commit`; also phase `after` on `create`, `update` and `link` at the end `parent` | `check_rule` |
+| `onTaskStep` | object hook only (`hookOnly`, `impersonates: ["system"]`): `tasks:Task`, phase `after`, on `create`, `update`, `attach`, `detach`, and `link` at the ends `parent` and `subtasks` | `on_task_step` |
+| `checkTasks` | transaction hook only (`hookOnly`): `tasks:Task`, phase `transaction`, on `create`, `update`, `attach`, `detach`, `link` and `part` | `check_tasks` |
 | `onSeriesStart` | filter hook: `@seriesRoot`, `enter` | `on_series_start` |
 | `onSeriesEnd` | filter hook: `@seriesRoot`, `leave` | `on_series_end` |
 | `unlinkRoleSeries` | lifecycle hook only (`hookOnly`): `activate` and `upgrade`, as `tasks:system` | `unlink_role_series` |
 
 Every operation runs as one order in the identity of whoever runs it (caller, order of the hook,
 generator owner, or the carrier for the schedule and the lifecycle hooks). Calling an operation needs no right of its own;
-each read and write inside is checked against that identity. No operation is marked
-`impersonates` and none is a data source (`dataSource`).
+each read and write inside is checked against that identity. Only `onTaskStep` is marked
+`impersonates` (for the carrier `tasks:system`); `checkTasks` runs as that carrier anyway, as the
+kernel runs every transaction hook. None is a data source (`dataSource`).
 
-- `onDone` is marked `hookOnly`: only its hook runs it. A request, a schedule or a call from module
+- `onTaskStep`, `checkTasks` and `unlinkRoleSeries` are marked `hookOnly`: only their hooks run them. A request, a schedule or a call from module
   code is refused by the kernel with `module.hook_only` (400) before it runs, and `GET /v1/modules`
   leaves it out. To complete a task from outside, call `complete` or set
   `status` to `done`; to cancel it, set `status` to `cancelled`.
-- The other hook and schedule handlers (`checkRule`, `onSeriesStart`, `onSeriesEnd`, `escalate`) can
+- The other hook and schedule handlers (`onSeriesStart`, `onSeriesEnd`, `escalate`) can
   still be called directly (`POST /v1/modules/tasks/ops/{op}`); they then do in the caller's identity
   what the hook or schedule would do.
 - No operation moves a task under another parent or into another room. A subtask is hung under its
@@ -43,11 +44,11 @@ Answers and errors are JSON. Errors of the module carry `error_id`, `status`, `d
 - **Parameters:** `id` only. A missing `id` or any other key fails with `tasks.bad_params`; the
   next occurrence takes its references from the task, not from parameters.
 - **Rights:** read and write on the task.
-- **Effect:** a task already `done` stays unchanged. Otherwise (also a `cancelled` one) one update sets `status: "done"`
-  and `doneAt` (now, UTC, seconds). If the task belongs to a series whose rule cannot be parsed,
-  `tasks.unsupported_rrule` is returned before anything is written. Then the series step runs
-  (below).
-- **Answer:** `{"id", "changed"}`; when `changed` is true, plus the series step's answer:
+- **Effect:** a task already `done` stays unchanged. Otherwise (also a `cancelled` one) one update sets `status: "done"`;
+  `onTaskStep` adds `doneAt` (now, UTC, seconds) and runs the series step (below) within the same
+  order. If the task belongs to a series whose rule cannot be parsed,
+  `tasks.unsupported_rrule` is returned before anything is written.
+- **Answer:** `{"id", "changed"}`; when `changed` is true, plus what the series step did:
 
 | Answer keys | Meaning |
 |---|---|
@@ -59,7 +60,7 @@ Answers and errors are JSON. Errors of the module carry `error_id`, `status`, `d
 | `"next": null, "pending": true, "reason": "parent_not_writable"` | the parent task may be read but not written; the generator stays active and creates the successor once the right is there |
 | `"next": null, "seriesNeedsAdoption": true, "series": "<template>"` | the series has no generator; someone must adopt it |
 
-**Series step** (shared with `onDone`): for the template of the task's series (its `series`, or
+**Series step** (run by `onTaskStep` when a task is closed): for the template of the task's series (its `series`, or
 the task itself if it carries a rule), if the task is the current occurrence, is closed (`done` or
 `cancelled`) and has no `advancedAt`, the next occurrence is created at once only when the identity owns the series
 generator, may create a `tasks:Task` beside it (`may create@tasks:Task`), and the
@@ -67,118 +68,110 @@ task has no deadline facet. Whether a new object may carry `tasks:Deadline` cann
 it exists, and a failed write would abort the completion too, so such occurrences are left to the
 generator.
 
-## `onDone` (hook)
+## `onTaskStep` (object hook)
 
-After every update of a task, in the identity of the order. Parameters from the kernel (`id`).
-Marked `hookOnly`: it cannot be called directly.
+Runs after every step of a task, in the identity of the order: creating it, updating it, attaching
+or detaching any type of its object (the kernel runs the create hooks of `tasks:Task` for an
+attach, with `op.op` = `"attach"`, and the attach and detach hooks for every type of the object,
+with `typeName`), and linking it under a parent or a subtask under it. Marked `hookOnly`: it cannot
+be called directly. It does two things.
 
-- not `waiting` but with `waitingFor`: clears `waitingFor` (since 0.7.0-alpha.9);
-- closed (`done` or `cancelled`) without `doneAt`: sets `doneAt`, then runs the series step; an
-  unusable rule does not block the status change (`"skipped": "tasks.unsupported_rrule"` in the
-  answer);
-- open (`open`, `in_progress`, `waiting`) but with `doneAt`: clears `doneAt` (`"reopened": true`);
-- otherwise nothing (also from `done` to `cancelled` or back). Its own writes trigger the hook
-  again and find nothing to do.
+**It checks what depends on the step**, on the state right after it; a refusal aborts the whole
+order:
+
+- the step writes `role` (also `null`) on an object that carries a type of another module, and
+  the order does not run as the carrier of that module, or sets a role of another module:
+  `tasks.role_reserved` (422, `params`: `id`). Whoever holds the role works on the task (status,
+  notes) but does not hand it on; the module does. The carrier is recognised by `base:Registered`
+  on the order's account (`<module>:<name>`; a drone account of the module's form,
+  `<module>:drone:<form>`, counts like the carrier), which `onTaskStep` reads as the carrier of
+  `tasks` (a carrier does not see that part on its own account); an account that cannot be read
+  counts as no carrier. Any write of `role` counts, also of the value it has: clients that send
+  whole parts leave `role` out unless they change it. A tenant administrator cannot change the role
+  either; the module's own operations do;
+- the step writes a `role` that is not a profile name `<ns>:<name>` or one of a module whose type
+  the object carries as the identity sees it (`tasks` itself does not count): `tasks.role_invalid`
+  (`params`: `id`, `role`). The module's type must be on the object when the role is written:
+  attach it before or together with the role;
+- the step sets `status` of a task with a `role` to `done` or `cancelled`: `tasks.status_reserved`
+  (`params`: `id`, `status`). An attached task ends only when the module detaches it, once its
+  cause is gone; people work on it (`in_progress`, `waiting`, notes). This holds for everyone, the
+  module's carrier and `complete` included. Tasks closed earlier are not stuck: only a write of
+  `status` is held to it;
+- `tasks:Task` is attached to or detached from an object that carries a type of another module
+  (neither `tasks` nor `base`), and the order's identity may not write the whole object
+  (`may(id, "write")`: every type it carries) nor runs as the carrier of one of those modules (or
+  a drone of one): `tasks.part_reserved` (`params`: `id`, `modules`). The carrier of any module
+  whose type the object carries counts, e.g. `tpl` on a `dms:Document` or `dms` on a `mail:Mail`.
+  An object whose types the identity sees are each writable for it, but not the whole object,
+  carries a type it cannot see and counts as another module's (`modules` then empty). Deleting
+  the whole object is not checked; it needs the rights on every type it carries anyway. A task of
+  one's own about such an object is a `tasks:Task` object of its own that refers to it with
+  `concerns`;
+- a task without a `role` at an object that carries a type of another module is created, attached
+  or linked under a parent: `tasks.part_not_allowed` (`params`: `id`, `type`, `parent`). Through
+  `parent` the object would become a part of the parent's whole and be read and deleted with it.
+  Orders that only update such an object are not held to it;
+- a subtask is linked under a task at an object that carries a type of another module, with or
+  without a `role`: `tasks.subtask_not_allowed` (`params`: `id`, `type`, `subtask`). The task
+  belongs to that module, which detaches it once its cause is gone; subtasks would hold it.
+
+**It writes the step's consequences**, as the carrier `tasks:system`, one operation per order and
+only what is missing; each of these writes runs the hooks again, and they find nothing more to do:
+
+- closed (`done` or `cancelled`) by the step without `doneAt`: sets `doneAt`, then runs the series
+  step: the next occurrence is created at once when the closer owns the series generator and may
+  create it, and `advancedAt` marks the closed occurrence. A closer without that right closes the
+  task all the same; no occurrence is created, `advancedAt` stays empty, and the generator creates
+  it at its next run. A rule that is used up (`COUNT`, `UNTIL`) only marks `advancedAt` and removes
+  the generator. An unusable rule does not block the status change (`"skipped":
+  "tasks.unsupported_rrule"` in the answer). `advancedAt` makes sure closing, opening and closing
+  again, also within one order, never creates a second occurrence; from `done` to `cancelled` or
+  back creates none;
+- open (`open`, `in_progress`, `waiting`) but with `doneAt`: clears `doneAt`;
+- not `waiting` but with `waitingFor`: clears `waitingFor`;
+- open or with a `role` but without the marker `tasks:Open`: attaches it; closed without a role but
+  with the marker: detaches it ([types](types.md#tasksopen));
+- `tasks:Task` detached: detaches `tasks:Open` and, where the object carries it, `tasks:Escalation`
+  in the same order;
+- **attaching again:** a `tasks:Task` that is attached again may bring back its old values on
+  kernels up to 0.12.8. After an attach `onTaskStep` first clears what the attach did not write of
+  the task's run (`description`, `due`, `dueDate`, `deferredTo`, `followUpAt`, `plannedAt`,
+  `doneAt`, `waitingFor`, `origin`, `recurrence`, `advancedAt`, `escalatedAt`) and opens a task
+  brought back `done` or `cancelled` when the attach names no status. A role brought back is
+  cleared only when the module's own carrier attaches.
 
 So setting `status` to `done` by form, view, `PATCH` or file has the same effect as `complete`, and
 setting it to `cancelled` closes the task the same way: a series goes on with its next occurrence.
-A task created closed runs no update hook and gets neither `doneAt` nor a next occurrence.
+A frozen object is left as it is.
 
-## `checkRule` (commit hook)
+## `checkTasks` (transaction hook)
 
-Once at the end of every order that creates or updates a task, attaches `tasks:Task` to an
-existing object (the kernel runs the create hooks then, with `op.op` = `"attach"`), or links a task
-under a parent (since 0.7.0-alpha.5) or into a series (since 0.7.0-alpha.10), for the task at each
-end of the link, on the end state. The whole order is refused when:
+Once at the end of every order that creates, updates, attaches, detaches or links a task, or
+links a part to one (`part`), before the commit. The kernel passes the objects in `changed`
+(`id`, `kinds`, `attached`, `detached`, `by`, `deleted`), in pages of at most 100, and runs the hook
+as the carrier `tasks:system`, reading only: it writes nothing. The whole order is refused when, on
+the end state of a task in `changed`:
 
-- the order writes `due` or `dueDate` and the task then carries both: `tasks.due_and_due_date`
-  (422, `params`: `id`; orders that write neither, such as completing or escalating, are not held
-  to it; since
-  0.7.0-alpha.4);
+- the task carries both `due` and `dueDate`: `tasks.due_and_due_date` (422, `params`: `id`). An
+  order may pass through both while it moves a task from one to the other. A task that an earlier
+  version wrote with `due` at noon UTC of its `dueDate` is not refused;
 - the task has a `recurrence` that does not parse (blank counts as invalid):
   `tasks.unsupported_rrule` (`params`: `part`, `reason`);
-- the task has a `role` that is not a profile name `<ns>:<name>`, or, when the order writes the
-  role, one of a module whose type the object carries as the identity sees it (`tasks` itself does
-  not count): `tasks.role_invalid` (`params`: `id`, `role`). The module's type must be on the
-  object when the role is written: attach it before or together with the role;
-- the order writes `role` (also `null`) on an object that carries a type of another module, and
-  the order does not run as the carrier of that module, or sets a role of another module:
-  `tasks.role_reserved` (422, `params`: `id`; since 0.7.0-alpha.6). Whoever holds the role works on
-  the task (status, notes) but does not hand it on; the module does. The carrier is recognised by
-  `base:Registered` on the order's account (`<module>:<name>`; from kernel 0.12.9 also a drone
-  account of the module's form, `<module>:drone:<form>`, which counts like the carrier), which `checkRule` reads as the
-  carrier of `tasks` (a carrier does not see that part on its own account); an account that cannot
-  be read counts as no carrier. Any write of `role` counts, also of the value it has: clients that send
-  whole parts leave `role` out unless they change it. A tenant administrator cannot change the role
-  either; the module's own operations do;
-- the operation sets `status` of a task with a `role` to `done` or `cancelled`:
-  `tasks.status_reserved` (`params`: `id`, `status`; since 0.7.0-alpha.8). An attached task ends
-  only when the module detaches it, once its cause is gone; people work on it (`in_progress`,
-  `waiting`, notes) and the module offers its own operation to accept a state. This holds for
-  everyone, the module's carrier and `complete` included. Tasks closed earlier are not stuck: only
-  a write of `status` is held to it;
+- the task has a `role` that is not a profile name `<ns>:<name>`: `tasks.role_invalid`;
 - the task has a `role` and a `recurrence`, a `parent`, subtasks, or a link of a series (`series`,
-  occurrences, `current`, `currentOf`), or
-  its parent task (when the identity may read it) has a `role`: `tasks.role_not_allowed`
-  (`params`: `id`, `with`: `recurrence`, `parent`, `subtasks`, `series`, `occurrences`, `current` or
-  `currentOf`; the last four since 0.7.0-alpha.10; `with: "parent"` and `parent` when the parent has the role);
-- the order creates, attaches or links the task under a parent, and the object carries a type of
-  another module (neither `tasks` nor `base`; as far as the identity's view of it shows): `tasks.part_not_allowed` (`params`:
-  `id`, `type`, `parent`; since 0.7.0-alpha.5). Through `parent` the object would become a part of
-  the parent's whole and be read and deleted with it. Orders that only update such an object, or
-  link a subtask under it, are not held to it;
-- `tasks:Task` is attached to an object that carries a type of another module (neither `tasks` nor
-  `base`), and the order's identity may not write the whole object (`may(id, "write")`: every
-  type it carries) nor runs as the carrier of one of those modules (from kernel 0.12.9 also a
-  drone of one): `tasks.part_reserved` (`params`: `id`, `modules`; since 0.7.0-alpha.12). A
-  module's operation that runs in its user's identity passes when that user may write the whole
-  object. The carrier of any module whose type the object carries counts, e.g. `tpl` on a
-  `dms:Document` or `dms` on a `mail:Mail`; it is recognised as for `tasks.role_reserved`. An
-  object whose types the identity sees are each writable for it, but not the whole object, carries
-  a type it cannot see and counts as another module's (`modules` then empty). The kernel's
-  `may(id, "write")` counts every explicit type of the object, also those the identity cannot read
-  (and, up to kernel 0.12.8 at least, those of inactive modules). The same
-  holds for detaching (below). Checked before anything else, in every phase that sees the attach of
-  `tasks:Task`. Known limit: an order that creates a task (or attaches it to an object without
-  another module's type) and then attaches another module's type to that object is not checked,
-  nor is creating an object with both types at once; the hooks of `tasks:Task` do not see the other
-  type arrive. Attaching or creating that type needs the rights on it anyway. A task of one's own about
-  such an object is a `tasks:Task` object of its own that refers to it with `concerns`;
-- `tasks:Task` was attached to an existing object with neither a `role` nor an assignee:
-  `tasks.no_responsible` (`params`: `id`). Objects created together with the task are not checked
-  for this. The attach is looked for among all events of the order (`triggers`).
+  `occurrences`, `current`, `currentOf`), or its parent task (when the carrier may read it) has a
+  `role`: `tasks.role_not_allowed` (`params`: `id`, `with`: the end or `recurrence`; `parent` when
+  the parent has the role). Linked and unlinked again within one order passes;
+- `tasks:Task` was attached to an existing object in the order and the task has neither a `role`
+  nor an assignee: `tasks.no_responsible` (`params`: `id`). Objects created in the same order are
+  not checked for this;
+- the marker `tasks:Open` does not match the task after the order created, updated, attached or
+  detached something of it: present on a closed task without a role, or missing on an open task or
+  one with a role: `tasks.open_marker` (`params`: `id`, `open`, `marker`). `onTaskStep` keeps it in
+  step, so this only refuses an order that writes the marker by hand.
 
-Unlinking is not checked: it cannot break these rules. Answer `{"ok": true}`.
-
-**Detaching.** `checkRule` also runs as a `before` hook on `delete` of `tasks:Task`, which the
-kernel runs for a `detach` (since 0.7.0-alpha.12). It refuses detaching the task part of an object
-that carries another module's type by the same rule as attaching: only whoever may write the
-whole object, or the carrier (from kernel 0.12.9 also a drone) of one of those modules:
-`tasks.part_reserved`. Otherwise a holder of `tasks:worker`
-could take a module's task away. Deleting the whole object is not checked; it needs the rights on
-every type it carries anyway.
-
-**After each operation.** The checks that depend on what an operation wrote (both dates, the
-module of a written role, another module's object hung under a task) need the operation. Kernels
-before 0.12.9 give commit hooks only `{phase, on, type, id}` per event, without `op`. Therefore
-`checkRule` also runs as an `after` hook on `create`, `update` and `link` at the end
-`parent`, where the kernel passes `op`. There it makes only those checks (and `tasks.role_reserved`), on the state right after
-the operation; the checks on the end state (a rule, a role with a series, parent or subtasks, a
-parent with a role, someone responsible) stay at commit, because a later operation of the same
-order may still settle them. Consequences:
-
-- **Attaching again** (until kernel 0.12.9): a `tasks:Task` that was detached and is attached again
-  brings back its old values. After an attach `checkRule` first clears, as the carrier of `tasks`,
-  what the attach did not write of the task's run (`description`, `due`, `dueDate`, `deferredTo`, `followUpAt`,
-  `plannedAt`, `doneAt`, `waitingFor`, `origin`, `recurrence`, `advancedAt`, `escalatedAt`) and
-  opens a task brought back `done` or `cancelled` when the attach names no status, then checks. A
-  role brought back is cleared only when the module's own carrier attaches. References do not come
-  back: the kernel refuses to detach a type whose ends are still linked (`reference.type_lost`). Values another
-  hook wrote between the attach and `checkRule` are cleared as well; write them in the attach.
-- `due` and `dueDate` must be settled within the operation that writes one of them: write
-  `due: null` or `dueDate: null` in the same update, not in a later operation of the order.
-- `tasks.no_responsible` needs to see the attach and is checked from kernel 0.12.9 on; on earlier
-  kernels a task attached without a role or an assignee is not refused.
+Answer `{"ok": true, "checked", "page"}`. A deleted object is skipped.
 
 ## Series
 
@@ -322,13 +315,13 @@ no room on its own account and calls no data source.
    answers that question only for rooms the identity may read as rooms, and an ordinary worker with
    rights in the root room reads only the root room itself. Whoever may create tasks in the root room may create them in
    `tasks`.
-4. Otherwise there is no room: `complete`, `onDone` and `adoptSeries` succeed and leave the next
+4. Otherwise there is no room: `complete`, `onTaskStep` and `adoptSeries` succeed and leave the next
    occurrence pending (`"next": null, "pending": true`); `advance` succeeds with `"pending": true,
    "reason": "no_room"`, which the generator's run log shows, and tries again at its next run.
 
 **The parent.** Before it hangs the successor under the parent task of the completed occurrence, the
 module asks `may(<parent>, "write@tasks:Task")` (write on the task part of the parent is what the
-link needs). If the answer is no, no order is tried: `complete`, `onDone` and `adoptSeries` succeed
+link needs). If the answer is no, no order is tried: `complete`, `onTaskStep` and `adoptSeries` succeed
 with `"next": null, "pending": true, "reason": "parent_not_writable"`, and so does `advance`. The
 parent is never dropped for this reason.
 
@@ -415,14 +408,14 @@ Answer `{"escalated": [ids], "skipped": [{"id", "reason"}], "truncated": true | 
 `truncated` is true when the run stopped at the candidate limit.
 
 The carrier needs read and write on tasks (from `worker`), read on `base:Carrier` (to link
-assignees) and read on `base:Registered` (to tell a module's carrier in `checkRule`). Called directly, `escalate` runs in the caller's identity and escalates only what the
+assignees) and read on `base:Registered` (to tell a module's carrier in `onTaskStep`). Called directly, `escalate` runs in the caller's identity and escalates only what the
 caller may read and write.
 
 ## `unlinkRoleSeries` (lifecycle hook)
 
 Since 0.7.0-alpha.11. Runs once per tenant when the module is activated or a new version of it
 arrives, as `tasks:system`, inside the order of the module sync. Up to 0.7.0-alpha.9 a task with a
-`role` could be linked with a series by hand; from 0.7.0-alpha.10 `checkRule` refuses every change
+`role` could be linked with a series by hand; from 0.7.0-alpha.10 the module refuses every change
 of such a task. The hook removes these links:
 
 - an `upgrade` from a readable version of 0.7.0-alpha.11 or later ends at once (`{skipped:
@@ -441,7 +434,7 @@ of such a task. The hook removes these links:
 - a frozen task keeps its links (the kernel leaves out writes on frozen objects in a lifecycle
   hook) and may still be named in `unlinked`; the sync's `frozenSkipped` names it. It cannot be
   changed anyway;
-- a link to a task the carrier cannot see (hidden) is not found and stays; `checkRule` does not
+- a link to a task the carrier cannot see (hidden) is not found and stays; `checkTasks` does not
   see it either, so the task can still be changed.
 
 It answers `{unlinked: [{id, ends}], failed: [{id, error}]}` for its section, with `more: true`
@@ -454,16 +447,18 @@ and `state: {after}` while tasks are left. Tasks without a role are not touched,
 | `tasks.bad_params` | 400 | a required parameter is missing, or `complete` got more than `id` |
 | `tasks.not_a_task` | 404 | the object is not a task |
 | `tasks.unsupported_rrule` | 422 | the rule has parts the module does not support (`params`: `part`, `reason`) |
-| `tasks.no_room` | 422 | there is no room the next occurrence of a series may be created in (internal: `complete`, `onDone` and `adoptSeries` turn it into `"pending": true` without a reason, `advance` into `pending` with `reason: "no_room"`) |
-| `tasks.due_and_due_date` | 422 | an order wrote `due` or `dueDate`, and the task carries both; clear one in the same order (`params`: `id`) |
+| `tasks.no_room` | 422 | there is no room the next occurrence of a series may be created in (internal: `complete`, `onTaskStep` and `adoptSeries` turn it into `"pending": true` without a reason, `advance` into `pending` with `reason: "no_room"`) |
+| `tasks.due_and_due_date` | 422 | the task carries both `due` and `dueDate` at the end of an order; clear one in the same order (`params`: `id`) |
 | `tasks.status_reserved` | 422 | a task with a `role` set to `done` or `cancelled` (`params`: `id`, `status`) |
 | `tasks.role_reserved` | 422 | `role` of another module's object written by someone other than that module's carrier (`params`: `id`) |
 | `tasks.role_invalid` | 422 | `role` is not a profile name of a module whose type the object carries (`params`: `id`, `role`) |
 | `tasks.role_not_allowed` | 422 | a task with a `role` has a rule, a parent, subtasks or a link of a series, or a subtask is hung under it (`params`: `id`, `with`; `parent` in the second case) |
 | `tasks.part_reserved` | 422 | `tasks:Task` attached to or detached from an object carrying another module's type by someone who may neither write the whole object nor runs as the carrier of one of those modules (`params`: `id`, `modules`) |
 | `tasks.part_not_allowed` | 422 | the task part of another module's object was hung under a task (`params`: `id`, `type`, `parent`) |
+| `tasks.subtask_not_allowed` | 422 | a subtask was hung under the task of another module's object (`params`: `id`, `type`, `subtask`) |
+| `tasks.open_marker` | 422 | the marker `tasks:Open` does not match the task at the end of an order (`params`: `id`, `open`, `marker`) |
 | `tasks.no_responsible` | 422 | `tasks:Task` attached to an existing object without `role` and without assignees (`params`: `id`) |
-| `tasks.parent_not_writable` | 422 | the next occurrence cannot be hung under the parent task, which the identity may read but not write (internal: `complete`, `onDone`, `adoptSeries` and `advance` turn it into `pending` with `reason: "parent_not_writable"`; `params`: `parent`) |
+| `tasks.parent_not_writable` | 422 | the next occurrence cannot be hung under the parent task, which the identity may read but not write (internal: `complete`, `onTaskStep`, `adoptSeries` and `advance` turn it into `pending` with `reason: "parent_not_writable"`; `params`: `parent`) |
 | `tasks.series_needs_create` | 422 | starting or adopting a series without the right to create a task beside the template (`params`: `series`) |
 | `tasks.series_needs_person` | 422 | a drone account starts or adopts a series (`params`: `series`) |
 | `tasks.not_a_template` | 422 | `adoptSeries` on a task without a rule, or on an occurrence |

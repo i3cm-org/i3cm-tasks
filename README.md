@@ -175,7 +175,7 @@ instead of failing on them:
 - **When the next occurrence stays pending** (`"pending": true`): the owner may not create it, there
   is no room for it, or the parent task may be read but not written. The answer names
   `"reason": "parent_not_writable"` for the parent; for the missing room only `advance` adds
-  `"reason": "no_room"`, while `complete`, `onDone` and `adoptSeries` answer `"pending": true`
+  `"reason": "no_room"`, while `complete`, `onTaskStep` and `adoptSeries` answer `"pending": true`
   alone. `advance` answers these cases with success, so the generator
   stays active and creates the successor at its first run after the rights fit. Only refusals the
   module cannot foresee are errors. The kernel rests a generator after three failed runs in a row,
