@@ -131,8 +131,12 @@ either of two attributes.
 
 **Escalation.** Every hour `escalate` runs as `tasks:system`. It finds open, not yet escalated
 deadlines against us whose reminder date has come (or, without one, whose due date has passed)
-and overdue tasks without a deadline facet, at most 200 per run. Each gets `escalatedAt`, and its
-`escalateTo` carriers are added to `assignees`, so the task shows in their `mine` view.
+and overdue tasks without a deadline facet. Each is escalated in a transaction of its own: it gets
+the record `tasks:Escalation` (when, to whom, why), and its `escalateTo` carriers are added to
+`assignees`, so the task shows in their `mine` view. A task the kernel refuses stays as it is; the
+others go on. The run begins no task after 7 s of its 10 s; the rest follows in the next run.
+Before that, the run turns the `escalatedAt` of earlier versions into the record, in sections of
+one transaction each.
 
 **Deadlines.** A deadline is not an object of its own: `tasks:Deadline` is attached to a task
 (`@requires(Task)`). Its date is the task's `due`. The views `deadlines` and `deadlineReminders`
@@ -143,7 +147,8 @@ carries it over to the next occurrence.
 
 | Limit | Value | Source |
 |---|---|---|
-| Tasks escalated per run | 200 (the rest in the next run) | `ESCALATE_BUDGET` in `ops/logic/src/lib.rs` |
+| Escalation per run | no task begun after 7 s of the call (the rest in the next run) | `ESCALATE_UNTIL_MS` in `ops/logic/src/lib.rs` |
+| Migration of `escalatedAt` per section | 300 tasks in one transaction, orders of 25, no order after 3 s of the call | `MIGRATE_SECTION`, `MIGRATE_BATCH`, `MIGRATE_UNTIL_MS` |
 | Delay of a pending next occurrence | up to one hour (generator rule `FREQ=HOURLY`) | `GENERATOR_RULE` |
 | Search for the next date of a rule | 1,000 periods; none found ends the series | `Rule::next_after` |
 | Dates per attribute and range in the calendar | 5,000 (5 pages of 1,000) | `PAGE`, `MAX_PAGES` in `calendar-model.ts` |
@@ -169,10 +174,9 @@ Kernel 0.12 refuses rights with conditions and introduces rooms with placements.
   the identity may read but not write leaves it pending. The module reads nothing on its own account
   for this. The gaps of this rule are listed under
   [the room of the next occurrence](developer/operations.md#the-room-of-the-next-occurrence).
-- Escalation counts a cost budget per run (1 per task and 1 per target it links; placements in trays
-  count only once the module places tasks there), looks at no more than 2,000 candidates and reports what it
-  skipped (`skipped`) or left for later (`truncated`). Its filters leave frozen tasks out
-  (`_frozen = false`), so they are neither escalated nor named.
+- Escalation writes one transaction per task and stops before the deadline of its call; it reports
+  what it skipped (`skipped`), what the kernel refused (`failed`) and why it stopped (`stopped`).
+  Its filters leave frozen tasks out (`_frozen = false`), so they are neither escalated nor named.
 - A series ends, and says so (`"frozen": true`), when its template or the parent task of its current
   occurrence is frozen; a frozen completed occurrence gets its successor without `advancedAt`.
 - The code for trays, migration and repair and the type `tasks:Tray` are in the repository, but no

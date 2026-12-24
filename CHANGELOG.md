@@ -3,6 +3,56 @@
 Notable changes per version of the `tasks` module, newest first. i3cm is not stable before 1.0;
 read the entry of every version you skip.
 
+## 0.8.0-alpha.2 — escalation as a record, one transaction per task (unreleased)
+
+Needs kernel 0.13.0 or later (`minKernel: "0.13.0"`) with explicit transactions for module code
+(WIT `i3cm:module@0.13.0`, feature `module-transactions`); the component is built against that WIT.
+
+- New facet `tasks:Escalation` (`@requires(Task)`, `@movesWithHost`): `at` (when), `targets` (the
+  IDs of `escalateTo` at that time, as text) and `reason` (`overdue` or `reminder`). It replaces the
+  attribute `escalatedAt`, which the module no longer writes. The targets are no references, so a
+  record of an escalation never holds a person or a group back from being deleted. It goes with
+  `tasks:Task`; detaching it arms the escalation again (before: emptying `escalatedAt`).
+- `escalate` escalates each task in a transaction of its own (begin, one order, end): a task the
+  kernel refuses (a lock, a right, a rule) is named in `failed` and stays as it was; the others go
+  on, and the run succeeds. The cost budget and the limit of 2,000 candidates are gone: the run
+  begins no task after 7 s of its call (`stopped: "deadline"`), and the next run goes on with the
+  rest. A run whose transactions cannot be opened stops with that error id in `stopped`. Open
+  transactions an earlier run left behind are rolled back first (`leftovers`).
+- The answer of `escalate` changes: `{escalated, skipped, failed, stopped}` with `migration` and
+  `leftovers` when there is something to report; `truncated` and the reason `oversized` are gone.
+- Migration of `escalatedAt`: the schedule turns tasks escalated by earlier versions (not frozen)
+  into the record, `at = escalatedAt`, `targets` their `escalateTo`, `reason` `overdue` where the
+  due date lies before `escalatedAt`, else `reminder`, and clears `escalatedAt`. It works in
+  sections of one transaction each (up to 300 tasks, orders of 25, no order after 3 s of the call);
+  a section the kernel refuses stays in the old form and its tasks are tried one by one, so one
+  refused task holds back no other. Frozen tasks keep `escalatedAt` for good.
+- The view `escalated` shows both forms (`escalatedAt` or `tasks:Escalation`) and groups by due day;
+  the task and deadline nodes show `escalationAt` and `escalationReason`.
+- The component moves from WIT 0.7.0 to 0.13.0. `may` now passes no fallback room; on an object that
+  is not a room, `may(…, "create@tasks:Task")` has the meaning of WIT 0.10.0: whether a create in
+  the object's own rooms and under its whole would succeed.
+- **Upgrade notes:**
+  - Profiles: `tasks:reader` reads `tasks:Escalation`; `tasks:worker` writes and deletes it (the
+    kernel asks `delete` on every type of an object it deletes; detaching the record arms the
+    escalation again); `tasks:assignee` reads and writes it and `tasks:escalation` reads it; the
+    module's account also creates it.
+  - Other modules: to delete an object that carries an escalated task, detach `tasks:Task` first in
+    the same order (the record goes with it), or give the deleting account `delete` on
+    `tasks:Escalation`.
+  - Readers of `escalatedAt`: read `tasks:Escalation` (`at`) as well. Until the hourly schedule has
+    converted a task, and for good on frozen tasks, the old attribute is the only record; filters
+    that mean "escalated" read `escalatedAt.exists() or at.exists()`.
+  - The migration runs in the schedule, not in the `upgrade` hook: while the lifecycle hooks of a
+    new version run, the kernel refuses requests of the module's own transactions that run the
+    module's hooks. The upgrade itself therefore writes nothing new; the lifecycle hooks
+    `unlinkRoleSeries` and `markOpenTasks` keep working in the kernel's sections and end at once
+    for an upgrade from 0.8.0-alpha.1.
+  - The attribute names `at` and `reason` are filtered on `tasks:Task`. Another module that
+    attaches a facet to tasks with an attribute of the same name makes such filters ambiguous;
+    `escalate` falls back to looking at each candidate, but a catalog with both would be refused
+    when loaded, for the view `escalated`. Rename before such a module exists.
+
 ## 0.8.0-alpha.1 — hooks for kernel 0.13: one step hook, one check at the end of the order (2026-12-24)
 
 Needs kernel 0.13.0 or later (`minKernel: "0.13.0"`; the alpha 0.13.0-alpha.1 loads it).

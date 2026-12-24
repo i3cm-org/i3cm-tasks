@@ -144,12 +144,11 @@ Details for tenant administrators: [Interim version 0.6.0](docs/tenant-admin/REA
   successor pending; one it cannot read is left out. All gaps are listed under
   [the room of the next occurrence](docs/developer/operations.md#the-room-of-the-next-occurrence).
 - **Escalation:** every hour overdue tasks and deadlines against us whose reminder date has come
-  get `escalatedAt`, and their `escalateTo` targets become assignees
-  ([operations.md](docs/developer/operations.md#escalate)). A lock another account holds on an
-  overdue task makes the run write nothing; from kernel 0.12.1 that counts as no failure, and
-  the next hourly run (from 0.12.5 already a later pass of the same hour) escalates the task (on
-  kernel 0.12.0 three such runs rested `schedule:escalate` until
-  a tenant administrator resumed it).
+  get the record `tasks:Escalation`, and their `escalateTo` targets become assignees
+  ([operations.md](docs/developer/operations.md#escalate)). Each task is escalated in a
+  transaction of its own: a lock another account holds on one task leaves that task for the next
+  run and holds back no other. From 0.8.0-alpha.2 the run also turns the `escalatedAt` of earlier
+  versions into the record; frozen tasks keep `escalatedAt`, and both forms count as escalated.
 
 ## Frozen tasks
 

@@ -140,8 +140,7 @@ the carrier:
 - open or with a `role` but without the marker `tasks:Open`: attaches it; closed without a role but
   with the marker: detaches it ([types](types.md#tasksopen)). Any step on the object counts, an
   update of `tasks:Deadline` or of another module's type included;
-- `tasks:Task` detached: detaches `tasks:Open` in the same order (and an escalation facet, once a
-  later version brings that type);
+- `tasks:Task` detached: detaches `tasks:Open` and `tasks:Escalation` in the same order;
 - **attaching again:** a `tasks:Task` that is attached again may bring back its old values on
   kernels up to 0.12.8. After an attach `onTaskStep` first clears, as the carrier, what the attach
   did not write of the task's run (`description`, `due`, `dueDate`, `deferredTo`, `followUpAt`,
@@ -401,45 +400,81 @@ Schedule, `FREQ=HOURLY`, as the module's carrier `tasks:system` (no parameters).
 this order:
 
 1. `tasks:Deadline` where `direction = 'against_us' and status != 'done' and status != 'cancelled'
-   and escalatedAt.empty() and (reminderAt <= now() or (reminderAt.empty() and (dueDate < today()
-   or due < now()))) and _frozen = false`;
+   and escalatedAt.empty() and at.empty() and (reminderAt <= now() or (reminderAt.empty() and
+   (dueDate < today() or due < now()))) and _frozen = false`;
 2. `tasks:Task` where `(dueDate < today() or due < now()) and status != 'done' and status !=
-   'cancelled' and escalatedAt.empty() and _frozen = false`, skipping tasks with a deadline facet (deadlines for us are therefore never escalated).
+   'cancelled' and escalatedAt.empty() and at.empty() and _frozen = false`, skipping tasks with a
+   deadline facet (deadlines for us are therefore never escalated).
 
-A task due on a day (`dueDate`) is escalated from the first run of the next day in the tenant's
-time zone (`today()`).
+`at.empty()` leaves out tasks that carry [`tasks:Escalation`](types.md#tasksescalation),
+`escalatedAt.empty()` those an earlier version escalated. A kernel that refuses `at` as ambiguous
+(another module's facet on tasks with an attribute of that name) gets the filters without that
+term, and the run passes over candidates that carry the facet. A task due on a day (`dueDate`) is
+escalated from the first run of the next day in the tenant's time zone (`today()`).
 
-For each candidate, the run sets `escalatedAt` and links every `escalateTo` carrier that is not yet
-an assignee to `assignees`. A task without targets is only marked. Emptying `escalatedAt` arms a
-task again. A run is one order and writes up to a cost budget of 400; it looks at no more than 2,000 candidates.
-A task costs 1, plus 1 for each target it links. This version places nothing in trays, so neither
-the task's subtasks nor the other tasks of a target count; the version that places tasks in trays
-will add those placements to the cost. The rest follows in the next
-runs.
+**One transaction per task.** For each candidate the run opens a transaction of its own
+(`begin-transaction`, kernel 0.13), writes one order into it and ends it: the order attaches
+`tasks:Escalation` (`at` now, `targets` the IDs of `escalateTo`, `reason` `overdue` for an overdue
+task and for a deadline past its date, `reminder` for a deadline whose reminder date came first)
+and links every `escalateTo` carrier that is not yet an assignee to `assignees`. A task without
+targets only gets the record. Detaching the record arms a task again.
 
-**Frozen tasks are no candidates:** a frozen overdue task or deadline is neither escalated nor named
-in the answer, in any run. What can be told before writing is skipped and named instead: a task gone
-since the query (`gone`), one frozen between the query and the order (`frozen`), one the identity
-may not write (`not_writable`; only `write@tasks:Task` is asked, so a type of another module
-on the same task needs no right of the module's account), one too large for any run (`oversized`). Any other refusal ends the
-run with the kernel's error and `params.task`; nothing is escalated then. Such a failed run counts
-for the kernel: after three in a row `schedule:escalate` rests until a tenant administrator resumes
-it. A lock another account holds on an overdue task is such a refusal (module code cannot see locks), but
-the kernel counts it as no failure from 0.12.1 and from 0.12.5 runs the occurrence again while it
-is still due (otherwise the next hourly run takes the task); on kernel
-0.12.0 it counted.
+- **A refusal holds back no other task.** When the kernel refuses the order or the end of a task
+  (a lock another account holds, a right, a rule), that transaction is rolled back, the task is
+  named in `failed` with the kernel's `error_id` and stays as it was, and the run goes on with the
+  next one. The next run finds it again by the same condition. The run itself succeeds.
+- **What can be told before writing is skipped and named:** a task gone since the query (`gone`),
+  one frozen between the query and its transaction (`frozen`), one the identity may not write
+  (`not_writable`; only `write@tasks:Task` is asked, so a type of another module on the same task
+  needs no right of the module's account). Frozen tasks are no candidates at all: a frozen overdue
+  task or deadline is neither escalated nor named, in any run.
+- **No budget, a deadline instead.** The run begins no task once 7 s of the call's 10 s have passed
+  (`ESCALATE_UNTIL_MS`) and answers `stopped: "deadline"`; the next run goes on with what is left,
+  found by the same condition. A run whose transactions cannot be opened at all (the account's
+  open transactions used up, a busy server) stops with that error id in `stopped` and writes
+  nothing.
+- **Leftovers.** A call that ends between opening and ending a transaction (its deadline, a trap)
+  leaves the transaction open until its own deadline (60 s). The next run first rolls back the
+  module's open transactions of its account and reports their number as `leftovers`.
 
-Answer `{"escalated": [ids], "skipped": [{"id", "reason"}], "truncated": true | false}`;
-`truncated` is true when the run stopped at the candidate limit.
+**The old form.** Before it escalates, the run turns tasks a version before 0.8.0-alpha.2
+escalated (`escalatedAt.exists() and _frozen = false`) into the new form: it attaches
+`tasks:Escalation` with `at = escalatedAt`, `targets` the task's `escalateTo` and `reason`
+`overdue` where the due date (or day) lies before `escalatedAt`, else `reminder`, and clears
+`escalatedAt`. A task that carries the facet already only loses `escalatedAt`.
 
-The carrier needs read and write on tasks (from `worker`), read on `base:Carrier` (to link
-assignees) and read on `base:Registered` (to tell a module's carrier in `onTaskStep`). Called directly, `escalate` runs in the caller's identity and escalates only what the
-caller may read and write.
+- It works in sections: one transaction of up to 300 tasks (`MIGRATE_SECTION`), written in orders
+  of 25, so a section is converted completely or not at all, and nobody waits on a large
+  transaction. A section takes no further order once 3 s of the call have passed
+  (`MIGRATE_UNTIL_MS`) and ends; the end checks each task (`checkTasks`) in the rest of the call.
+  The next run goes on: a converted task no longer matches the condition.
+- A section the kernel refuses is rolled back and stays in the old form. Its tasks are then tried
+  one per transaction, so one task the kernel refuses holds back no other; that task is named in
+  `migration.failed` and tried again by the next run. A task the module's account may not write
+  is named in `migration.skipped`.
+- Frozen tasks keep `escalatedAt` for good. Until a task is converted, its `escalatedAt` counts as
+  escalated: it is no candidate, and the view `escalated` shows both forms.
+- This runs in the schedule, not in the `upgrade` hook: while the lifecycle hooks of a new version
+  run, the kernel refuses requests of the module's own transactions that would run the module's
+  hooks (`module.upgrade_pending`), and every write of a task runs them.
+
+Answer `{"escalated": [ids], "skipped": [{"id", "reason"}], "failed": [{"id", "error"}],
+"stopped": null | "deadline" | "<error_id>"}`, with `"migration": {"migrated", "sections",
+"skipped", "failed"}` when the run converted or tried to convert tasks of the old form, and
+`"leftovers": n` when it rolled back open transactions.
+
+The carrier needs read and write on tasks (from `worker`), `create` on `tasks:Escalation`, read on
+`base:Carrier` (to link assignees) and read on `base:Registered` (to tell a module's carrier in
+`onTaskStep`). Called directly, `escalate` runs in the caller's identity and escalates only what
+the caller may read and write; its transactions are then the caller's.
 
 ## `unlinkRoleSeries` (lifecycle hook)
 
 Since 0.7.0-alpha.11. Runs once per tenant when the module is activated or a new version of it
-arrives, as `tasks:system`, inside the order of the module sync. Up to 0.7.0-alpha.9 a task with a
+arrives, as `tasks:system`, inside the order of the module sync. Like `markOpenTasks` it works in
+the kernel's sections of a lifecycle hook, not in transactions of its own: while the lifecycle
+hooks run, the kernel refuses requests of the module's transactions that would run the module's
+hooks (see [`escalate`](#escalate)). Up to 0.7.0-alpha.9 a task with a
 `role` could be linked with a series by hand; from 0.7.0-alpha.10 the module refuses every change
 of such a task. The hook removes these links:
 
