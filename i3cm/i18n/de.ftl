@@ -278,6 +278,6 @@ tasks-calendar-show-done = Erledigte zeigen
 tasks-calendar-kind-deadline = Frist
 tasks-calendar-kind-reminder = Vorfrist
 tasks-calendar-kind-due = Fällig
-tasks-calendar-kind-planned = Termin
+tasks-calendar-kind-planned = Geplant
 tasks-calendar-kind-resubmission = Wiedervorlage
 tasks-calendar-kind-followUp = Nachfassen
