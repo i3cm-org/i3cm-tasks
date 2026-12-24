@@ -5,10 +5,15 @@
 //! `series`, and the template points to the latest one with `current` (itself while it has none).
 //! Every series has one generator of the module, named `series:<template>`, that runs `advance`
 //! hourly in the identity of whoever started or adopted the series. `advance` creates the next
-//! occurrence once the current one is done, with that person's rights. Completing a task creates it
-//! at once when the person completing it owns the generator, may create a task beside it and the
-//! task carries no deadline; otherwise the generator follows. A series without a generator
-//! waits until someone adopts it (`adopt_series`).
+//! occurrence once the current one is closed, with that person's rights. Closing the current
+//! occurrence in any way (`complete`, or writing `status`) creates it at once in the object hook
+//! `onTaskStep` when the person closing it owns the generator, may create a task beside it and the
+//! task carries no deadline; otherwise the generator follows. A series without a generator waits
+//! until someone adopts it (`adopt_series`).
+//!
+//! `onTaskStep` runs after every step of a task (create, update, attach, detach, a link at
+//! `parent` or `subtasks`) and checks what depends on the step; `checkTasks` runs once at the end
+//! of an order, only reads and checks the rules on the end state.
 
 pub mod rrule;
 
@@ -1078,60 +1083,82 @@ fn needs_create(template: &str) -> String {
     )
 }
 
-/// Commit hook `checkRule` (create and update of a task, and attaching `tasks:Task` to an existing
-/// object, which runs the create hooks): a rule that is set must be one this module can run, also
-/// when it is changed on a running series; a responsible role must be well formed and fit the
-/// object (`check_role`); a task attached to an existing object needs someone responsible.
-/// Refuses the whole order otherwise.
+/// The marker facet a task carries while it is open or has a responsible role: `@noFreeze`, so
+/// the kernel does not freeze its object (or the whole it is part of) while work is left.
+pub const OPEN: &str = "tasks:Open";
+/// The escalation of a task as a facet of its own; a later version brings the type. Detached
+/// together with `tasks:Task` when an object carries it.
+pub const ESCALATION: &str = "tasks:Escalation";
+
+/// The values of `tasks:Task` the operation behind a hook call wrote: `op.types` of a create, an
+/// update or an attach (which the kernel passes in the shape of a create).
+fn written(params: &Value) -> Option<&Map<String, Value>> {
+    params["op"]["types"][TASK].as_object()
+}
+
+/// Whether the operation behind a hook call wrote `key` of the task (also `null`).
+fn writes(params: &Value, key: &str) -> bool {
+    written(params).is_some_and(|w| w.contains_key(key))
+}
+
+fn unchanged(id: &str) -> Value {
+    json!({ "id": id, "changed": false })
+}
+
+/// Object hook `onTaskStep` (phase `after`; `create`, which attaching `tasks:Task` runs too,
+/// `update`, `attach` and `detach` of any type of a task's object, and `link` at `parent` and
+/// `subtasks`). It makes the checks that depend on the step, what was written and by whom, and
+/// writes the step's consequences:
 ///
-/// The same operation also runs as an `after` hook on create, update and a link of `parent`: there
-/// it makes only the checks that depend on what the operation wrote (both dates, the role's module,
-/// another module's object under a task), on the state right after it. Kernels before 0.12.9 give
-/// commit hooks no `op`, so the commit call alone would never see what was written.
-pub fn check_rule(host: &dyn Host, params: &Value) -> Result<Value, String> {
-    let commit = params["phase"] != "after";
+/// - checks: who attaches or detaches `tasks:Task` at another module's object
+///   (`tasks.part_reserved`), who writes `role` and of which module (`tasks.role_reserved`,
+///   `tasks.role_invalid`), that a task with a role is not closed (`tasks.status_reserved`), that
+///   another module's object is not hung under a task (`tasks.part_not_allowed`) and that a task
+///   at another module's object takes no subtasks (`tasks.subtask_not_allowed`);
+/// - consequences, as the carrier of `tasks`: a fresh run after an attach (`reset_on_attach`),
+///   `doneAt` set on closing and cleared on reopening, `waitingFor` cleared once the task waits no
+///   more, the marker `tasks:Open` attached while the task is open or has a role and detached
+///   otherwise, and the module's facets that need the task detached with it;
+/// - the next occurrence of a series when this step closes its current occurrence, in the
+///   identity of the step (see `after_done`).
+///
+/// Every write runs the hooks again; the hook reads the state first and writes only what is
+/// missing, so the second call ends the chain.
+pub fn on_task_step(host: &dyn Host, params: &Value) -> Result<Value, String> {
     let Some(id) = params["id"].as_str() else {
-        return Ok(json!({ "ok": true }));
+        return Ok(json!({ "changed": false }));
     };
-    match params["op"]["op"].as_str() {
-        // detaching runs the delete hooks: only the part's owner takes it off another module's object
-        Some("detach") => {
-            check_part_writer(host, &host.get(id)?, id)?;
-            return Ok(json!({ "ok": true }));
+    match params["on"].as_str() {
+        // the create hooks of the attach handle the task's own attach
+        Some("attach") if params["typeName"] == TASK => return Ok(unchanged(id)),
+        Some("attach") => return settled(host, id, false),
+        Some("detach") if params["typeName"] == TASK => return task_detached(host, id),
+        Some("detach") => return settled(host, id, false),
+        Some("link") => {
+            check_link(host, params, id)?;
+            return Ok(unchanged(id));
         }
-        Some("delete") => return Ok(json!({ "ok": true })),
+        Some("delete") => return Ok(unchanged(id)),
         _ => {}
     }
-    if events(params).any(|op| op["op"] == "attach") {
-        check_part_writer(host, &host.get(id)?, id)?;
-    }
-    if !commit && params["op"]["op"] == "attach" {
-        reset_on_attach(host, id, &params["op"])?;
-    }
+    let kind = params["op"]["op"].as_str().unwrap_or("");
     let view = host.get(id)?;
     let Some(task) = part(&view, TASK) else {
-        return Ok(json!({ "ok": true }));
+        // the identity of the step does not read the task part: only the marker is kept right
+        return settled(host, id, false);
     };
-    // only an order that writes a date is held to it: a task written by 0.7.0-alpha.3 carries both,
-    // and the module's own writes (completing, escalating, advancing) must not get stuck on it
-    if writes_due(params) && time(task.get("due")).is_some() && day(task.get("dueDate")).is_some() {
-        return Err(error_with(
-            "tasks.due_and_due_date",
-            422,
-            "a task is due either at a time (due) or on a day (dueDate), not both",
-            "Clear one of them in the same order: due: null for a task due on a day, dueDate: null for one due at a time.",
-            json!({ "id": id }),
-        ));
+    if kind == "attach" {
+        check_part_writer(host, &view, id)?;
     }
     let role = text(task, "role");
-    if let Some(role) = role {
-        check_role_module(&view, id, role, writes_role(params))?;
-    }
-    if writes_role(params) {
+    if writes(params, "role") {
+        if let Some(role) = role {
+            check_role_module(&view, id, role, true)?;
+        }
         check_role_writer(host, &view, id, role)?;
     }
     // an attached task ends by detaching it, when its cause is gone, not by closing it
-    if role.is_some() && writes_status(params) && is_closed(task) {
+    if role.is_some() && writes(params, "status") && is_closed(task) {
         return Err(error_with(
             "tasks.status_reserved",
             422,
@@ -1140,16 +1167,143 @@ pub fn check_rule(host: &dyn Host, params: &Value) -> Result<Value, String> {
             json!({ "id": id, "status": task.get("status") }),
         ));
     }
-    if commit {
-        check_end_state(host, params, &view, id, task, role)?;
+    if role.is_none() && matches!(kind, "create" | "attach") {
+        check_not_under_parent(&view, id)?;
     }
-    // the task part of another module's object hung under a task would make that object a part of
-    // the task's whole (rights over the whole); refused when an order creates, attaches or links
-    // it there, so that objects of earlier versions are not stuck on updates or new subtasks
-    if role.is_none()
-        && hangs_under_parent(params)
-        && let (Some(parent), Some(foreign)) = (first_end(&view, "parent"), foreign_type(&view))
+    if kind == "attach" {
+        reset_on_attach(host, id, &params["op"])?;
+    }
+    // this step closes the task: it writes a closed status where `doneAt` is still empty (a task
+    // created closed, and a change from done to cancelled or back, are no closing)
+    let closing = kind == "update"
+        && writes(params, "status")
+        && is_closed(task)
+        && text(task, "doneAt").is_none();
+    let mut out = settled(host, id, closing)?;
+    if closing {
+        let view = host.get(id)?;
+        // an unusable rule does not block closing the task; complete reports it instead
+        match after_done(host, &view, id) {
+            Ok(more) => out = merge(out, more),
+            Err(e) if e.contains("\"tasks.unsupported_rrule\"") => {
+                out["skipped"] = json!("tasks.unsupported_rrule");
+            }
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(out)
+}
+
+/// `tasks:Task` was detached: the module's facets that need it go with it (the marker
+/// `tasks:Open`, an escalation), then the detach is checked like an attach (`check_part_writer`).
+/// The facets go first, so that whether the identity may write the whole object is asked of the
+/// object as it stays.
+fn task_detached(host: &dyn Host, id: &str) -> Result<Value, String> {
+    let out = settled(host, id, false)?;
+    let view = host.get(id)?;
+    if part(&view, TASK).is_none() {
+        check_part_writer(host, &view, id)?;
+    }
+    Ok(out)
+}
+
+/// What a task's state asks of its facets and attributes, written as the carrier of `tasks`, and
+/// only what is missing: `doneAt` (set when `closing`, cleared on an open task), `waitingFor`
+/// (cleared unless the task waits), the marker `tasks:Open` (attached while the task is open or has
+/// a role, detached otherwise) and, on an object that no longer carries `tasks:Task`, the marker
+/// and an escalation detached. One operation per order, reading again before the next: each write
+/// runs the hooks again, and they may have done the rest already. A frozen object is left as it is.
+fn settled(host: &dyn Host, id: &str, closing: bool) -> Result<Value, String> {
+    let carrier = host.as_carrier("system")?;
+    let mut changed = false;
+    // at most one update and two types to attach or detach
+    for _ in 0..4 {
+        let view = match carrier.get(id) {
+            Ok(v) => v,
+            Err(e) if is_not_found(&e) => break,
+            Err(e) => return Err(e),
+        };
+        let Some(op) = next_settling(&view, id, closing, host.now()) else {
+            break;
+        };
+        carrier.order(&json!([op]))?;
+        changed = true;
+    }
+    Ok(json!({ "id": id, "changed": changed }))
+}
+
+/// The next write `settled` makes on the object as the view shows it, if any.
+fn next_settling(view: &Value, id: &str, closing: bool, now: DateTime<Utc>) -> Option<Value> {
+    if is_frozen(view) {
+        return None;
+    }
+    let has = |t: &str| part(view, t).is_some();
+    let Some(task) = part(view, TASK) else {
+        return [OPEN, ESCALATION]
+            .into_iter()
+            .find(|t| has(t))
+            .map(|t| json!({ "op": "detach", "id": id, "type": t }));
+    };
+    let closed = is_closed(task);
+    let mut values = Map::new();
+    if closing && closed && text(task, "doneAt").is_none() {
+        values.insert("doneAt".into(), json!(stamp(now)));
+    }
+    if !closed && task.get("doneAt").is_some_and(|v| !v.is_null()) {
+        values.insert("doneAt".into(), Value::Null);
+    }
+    // whom a task waited for is no longer true once it waits no more
+    if text(task, "status") != Some("waiting")
+        && task.get("waitingFor").is_some_and(|v| !v.is_null())
     {
+        values.insert("waitingFor".into(), Value::Null);
+    }
+    if !values.is_empty() {
+        return Some(json!({ "op": "update", "id": id, "types": { TASK: values } }));
+    }
+    let open = !closed || text(task, "role").is_some();
+    if open && !has(OPEN) {
+        return Some(json!({ "op": "attach", "id": id, "type": OPEN, "values": {} }));
+    }
+    if !open && has(OPEN) {
+        return Some(json!({ "op": "detach", "id": id, "type": OPEN }));
+    }
+    None
+}
+
+/// The checks of a link at `parent` (the hook runs for the subtask) or `subtasks` (for the parent):
+/// another module's object is not hung under a task (`tasks.part_not_allowed`), and a task at
+/// another module's object takes no subtasks (`tasks.subtask_not_allowed`).
+fn check_link(host: &dyn Host, params: &Value, id: &str) -> Result<(), String> {
+    let other = params["other"].as_str();
+    match params["end"].as_str() {
+        Some("parent") => {
+            let view = host.get(id)?;
+            if part(&view, TASK).is_some_and(|t| text(t, "role").is_none()) {
+                check_not_under_parent(&view, id)?;
+            }
+            // the parent is checked by its own hook too; a parent the identity cannot read is left
+            // to that one
+            if let Some(parent) = other
+                && let Ok(pview) = host.get(parent)
+            {
+                check_takes_subtasks(&pview, parent, id)?;
+            }
+        }
+        Some("subtasks") => {
+            let view = host.get(id)?;
+            check_takes_subtasks(&view, id, other.unwrap_or_default())?;
+        }
+        _ => {}
+    }
+    Ok(())
+}
+
+/// The task part of another module's object hung under a task would make that object a part of
+/// the task's whole (rights over the whole): refused when the task is created, attached or linked
+/// there, so that objects of earlier versions are not stuck on updates.
+fn check_not_under_parent(view: &Value, id: &str) -> Result<(), String> {
+    if let (Some(parent), Some(foreign)) = (first_end(view, "parent"), foreign_type(view)) {
         return Err(error_with(
             "tasks.part_not_allowed",
             422,
@@ -1158,11 +1312,31 @@ pub fn check_rule(host: &dyn Host, params: &Value) -> Result<Value, String> {
             json!({ "id": id, "type": foreign, "parent": parent }),
         ));
     }
-    Ok(json!({ "ok": true }))
+    Ok(())
 }
 
-/// Attributes of a task's run that an attach does not carry on: kernels before 0.12.9 bring back the
-/// values a detached `tasks:Task` had when it is attached again. Not here: `subject` (the attach
+/// A task at an object that carries another module's type takes no subtasks, with or without a
+/// role: that module could no longer detach its task, since a subtask without a room of its own
+/// cannot be unlinked from it.
+fn check_takes_subtasks(view: &Value, id: &str, subtask: &str) -> Result<(), String> {
+    if part(view, TASK).is_none() {
+        return Ok(());
+    }
+    if let Some(foreign) = foreign_type(view) {
+        return Err(error_with(
+            "tasks.subtask_not_allowed",
+            422,
+            "the task of another module's object takes no subtasks",
+            "Create a task of your own and refer to the object with concerns.",
+            json!({ "id": id, "type": foreign, "subtask": subtask }),
+        ));
+    }
+    Ok(())
+}
+
+/// Attributes of a task's run that an attach does not carry on: kernels up to 0.12.8 brought back
+/// the values a detached `tasks:Task` had when it was attached again, and attaching again must start
+/// a fresh run on any kernel. Not here: `subject` (the attach
 /// writes it), `status` and `role` (below).
 const RUN_STATE: [&str; 12] = [
     "description",
@@ -1211,24 +1385,84 @@ fn reset_on_attach(host: &dyn Host, id: &str, op: &Value) -> Result<(), String> 
     Ok(())
 }
 
-/// The checks of `checkRule` on the end state of the order: the rule, a role's limits, a parent
-/// with a role, and someone responsible for an attached task (the attach is seen only from kernel
-/// 0.12.9 on, which gives commit hooks the operations).
-fn check_end_state(
-    host: &dyn Host,
-    params: &Value,
-    view: &Value,
-    id: &str,
-    task: &Map<String, Value>,
-    role: Option<&str>,
-) -> Result<(), String> {
+/// Transaction hook `checkTasks` (phase `transaction` on `tasks:Task`): once at the end of an
+/// order, on the end state of every task it changed, read as the carrier of `tasks`. It only
+/// reads and refuses the whole order when a rule does not hold at its end; what an order passes
+/// through on the way there is not held against it. Pages of the kernel (`page`, `pages`) are
+/// checked one by one, each on its own. A task the carrier cannot read, and one the order deleted,
+/// are left out.
+pub fn check_tasks(host: &dyn Host, params: &Value) -> Result<Value, String> {
+    let mut checked = 0;
+    for entry in params["changed"].as_array().into_iter().flatten() {
+        let Some(id) = entry["id"].as_str() else {
+            continue;
+        };
+        if entry["deleted"] == json!(true) {
+            continue;
+        }
+        let view = match host.get(id) {
+            Ok(v) => v,
+            Err(e) if is_not_found(&e) => continue,
+            Err(e) => return Err(e),
+        };
+        check_end_state(host, entry, &view, id)?;
+        checked += 1;
+    }
+    Ok(json!({ "ok": true, "checked": checked, "page": params["page"] }))
+}
+
+/// Whether the transaction entry of an object names `kind` among what happened to it.
+fn has_kind(entry: &Value, kind: &str) -> bool {
+    entry["kinds"]
+        .as_array()
+        .is_some_and(|k| k.iter().any(|x| x == kind))
+}
+
+/// Whether the transaction entry names `t` among the types attached to the object.
+fn was_attached(entry: &Value, t: &str) -> bool {
+    entry["attached"]
+        .as_array()
+        .is_some_and(|a| a.iter().any(|x| x == t))
+}
+
+/// `due` at noon UTC of `dueDate`: how 0.7.0-alpha.3 wrote a task due on a day. Such a task is not
+/// held to carrying only one of them.
+fn is_noon_mirror(task: &Map<String, Value>) -> bool {
+    match (time(task.get("due")), day(task.get("dueDate"))) {
+        (Some(due), Some(d)) => due == noon_of(d),
+        _ => false,
+    }
+}
+
+/// The rules on the end state of one task: one of `due` and `dueDate`, a rule the module can run,
+/// a well-formed role and its limits (`check_role`), no parent with a role, someone responsible
+/// for a task attached to an existing object, and the marker `tasks:Open` exactly on open tasks
+/// and tasks with a role.
+fn check_end_state(host: &dyn Host, entry: &Value, view: &Value, id: &str) -> Result<(), String> {
+    let Some(task) = part(view, TASK) else {
+        return Ok(());
+    };
+    if time(task.get("due")).is_some()
+        && day(task.get("dueDate")).is_some()
+        && !is_noon_mirror(task)
+    {
+        return Err(error_with(
+            "tasks.due_and_due_date",
+            422,
+            "a task is due either at a time (due) or on a day (dueDate), not both",
+            "Clear one of them in the same order: due: null for a task due on a day, dueDate: null for one due at a time.",
+            json!({ "id": id }),
+        ));
+    }
     if let Some(rule) = task.get("recurrence").and_then(Value::as_str) {
         Rule::parse(rule.trim()).map_err(rule_error)?;
     }
-    if role.is_some() {
+    let role = text(task, "role");
+    if let Some(role) = role {
+        check_role_module(view, id, role, false)?;
         check_role(host, view, id, task)?;
     } else if let Some(parent) = first_end(view, "parent") {
-        // a parent the caller cannot read is left to the kernel's own checks
+        // a parent the carrier cannot read is left to the kernel's own checks
         let parent_role = host
             .get(&parent)
             .ok()
@@ -1243,7 +1477,8 @@ fn check_end_state(
             ));
         }
     }
-    if events(params).any(|op| op["op"] == "attach")
+    if was_attached(entry, TASK)
+        && !has_kind(entry, "create")
         && role.is_none()
         && end_of(host, view, id, "assignees")?.is_empty()
     {
@@ -1255,31 +1490,25 @@ fn check_end_state(
             json!({ "id": id }),
         ));
     }
+    // the marker follows every step that runs `onTaskStep`; a task only linked keeps what an
+    // earlier version left, and a frozen one cannot change
+    let stepped = ["create", "update", "attach", "detach"]
+        .iter()
+        .any(|k| has_kind(entry, k));
+    if stepped && !is_frozen(view) {
+        let wanted = !is_closed(task) || role.is_some();
+        let carried = part(view, OPEN).is_some();
+        if wanted != carried {
+            return Err(error_with(
+                "tasks.open_marker",
+                422,
+                "tasks:Open hangs exactly at open tasks and at tasks with a responsible role",
+                "Leave tasks:Open to the module: it attaches and detaches the marker with the status.",
+                json!({ "id": id, "open": wanted, "marker": carried }),
+            ));
+        }
+    }
     Ok(())
-}
-
-/// The operations behind a hook call: in phase `commit` every event of the order on the object
-/// (`triggers`), otherwise the one operation (`op`).
-fn events(params: &Value) -> impl Iterator<Item = &Value> {
-    let triggers = params["triggers"].as_array();
-    let single = triggers.is_none().then_some(&params["op"]);
-    triggers
-        .into_iter()
-        .flatten()
-        .map(|t| &t["op"])
-        .chain(single)
-}
-
-/// Whether the order puts this task under a parent: creates or attaches it, or links its own end
-/// `parent` (not a subtask under it, which the kernel reports to the parent as `subtasks`).
-fn hangs_under_parent(params: &Value) -> bool {
-    let triggers = params["triggers"].as_array();
-    let single = triggers.is_none().then_some(params);
-    triggers.into_iter().flatten().chain(single).any(|t| {
-        matches!(t["op"]["op"].as_str(), Some("create" | "attach"))
-            || (t["on"] == "link" && t["end"] == "parent")
-            || (t["on"].is_null() && t["op"].is_null())
-    })
 }
 
 /// A type of another module the object carries (not `tasks` nor `base`), as far as the view shows
@@ -1300,27 +1529,6 @@ fn foreign_type(view: &Value) -> Option<String> {
         .filter_map(Value::as_str)
         .find(|t| !t.starts_with("tasks:") && !t.starts_with("base:"))
         .map(String::from)
-}
-
-/// Whether the order writes `due` or `dueDate` on the task (also `null`): only then is it held to
-/// carry not both.
-fn writes_due(params: &Value) -> bool {
-    events(params).any(|op| {
-        let t = &op["types"][TASK];
-        t.get("due").is_some() || t.get("dueDate").is_some()
-    })
-}
-
-/// Whether the order writes `role` on the task: creating or attaching it with a role, or an update
-/// that names it. Only then is the role checked against the object's types, which the writer of
-/// the role reads; an assignee who reads only the task part and changes its status is not held to
-/// types they cannot see.
-fn writes_status(params: &Value) -> bool {
-    events(params).any(|op| op["types"][TASK].get("status").is_some())
-}
-
-fn writes_role(params: &Value) -> bool {
-    events(params).any(|op| op["types"][TASK].get("role").is_some())
 }
 
 /// The namespace of a profile name `<ns>:<name>`, when the name has that form: the namespace in
@@ -1528,10 +1736,11 @@ fn merge(mut a: Value, b: Value) -> Value {
     a
 }
 
-/// `complete {id}`: marks the task done and sets `doneAt`; for the current occurrence of a series
-/// see `after_done`. The references of the next occurrence come from the task. Answers
-/// `{id, changed}` and, when it changed the task, what `after_done` answers (`next`, with `due`,
-/// `pending`, `seriesEnded` or `seriesNeedsAdoption` and `series`).
+/// `complete {id}`: marks the task done. The hook `onTaskStep` sets `doneAt` and, for the current
+/// occurrence of a series, creates the next one (see `after_done`) in the same order, as for any
+/// other way of closing a task; `complete` itself creates nothing. Answers `{id, changed}` and,
+/// when it changed the task, what became of its series (`series_outcome`: `next`, with `due` or
+/// `dueDate`, `pending`, `seriesEnded` or `seriesNeedsAdoption` and `series`).
 pub fn complete(host: &dyn Host, params: &Value) -> Result<Value, String> {
     let id = params["id"].as_str().ok_or_else(|| {
         error(
@@ -1559,64 +1768,74 @@ pub fn complete(host: &dyn Host, params: &Value) -> Result<Value, String> {
     if text(task, "status") == Some("done") {
         return Ok(json!({ "id": id, "changed": false }));
     }
+    let advanced = text(task, "advancedAt").is_some();
     if let Some(template) = template_of(&view, id) {
         // a broken rule is reported before anything is written
         load_series(host, &template)?;
     }
-    // status and doneAt together: the hook onDone then finds doneAt set and leaves the rest to us
-    host.order(&json!([{ "op": "update", "id": id, "types": { TASK: { "status": "done", "doneAt": stamp(host.now()) } } }]))?;
+    host.order(&json!([{ "op": "update", "id": id, "types": { TASK: { "status": "done" } } }]))?;
     let view = host.get(id)?;
     Ok(merge(
         json!({ "id": id, "changed": true }),
-        after_done(host, &view, id)?,
+        series_outcome(host, &view, id, advanced)?,
     ))
 }
 
-/// Hook `onDone` (after update of a task): a closed task (done or cancelled) without `doneAt` gets
-/// it, and the series goes on as after `complete`; a task opened again loses `doneAt`. Its own updates find
-/// nothing left to do, which ends the chain of hooks.
-pub fn on_done(host: &dyn Host, params: &Value) -> Result<Value, String> {
-    let Some(id) = params["id"].as_str() else {
-        return Ok(json!({ "changed": false }));
+/// What became of the series of a task just closed, read after the hook ran: the next occurrence
+/// it created, the end of the series, or why the generator follows. `advanced`: the task carried
+/// `advancedAt` before.
+fn series_outcome(
+    host: &dyn Host,
+    view: &Value,
+    id: &str,
+    advanced: bool,
+) -> Result<Value, String> {
+    let Some(template) = template_of(view, id) else {
+        return Ok(json!({ "next": null }));
     };
-    let mut view = host.get(id)?;
-    let Some(task) = part(&view, TASK) else {
-        return Ok(json!({ "changed": false }));
+    let Some(s) = load_series(host, &template)? else {
+        return Ok(json!({ "next": null }));
     };
-    // whom a task waited for is no longer true once it waits no more; the write runs this hook
-    // again, so the rest works on the state after it (no second doneAt, no second series step)
-    if task.get("status").and_then(Value::as_str) != Some("waiting")
-        && task.get("waitingFor").is_some_and(|v| !v.is_null())
-    {
-        host.order(
-            &json!([{ "op": "update", "id": id, "types": { TASK: { "waitingFor": null } } }]),
-        )?;
-        view = host.get(id)?;
-    }
-    let Some(task) = part(&view, TASK) else {
-        return Ok(json!({ "changed": false }));
-    };
-    let done = is_closed(task);
-    let has_done_at = text(task, "doneAt").is_some();
-    if !done && has_done_at {
-        host.order(&json!([{ "op": "update", "id": id, "types": { TASK: { "doneAt": null } } }]))?;
-        return Ok(json!({ "id": id, "changed": true, "reopened": true }));
-    }
-    if !done || has_done_at {
-        return Ok(json!({ "id": id, "changed": false }));
-    }
-    host.order(
-        &json!([{ "op": "update", "id": id, "types": { TASK: { "doneAt": stamp(host.now()) } } }]),
-    )?;
-    let view = host.get(id)?;
-    // an unusable rule must not block completing the task; complete reports it instead
-    match after_done(host, &view, id) {
-        Ok(more) => Ok(merge(json!({ "id": id, "changed": true }), more)),
-        Err(e) if e.contains("\"tasks.unsupported_rrule\"") => {
-            Ok(json!({ "id": id, "changed": true, "skipped": "tasks.unsupported_rrule" }))
+    let now_advanced = part(view, TASK).is_some_and(|t| text(t, "advancedAt").is_some());
+    if !advanced && now_advanced {
+        if s.current == id {
+            let frozen = is_frozen(&s.tview)
+                || end_of(host, &s.cview, &s.current, "parent")?
+                    .iter()
+                    .any(|p| host.get(p).is_ok_and(|v| is_frozen(&v)));
+            return Ok(if frozen {
+                json!({ "next": null, "seriesEnded": true, "frozen": true })
+            } else {
+                json!({ "next": null, "seriesEnded": true })
+            });
         }
-        Err(e) => Err(e),
+        let next = part(&s.cview, TASK);
+        if let Some(d) = next.and_then(|t| t.get("dueDate")).filter(|v| !v.is_null()) {
+            return Ok(json!({ "next": s.current, "dueDate": d }));
+        }
+        let due = next
+            .and_then(|t| t.get("due"))
+            .cloned()
+            .unwrap_or(Value::Null);
+        return Ok(json!({ "next": s.current, "due": due }));
     }
+    let Some((_, owner)) = find_generator(host, &template)? else {
+        return Ok(json!({ "next": null, "seriesNeedsAdoption": true, "series": template }));
+    };
+    if s.current != id || !needs_next(&s.cview) {
+        return Ok(json!({ "next": null }));
+    }
+    // the owner was held back by a parent task it may read but not write
+    if host.me() == owner && may_create_next(host, &s) {
+        for p in end_of(host, &s.cview, &s.current, "parent")? {
+            if !host.may(&p, "write@tasks:Task")? {
+                return Ok(
+                    json!({ "next": null, "pending": true, "reason": "parent_not_writable" }),
+                );
+            }
+        }
+    }
+    Ok(json!({ "next": null, "pending": true }))
 }
 
 /// Filter hook `onSeriesStart` (a task entered `@seriesRoot`): a template gets its generator in the

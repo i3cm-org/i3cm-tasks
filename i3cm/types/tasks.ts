@@ -1,4 +1,4 @@
-import { ns, requires, indexed, partOf, ordered, Ref, Text, DateTime, LocalDate, Enum, Recurrence, AnyObject } from "@i3cm/lib";
+import { ns, requires, indexed, partOf, ordered, noFreeze, movesWithHost, Ref, Text, DateTime, LocalDate, Enum, Recurrence, AnyObject } from "@i3cm/lib";
 import { Carrier, Person, Room } from "@i3cm/base";
 
 /**
@@ -81,6 +81,16 @@ export class Deadline {
   /** Legal or contractual basis of the deadline. */
   basis?: string;
 }
+
+/**
+ * Marks a task as work still to do: the module attaches it while the task is open (`open`,
+ * `in_progress`, `waiting`) or carries a `role`, and detaches it when the task is closed or
+ * `tasks:Task` is detached. While it hangs at an object, or at one of its parts, the kernel does not
+ * freeze the object (409 `object.no_freeze`); a closed task of one's own carries no marker and can be
+ * frozen. Written only by the module's account; it moves with the task.
+ */
+@ns("tasks") @requires(Task) @noFreeze @movesWithHost
+export class Open {}
 
 /**
  * The trays of a rights holder (an account or a group): two rooms the module keeps for it.

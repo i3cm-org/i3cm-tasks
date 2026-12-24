@@ -39,6 +39,8 @@ struct Ctx {
     op: &'static str,
     hook_only: bool,
     impersonates: bool,
+    /// A transaction hook: every write is a defect of the module and fails the test.
+    read_only: bool,
 }
 
 const OPS: [Ctx; 12] = [
@@ -46,61 +48,73 @@ const OPS: [Ctx; 12] = [
         op: "complete",
         hook_only: false,
         impersonates: false,
+        read_only: false,
     },
     Ctx {
         op: "advance",
         hook_only: false,
         impersonates: false,
+        read_only: false,
     },
     Ctx {
         op: "adoptSeries",
         hook_only: false,
         impersonates: false,
+        read_only: false,
     },
     Ctx {
-        op: "onDone",
+        op: "onTaskStep",
         hook_only: true,
-        impersonates: false,
+        impersonates: true,
+        read_only: false,
     },
     Ctx {
         op: "onSeriesStart",
         hook_only: false,
         impersonates: false,
+        read_only: false,
     },
     Ctx {
         op: "onSeriesEnd",
         hook_only: false,
         impersonates: false,
+        read_only: false,
     },
     Ctx {
-        op: "checkRule",
+        op: "checkTasks",
         hook_only: true,
-        impersonates: true,
+        impersonates: false,
+        read_only: true,
     },
     Ctx {
         op: "escalate",
         hook_only: false,
         impersonates: false,
+        read_only: false,
     },
     Ctx {
         op: "ensureTray",
         hook_only: true,
         impersonates: true,
+        read_only: false,
     },
     Ctx {
         op: "migrate",
         hook_only: true,
         impersonates: false,
+        read_only: false,
     },
     Ctx {
         op: "repairTrays",
         hook_only: false,
         impersonates: false,
+        read_only: false,
     },
     Ctx {
         op: "setParent",
         hook_only: false,
         impersonates: true,
+        read_only: false,
     },
 ];
 
@@ -108,6 +122,28 @@ fn declared(op: &str) -> Ctx {
     *OPS.iter()
         .find(|c| c.op == op)
         .unwrap_or_else(|| panic!("operation {op} is not declared"))
+}
+
+/// What a transaction hook learns of one object an order changed: the kinds of change, the types
+/// attached and detached, the accounts that wrote it, and whether it was deleted.
+#[derive(Default, Clone)]
+struct Changed {
+    kinds: Vec<&'static str>,
+    attached: Vec<String>,
+    detached: Vec<String>,
+    by: Vec<&'static str>,
+    deleted: bool,
+}
+
+impl Changed {
+    fn add(&mut self, kind: &'static str, by: &'static str) {
+        if !self.kinds.contains(&kind) {
+            self.kinds.push(kind);
+        }
+        if !self.by.contains(&by) {
+            self.by.push(by);
+        }
+    }
 }
 
 /// (arts, types) a profile gives at the room it is assigned in and below.
@@ -186,6 +222,15 @@ struct Kernel {
     freeze_after_get: RefCell<Option<String>>,
     /// Failed runs in a row per generator id; a generator with three rests, as the kernel's.
     failures: RefCell<HashMap<String, u32>>,
+    /// The module's task hooks do not run: `onTaskStep` after each step, `checkTasks` at the end
+    /// of each order made with `atomic`. They run unless a test switches them off.
+    no_task_hooks: bool,
+    /// The tasks the running order changed, for `checkTasks`.
+    changed: RefCell<BTreeMap<String, Changed>>,
+    /// How deep the hooks of the running order are nested.
+    depth: std::cell::Cell<usize>,
+    /// (page, pages, objects) of every call of `checkTasks`.
+    check_pages: RefCell<Vec<(usize, usize, usize)>>,
 }
 
 struct As<'a> {
@@ -373,8 +418,15 @@ impl Kernel {
         let placements = self.placements.borrow().clone();
         let assignments = self.assignments.borrow().clone();
         *self.poisoned.borrow_mut() = None;
+        self.changed.borrow_mut().clear();
         let mut out = f();
         if let (Ok(_), Some(e)) = (&out, self.poisoned.borrow_mut().take()) {
+            out = Err(e);
+        }
+        if out.is_ok()
+            && !self.no_task_hooks
+            && let Err(e) = self.end_of_order()
+        {
             out = Err(e);
         }
         if out.is_ok() && self.world && !self.rules_on_attach {
@@ -389,6 +441,69 @@ impl Kernel {
             *self.assignments.borrow_mut() = assignments;
         }
         out
+    }
+
+    /// The kernel's checks at the end of an order, as far as the module meets them: a facet needs its
+    /// host (`tasks:Open` needs `tasks:Task`), then the transaction hook `checkTasks` on the tasks the
+    /// order changed, in pages of 100, read only, as the module's carrier.
+    fn end_of_order(&self) -> Result<(), String> {
+        for (id, o) in self.objects.borrow().iter() {
+            if part(o, OPEN).is_some() && part(o, TASK).is_none() {
+                return Err(json!({ "error_id": "integrity.violated", "status": 409, "params": { "violations": [{ "reason": "type.precondition", "id": id, "type": OPEN }] } }).to_string());
+            }
+        }
+        let changed: Vec<Value> = self
+            .changed
+            .borrow()
+            .iter()
+            .map(|(id, c)| {
+                let by = if c.by.len() == 1 { json!(c.by[0]) } else { json!(c.by) };
+                json!({ "id": id, "kinds": c.kinds, "attached": c.attached, "detached": c.detached, "deleted": c.deleted, "by": by })
+            })
+            .collect();
+        if changed.is_empty() {
+            return Ok(());
+        }
+        let pages = changed.len().div_ceil(100);
+        let ctx = declared("checkTasks");
+        for (page, chunk) in changed.chunks(100).enumerate() {
+            self.check_pages
+                .borrow_mut()
+                .push((page, pages, chunk.len()));
+            let params = json!({ "phase": "transaction", "type": TASK, "changed": chunk, "page": page, "pages": pages, "op": "tasks:checkTasks" });
+            dispatch(&self.handle(SYSTEM, ctx), "checkTasks", &params)?;
+        }
+        Ok(())
+    }
+
+    /// Freezing as an order asks for it: refused with `object.no_freeze` while the object or one of
+    /// its parts carries `tasks:Open`; then as `freeze`.
+    fn freeze_order(&self, id: &str) -> Result<(), String> {
+        let mut todo = vec![(id.to_string(), None::<String>)];
+        while let Some((cur, whole)) = todo.pop() {
+            let objects = self.objects.borrow();
+            let Some(o) = objects.get(&cur) else { continue };
+            if part(o, OPEN).is_some() {
+                let mut params = json!({ "type": OPEN, "id": cur });
+                if let Some(w) = whole {
+                    params["whole"] = json!(w);
+                }
+                return Err(
+                    json!({ "error_id": "object.no_freeze", "status": 409, "params": params })
+                        .to_string(),
+                );
+            }
+            for (k, p) in objects.iter() {
+                if p["references"]["parent"]
+                    .as_array()
+                    .is_some_and(|a| a.iter().any(|x| x == cur.as_str()))
+                {
+                    todo.push((k.clone(), Some(id.to_string())));
+                }
+            }
+        }
+        self.freeze(id);
+        Ok(())
     }
 
     /// Freezes an object for good, with all its parts (the tasks below it through `parent`), as
@@ -665,7 +780,12 @@ impl Kernel {
 
     /// A task placed in `room`.
     fn add_task(&self, id: &str, room: &str, attrs: Value, refs: Value) {
+        let open = !matches!(attrs["status"].as_str(), Some("done" | "cancelled"))
+            || attrs["role"].as_str().is_some_and(|r| !r.trim().is_empty());
         let mut t = task_view(id, attrs);
+        if open {
+            t = opened(t);
+        }
         t.as_object_mut().unwrap().remove("room");
         t["references"] = refs;
         self.objects.borrow_mut().insert(id.into(), t);
@@ -784,20 +904,44 @@ fn world() -> Kernel {
         ..Kernel::default()
     };
     k.profiles = [
-        ("reader", vec![(vec!["read"], task_types.clone())]),
-        ("writer", vec![(vec!["read", "write"], task_types.clone())]),
+        (
+            "reader",
+            vec![
+                (vec!["read"], task_types.clone()),
+                (vec!["read"], vec![OPEN]),
+            ],
+        ),
+        (
+            "writer",
+            vec![
+                (vec!["read", "write"], task_types.clone()),
+                (vec!["read", "write"], vec![OPEN]),
+            ],
+        ),
         (
             "worker",
-            vec![(
-                vec!["read", "write", "create", "delete"],
-                task_types.clone(),
-            )],
+            vec![
+                (
+                    vec!["read", "write", "create", "delete"],
+                    task_types.clone(),
+                ),
+                (vec!["read", "write"], vec![OPEN]),
+            ],
         ),
         (
             "assignee",
-            vec![(vec!["read", "write"], task_types.clone())],
+            vec![
+                (vec!["read", "write"], task_types.clone()),
+                (vec!["read", "write"], vec![OPEN]),
+            ],
         ),
-        ("escalation", vec![(vec!["read"], task_types.clone())]),
+        (
+            "escalation",
+            vec![
+                (vec!["read"], task_types.clone()),
+                (vec!["read"], vec![OPEN]),
+            ],
+        ),
         (
             "accounts",
             vec![(vec!["read"], vec![HOLDER, GROUP, PROFILE])],
@@ -808,6 +952,10 @@ fn world() -> Kernel {
                 (
                     vec!["read", "write", "create", "delete", "place"],
                     task_types.clone(),
+                ),
+                (
+                    vec!["read", "write", "create", "delete", "place"],
+                    vec![OPEN],
                 ),
                 (vec!["read"], vec![HOLDER]),
                 (vec!["read", "write", "create", "delete"], vec![TRAY]),
@@ -854,13 +1002,13 @@ fn world() -> Kernel {
 fn dispatch(h: &As, op: &str, params: &Value) -> Result<Value, String> {
     match op {
         "complete" => complete(h, params),
-        "onDone" => on_done(h, params),
+        "onTaskStep" => on_task_step(h, params),
+        "checkTasks" => check_tasks(h, params),
         "escalate" => escalate(h),
         "advance" => advance(h, params),
         "adoptSeries" => adopt_series(h, params),
         "onSeriesStart" => on_series_start(h, params),
         "onSeriesEnd" => on_series_end(h, params),
-        "checkRule" => check_rule(h, params),
         "unlinkRoleSeries" => unlink_role_series(h, params),
         "ensureTray" => ensure_tray_hook(h, params),
         "migrate" => migrate(h, params),
@@ -946,6 +1094,190 @@ impl<'a> As<'a> {
         out
     }
 
+    /// Notes for `checkTasks` what the order call did to tasks: objects that carry `tasks:Task`
+    /// before or after it. `before` is the state before the call.
+    fn record_changes(&self, ops: &Value, created: &Value, before: &BTreeMap<String, Value>) {
+        let k = self.k;
+        let local = |v: &Value| -> String {
+            let s = v.as_str().unwrap_or_default();
+            created[s].as_str().unwrap_or(s).to_string()
+        };
+        let task_now = |id: &str| {
+            k.objects
+                .borrow()
+                .get(id)
+                .is_some_and(|o| part(o, TASK).is_some())
+        };
+        let task_before = |id: &str| before.get(id).is_some_and(|o| part(o, TASK).is_some());
+        let mut changed = k.changed.borrow_mut();
+        let who = self.who;
+        let mut note = |id: &str, kind: &'static str| -> Option<String> {
+            changed.entry(id.to_string()).or_default().add(kind, who);
+            Some(id.to_string())
+        };
+        let mut types: Vec<(String, &'static str, String)> = vec![];
+        let mut deleted: Vec<String> = vec![];
+        for op in ops.as_array().unwrap() {
+            match op["op"].as_str().unwrap() {
+                "create" => {
+                    let id = local(&op["ref"]);
+                    if task_now(&id) {
+                        note(&id, "create");
+                    }
+                }
+                "update" | "unlink" => {
+                    let id = local(&op["id"]);
+                    if task_now(&id) {
+                        note(
+                            &id,
+                            if op["op"] == "update" {
+                                "update"
+                            } else {
+                                "unlink"
+                            },
+                        );
+                    }
+                }
+                "attach" | "detach" => {
+                    let id = local(&op["id"]);
+                    if task_now(&id) || task_before(&id) {
+                        let kind = if op["op"] == "attach" {
+                            "attach"
+                        } else {
+                            "detach"
+                        };
+                        note(&id, kind);
+                        types.push((id, kind, op["type"].as_str().unwrap().to_string()));
+                    }
+                }
+                "link" => {
+                    let (from, to) = (local(&op["from"]), local(&op["to"]));
+                    for id in [&from, &to] {
+                        if task_now(id) {
+                            note(id, "link");
+                        }
+                    }
+                    if op["reference"] == "tasks:Task.parent" && task_now(&to) {
+                        note(&to, "part");
+                    }
+                }
+                "delete" => {
+                    let id = local(&op["id"]);
+                    if task_before(&id) {
+                        note(&id, "delete");
+                        deleted.push(id);
+                    }
+                }
+                _ => {}
+            }
+        }
+        for (id, kind, t) in types {
+            let entry = changed.get_mut(&id).unwrap();
+            if kind == "attach" {
+                entry.attached.push(t);
+            } else {
+                entry.detached.push(t);
+            }
+        }
+        for id in deleted {
+            changed.get_mut(&id).unwrap().deleted = true;
+        }
+    }
+
+    /// Runs the object hook `onTaskStep` after each step of the order call that it is declared for,
+    /// in the identity of the call, as the kernel does: `create` (also for attaching `tasks:Task`),
+    /// `update`, `attach` and `detach` of any type of a task's object, and a link of
+    /// `tasks:Task.parent` at both ends. What the hook writes runs the hooks again, up to depth 16.
+    fn task_hooks(
+        &self,
+        ops: &Value,
+        created: &Value,
+        before: &BTreeMap<String, Value>,
+    ) -> Result<(), String> {
+        let k = self.k;
+        if k.no_task_hooks {
+            return Ok(());
+        }
+        let local = |v: &Value| -> String {
+            let s = v.as_str().unwrap_or_default();
+            created[s].as_str().unwrap_or(s).to_string()
+        };
+        let task_now = |id: &str| {
+            k.objects
+                .borrow()
+                .get(id)
+                .is_some_and(|o| part(o, TASK).is_some())
+        };
+        let task_before = |id: &str| before.get(id).is_some_and(|o| part(o, TASK).is_some());
+        let mut calls: Vec<Value> = vec![];
+        let hook = |on: &str, id: &str, extra: Value| {
+            let mut p = json!({ "phase": "after", "on": on, "type": TASK, "id": id, "op": "tasks:onTaskStep" });
+            for (key, v) in extra.as_object().unwrap() {
+                p[key] = v.clone();
+            }
+            p
+        };
+        for op in ops.as_array().unwrap() {
+            match op["op"].as_str().unwrap() {
+                "create" if op["types"].get(TASK).is_some() => {
+                    let id = local(&op["ref"]);
+                    calls.push(hook(
+                        "create",
+                        &id,
+                        json!({ "op": { "op": "create", "types": op["types"] } }),
+                    ));
+                }
+                "update" => {
+                    let id = local(&op["id"]);
+                    if task_now(&id) {
+                        let mut o = op.clone();
+                        o["id"] = json!(id);
+                        calls.push(hook("update", &id, json!({ "op": o })));
+                    }
+                }
+                "attach" => {
+                    let id = local(&op["id"]);
+                    let t = op["type"].as_str().unwrap();
+                    if t == TASK {
+                        let values = op.get("values").cloned().unwrap_or(json!({}));
+                        calls.push(hook("create", &id, json!({ "op": { "op": "attach", "id": id, "types": { TASK: values } } })));
+                    }
+                    if task_now(&id) || task_before(&id) {
+                        calls.push(hook("attach", &id, json!({ "typeName": t, "op": op })));
+                    }
+                }
+                "detach" => {
+                    let id = local(&op["id"]);
+                    let t = op["type"].as_str().unwrap();
+                    if t == TASK || task_before(&id) {
+                        calls.push(hook("detach", &id, json!({ "typeName": t, "op": op })));
+                    }
+                }
+                "link" if op["reference"] == "tasks:Task.parent" => {
+                    let (from, to) = (local(&op["from"]), local(&op["to"]));
+                    calls.push(hook("link", &from, json!({ "end": "parent", "other": to, "reference": op["reference"], "op": op })));
+                    calls.push(hook("link", &to, json!({ "end": "subtasks", "other": from, "reference": op["reference"], "op": op })));
+                }
+                _ => {}
+            }
+        }
+        for params in calls {
+            let depth = k.depth.get() + 1;
+            if depth > 16 {
+                return Err(json!({ "error_id": "module.depth", "status": 400 }).to_string());
+            }
+            k.depth.set(depth);
+            let out = dispatch(
+                &k.handle(self.who, declared("onTaskStep")),
+                "onTaskStep",
+                &params,
+            );
+            k.depth.set(depth - 1);
+            out?;
+        }
+        Ok(())
+    }
+
     /// Runs the hook `ensureTray` after every link of `assignees` or `escalateTo` in the identity of
     /// the order, as the kernel does for hooks on `link`.
     fn link_hooks(&self, ops: &Value, created: &Value) -> Result<(), String> {
@@ -1025,6 +1357,29 @@ impl<'a> As<'a> {
         let k = self.k;
         let mut created = Map::new();
         let mut detached: Vec<(String, String)> = vec![];
+        for op in ops.as_array().unwrap() {
+            // the module's task hooks run after each operation, on the state it left
+            let before = (!k.no_task_hooks).then(|| k.objects.borrow().clone());
+            self.apply_one(op, &mut created, &mut detached)?;
+            if let Some(before) = before {
+                let done = Value::Object(created.clone());
+                let one = json!([op]);
+                self.record_changes(&one, &done, &before);
+                self.task_hooks(&one, &done, &before)?;
+            }
+        }
+        self.check_detached(&detached)?;
+        Ok(Value::Object(created))
+    }
+
+    /// One operation of an order call.
+    fn apply_one(
+        &self,
+        op: &Value,
+        created: &mut Map<String, Value>,
+        detached: &mut Vec<(String, String)>,
+    ) -> Result<(), String> {
+        let k = self.k;
         let resolve = |created: &Map<String, Value>, v: &Value| -> String {
             let s = v.as_str().unwrap();
             created
@@ -1033,7 +1388,7 @@ impl<'a> As<'a> {
                 .unwrap_or(s)
                 .to_string()
         };
-        for op in ops.as_array().unwrap() {
+        {
             match op["op"].as_str().unwrap() {
                 "update" => {
                     let id = op["id"].as_str().unwrap();
@@ -1104,7 +1459,7 @@ impl<'a> As<'a> {
                         .next()
                         .unwrap()
                         .to_string();
-                    let (from, to) = (resolve(&created, &op["from"]), resolve(&created, &op["to"]));
+                    let (from, to) = (resolve(created, &op["from"]), resolve(created, &op["to"]));
                     if !k.objects.borrow().contains_key(&to) || !k.can(self.who, "read", &to, None)
                     {
                         return Err(kernel_error("rights.denied"));
@@ -1153,7 +1508,9 @@ impl<'a> As<'a> {
                     let id = op["id"].as_str().unwrap();
                     let end = op["end"].as_str().unwrap();
                     // an end a type declares needs write on that type only
-                    let owner = [TRAY].into_iter().find(|t| held_ends(t).contains(&end));
+                    let owner = [TRAY, TASK]
+                        .into_iter()
+                        .find(|t| held_ends(t).contains(&end));
                     self.check_write_type(id, owner)?;
                     let mut objects = k.objects.borrow_mut();
                     let o = objects.get_mut(id).ok_or_else(not_found)?;
@@ -1172,11 +1529,13 @@ impl<'a> As<'a> {
                     if !k.can(self.who, "read", id, None) {
                         return Err(not_found());
                     }
+                    // the marker moves with its task (`@movesWithHost`): no right on it is asked
                     let types: Vec<String> = k.obj(id)["parts"]
                         .as_array()
                         .unwrap()
                         .iter()
                         .map(|p| p["type"].as_str().unwrap().to_string())
+                        .filter(|t| t != OPEN)
                         .collect();
                     if !types
                         .iter()
@@ -1201,7 +1560,13 @@ impl<'a> As<'a> {
                     if part(&k.obj(id), t).is_some() {
                         return Err(json!({ "error_id": "type.already_attached", "status": 409, "params": { "id": id, "type": t } }).to_string());
                     }
-                    if !k.granted(self.who, "create", t, &k.rooms_of(id)) {
+                    // without rooms the module's carrier and the creators may attach
+                    let allowed = if k.world {
+                        k.granted(self.who, "create", t, &k.rooms_of(id))
+                    } else {
+                        self.who == SYSTEM || k.creators.contains(self.who)
+                    };
+                    if !allowed {
                         return Err(kernel_error("rights.denied"));
                     }
                     for a in k.required.get(t).into_iter().flatten() {
@@ -1290,8 +1655,13 @@ impl<'a> As<'a> {
                 }
             }
         }
-        // like the kernel: a detached type may leave no live reference it holds behind
-        for (id, t) in &detached {
+        Ok(())
+    }
+
+    /// Like the kernel: a detached type may leave no live reference it holds behind.
+    fn check_detached(&self, detached: &[(String, String)]) -> Result<(), String> {
+        let k = self.k;
+        for (id, t) in detached {
             let Some(o) = k.objects.borrow().get(id).cloned() else {
                 continue;
             };
@@ -1307,7 +1677,7 @@ impl<'a> As<'a> {
                 return Err(json!({ "error_id": "integrity.violated", "status": 409, "params": { "reason": "reference.type_lost", "id": id, "type": t } }).to_string());
             }
         }
-        Ok(Value::Object(created))
+        Ok(())
     }
 }
 
@@ -1315,6 +1685,15 @@ impl<'a> As<'a> {
 fn held_ends(t: &str) -> &'static [&'static str] {
     match t {
         TRAY => &["taskRoom", "watchRoom"],
+        TASK => &[
+            "assignees",
+            "concerns",
+            "escalateTo",
+            "editor",
+            "parent",
+            "series",
+            "current",
+        ],
         _ => &[],
     }
 }
@@ -1566,6 +1945,11 @@ impl Host for As<'_> {
     }
 
     fn order(&self, request: &Value) -> Result<Value, String> {
+        assert!(
+            !self.ctx.read_only,
+            "{} only reads, but wrote {request}",
+            self.ctx.op
+        );
         self.k.write_attempts.borrow_mut().push((self.who, "order"));
         let out = self.order_once(request);
         if let Err(e) = &out {
@@ -1578,6 +1962,11 @@ impl Host for As<'_> {
     }
 
     fn generator(&self, request: &Value) -> Result<Value, String> {
+        assert!(
+            !self.ctx.read_only || request["action"] == "list",
+            "{} only reads, but wrote {request}",
+            self.ctx.op
+        );
         if request["action"] != "list" {
             self.k
                 .write_attempts
@@ -1966,13 +2355,15 @@ fn an_assignee_completes_and_the_generator_follows() {
     );
     assert_eq!(k.refs("t1", "current"), json!(["new-1"]));
     assert_eq!(k.attr("t1", "advancedAt"), "2026-11-27T15:00:00Z");
-    // everything after completing was written by the series' owner, in one order
+    // everything after completing was written by the series' owner, in one order; the module's
+    // carrier only settled the state of the tasks
     assert_eq!(
         k.log
             .borrow()
             .iter()
             .skip(1)
             .map(|(who, _)| *who)
+            .filter(|who| *who != SYSTEM)
             .collect::<Vec<_>>(),
         vec!["owner"]
     );
@@ -2011,16 +2402,14 @@ fn with_a_deadline_the_generator_follows() {
 #[test]
 fn setting_status_done_goes_the_same_way() {
     let k = started();
-    k.who("owner")
-        .order(&json!([{ "op": "update", "id": "t1", "types": { TASK: { "status": "done" } } }]))
-        .unwrap();
-    let r = on_done(&k.who("owner"), &json!({ "id": "t1" })).unwrap();
-    assert_eq!(r["next"], "new-1");
-    // the hook's own update and a later complete change nothing more
-    assert_eq!(
-        on_done(&k.who("owner"), &json!({ "id": "t1" })).unwrap()["changed"],
-        false
-    );
+    k.order_as(
+        "owner",
+        &json!([{ "op": "update", "id": "t1", "types": { TASK: { "status": "done" } } }]),
+    )
+    .unwrap();
+    assert_eq!(k.occurrences("t1"), vec!["new-1".to_string()]);
+    assert_eq!(k.attr("t1", "doneAt"), "2026-11-27T15:00:00Z");
+    // a later complete changes nothing more
     assert_eq!(
         complete(&k.who("owner"), &json!({ "id": "t1" })).unwrap()["changed"],
         false
@@ -2273,9 +2662,12 @@ fn count_ends_a_series_without_marking_a_frozen_occurrence() {
     k.creators = ["worker"].into();
     on_series_start(&k.who("worker"), &json!({ "id": "t1" })).unwrap();
     complete(&k.who("worker"), &json!({ "id": "t1" })).unwrap();
+    // closed without the hooks, as a kernel before the change left it, then frozen
+    k.no_task_hooks = true;
     k.who("worker")
         .order(&json!([{ "op": "update", "id": "new-1", "types": { TASK: { "status": "done" } } }]))
         .unwrap();
+    k.no_task_hooks = false;
     k.freeze("new-1");
     let r = advance(&k.who("worker"), &json!({ "series": "t1" })).unwrap();
     assert_eq!(r["seriesEnded"], true);
@@ -2441,17 +2833,20 @@ fn a_rule_is_checked_whenever_it_is_written() {
         ),
         task_view("d", json!({ "status": "open" })),
     ]);
-    let c = k.who("caller");
-    assert!(check_rule(&c, &json!({ "id": "a" })).is_ok());
+    let end = |id: &str| check_end(&k, json!([entry(id, &["link"])]));
+    assert!(end("a").is_ok());
+    assert_eq!(err_id(end("b")), "tasks.unsupported_rrule");
+    assert_eq!(err_id(end("c")), "tasks.unsupported_rrule");
+    assert!(end("d").is_ok());
+    // through an order: refused as a whole
     assert_eq!(
-        err_id(check_rule(&c, &json!({ "id": "b" }))),
+        err_id(k.order_as(
+            "caller",
+            &json!([{ "op": "update", "id": "d", "types": { TASK: { "recurrence": "FREQ=SECONDLY" } } }]),
+        )),
         "tasks.unsupported_rrule"
     );
-    assert_eq!(
-        err_id(check_rule(&c, &json!({ "id": "c" }))),
-        "tasks.unsupported_rrule"
-    );
-    assert!(check_rule(&c, &json!({ "id": "d" })).is_ok());
+    assert_eq!(k.attr("d", "recurrence"), Value::Null);
 }
 
 #[test]
@@ -2477,10 +2872,20 @@ fn adopting_needs_a_template_and_write() {
 fn reopening_clears_done_at() {
     let k = Kernel::with(vec![task_view(
         "t1",
-        json!({ "status": "open", "doneAt": "2026-11-01T00:00:00Z" }),
+        json!({ "status": "done", "doneAt": "2026-11-01T00:00:00Z" }),
     )]);
-    let r = on_done(&k.who("caller"), &json!({ "id": "t1" })).unwrap();
-    assert_eq!(r, json!({ "id": "t1", "changed": true, "reopened": true }));
+    let r = step(
+        &k,
+        "caller",
+        &update_with("t1", json!({ "status": "open" })),
+    );
+    // the hook reads the state the operation left: here still done, so nothing to do
+    assert_eq!(r.unwrap(), json!({ "id": "t1", "changed": false }));
+    k.order_as(
+        "caller",
+        &json!([{ "op": "update", "id": "t1", "types": { TASK: { "status": "open" } } }]),
+    )
+    .unwrap();
     assert_eq!(k.attr("t1", "doneAt"), Value::Null);
 }
 
@@ -2490,7 +2895,12 @@ fn the_hook_skips_an_unsupported_rule_but_completes() {
         "t1",
         json!({ "status": "done", "recurrence": "FREQ=SECONDLY" }),
     )]);
-    let r = on_done(&k.who("caller"), &json!({ "id": "t1" })).unwrap();
+    let r = step(
+        &k,
+        "caller",
+        &update_with("t1", json!({ "status": "done" })),
+    )
+    .unwrap();
     assert_eq!(
         r,
         json!({ "id": "t1", "changed": true, "skipped": "tasks.unsupported_rrule" })
@@ -2501,21 +2911,18 @@ fn the_hook_skips_an_unsupported_rule_but_completes() {
 #[test]
 fn the_hook_ignores_open_tasks_and_other_objects() {
     let k = Kernel::with(vec![
-        task_view("t1", json!({ "status": "open" })),
+        opened(task_view("t1", json!({ "status": "open" }))),
         other("x"),
     ]);
     assert_eq!(
-        on_done(&k.who("caller"), &json!({ "id": "t1" })).unwrap()["changed"],
+        step(&k, "caller", &update_with("t1", json!({ "subject": "s" }))).unwrap()["changed"],
         false
     );
     assert_eq!(
-        on_done(&k.who("caller"), &json!({ "id": "x" })).unwrap()["changed"],
+        step(&k, "caller", &update_with("x", json!({ "subject": "s" }))).unwrap()["changed"],
         false
     );
-    assert_eq!(
-        on_done(&k.who("caller"), &json!({})).unwrap()["changed"],
-        false
-    );
+    assert_eq!(step(&k, "caller", &json!({})).unwrap()["changed"], false);
     assert_eq!(k.writes(), 0);
 }
 
@@ -2987,14 +3394,18 @@ fn only_operations_that_name_the_carrier_may_impersonate_it() {
 fn a_hook_only_operation_runs_only_as_a_hook() {
     let k = world();
     k.add_task("t", "r1", json!({ "status": "done" }), json!({}));
-    let e = err(k.request("worker", "onDone", &json!({ "id": "t" })));
-    assert_eq!(e["error_id"], "module.hook_only");
-    assert_eq!(e["status"], 400);
+    let params = update_with("t", json!({ "status": "done" }));
+    for op in ["onTaskStep", "checkTasks"] {
+        let e = err(k.request("worker", op, &params));
+        assert_eq!(e["error_id"], "module.hook_only");
+        assert_eq!(e["status"], 400);
+    }
     assert_eq!(k.writes(), 0);
     assert_eq!(
-        k.hook("worker", "onDone", &json!({ "id": "t" })).unwrap()["changed"],
+        k.hook("worker", "onTaskStep", &params).unwrap()["changed"],
         true
     );
+    assert_eq!(k.attr("t", "doneAt"), "2026-11-27T15:00:00Z");
 }
 
 #[test]
@@ -3124,9 +3535,14 @@ fn a_worker_who_reads_no_room_gets_the_successor_in_the_modules_room() {
             .iter()
             .any(|(_, ops)| ops.to_string().contains("\"room\":\"tasks\""))
     );
-    // nothing was read or written as the module's account
-    assert!(k.reads.borrow().iter().all(|(who, _)| *who != SYSTEM));
-    assert!(k.log.borrow().iter().all(|(who, _)| *who == "worker"));
+    // the module's account only settled the state of the tasks: it created nothing
+    assert!(no_create_as_carrier(&k));
+    assert!(
+        k.log
+            .borrow()
+            .iter()
+            .all(|(who, _)| *who == "worker" || *who == SYSTEM)
+    );
 }
 
 #[test]
@@ -3169,7 +3585,16 @@ fn advance_and_adopt_choose_the_room_the_same_way() {
         "new-1"
     );
     assert_eq!(k.rooms_of("new-1"), vec!["r1"]);
-    assert!(k.reads.borrow().iter().all(|(who, _)| *who != SYSTEM));
+    assert!(no_create_as_carrier(&k));
+}
+
+/// Whether the module's account created nothing: it only settles the state of tasks.
+fn no_create_as_carrier(k: &Kernel) -> bool {
+    k.log
+        .borrow()
+        .iter()
+        .filter(|(who, _)| *who == SYSTEM)
+        .all(|(_, ops)| !ops.to_string().contains("\"op\":\"create\""))
 }
 
 #[test]
@@ -3642,12 +4067,12 @@ fn a_holder_with_a_tray_gets_nothing_new() {
     k.order_as("worker", &two).unwrap();
     assert_eq!(carrier_orders(&k).len(), 1);
     assert_eq!(k.objects.borrow().values().filter(|o| part(o, ROOM).is_some() && first(o, "parent").as_deref() == Some(ROOM_TRAYS)).count(), 2);
-    // each hook read the holder once as the carrier, and nothing else
+    // each hook read the holder once as the carrier, and besides only the tasks it settles
     let carrier_reads: Vec<String> = k
         .reads
         .borrow()
         .iter()
-        .filter(|(who, _)| *who == SYSTEM)
+        .filter(|(who, id)| *who == SYSTEM && !["t", "t2", "t3"].contains(&id.as_str()))
         .map(|(_, id)| id.clone())
         .collect();
     assert_eq!(carrier_reads, vec!["h", "h", "h"]);
@@ -3824,7 +4249,7 @@ fn room_views_name_their_parent_in_either_shape() {
 }
 
 #[test]
-fn without_a_room_the_hook_on_done_completes_and_leaves_the_successor_pending() {
+fn without_a_room_closing_succeeds_and_leaves_the_successor_pending() {
     // the owner may create nowhere any more and sets the task done itself
     let k = series_in_rooms();
     only_reader(&k, "worker");
@@ -3834,12 +4259,9 @@ fn without_a_room_the_hook_on_done_completes_and_leaves_the_successor_pending() 
         &json!([{ "op": "update", "id": "t1", "types": { TASK: { "status": "done" } } }]),
     )
     .unwrap();
-    let r = k.hook("worker", "onDone", &json!({ "id": "t1" })).unwrap();
-    assert_eq!(
-        r,
-        json!({ "id": "t1", "changed": true, "next": null, "pending": true })
-    );
+    assert_eq!(k.attr("t1", "status"), "done");
     assert_eq!(k.attr("t1", "doneAt"), "2026-11-27T15:00:00Z");
+    assert!(k.attr("t1", "advancedAt").is_null());
     assert!(k.occurrences("t1").is_empty());
 }
 
@@ -5004,33 +5426,87 @@ fn a_refused_carrier_order_keeps_only_the_kernels_error_id() {
     );
 }
 
-/// An object of another module with `tasks:Task` attached: `foreign` is the module's type.
+/// An object of another module with `tasks:Task` attached: `foreign` is the module's type. An open
+/// task, and one with a role, carry the marker `tasks:Open` as the module leaves them.
 fn attached(id: &str, foreign: &str, task: Value, refs: Value) -> Value {
-    json!({ "id": id, "room": "r1", "_version": 1, "references": refs, "parts": [
-        { "type": foreign, "attributes": {} },
-        { "type": TASK, "attributes": task } ] })
+    let open = !matches!(task["status"].as_str(), Some("done" | "cancelled"))
+        || task["role"].as_str().is_some_and(|r| !r.trim().is_empty());
+    let mut parts = vec![
+        json!({ "type": foreign, "attributes": {} }),
+        json!({ "type": TASK, "attributes": task }),
+    ];
+    if open {
+        parts.push(json!({ "type": OPEN, "attributes": {} }));
+    }
+    json!({ "id": id, "room": "r1", "_version": 1, "references": refs, "parts": parts })
 }
 
-/// The parameters of `checkRule` in phase `commit` after `tasks:Task` was attached with `values`.
+/// `t` with the marker `tasks:Open`.
+fn opened(mut t: Value) -> Value {
+    t["parts"]
+        .as_array_mut()
+        .unwrap()
+        .push(json!({ "type": OPEN, "attributes": {} }));
+    t
+}
+
+/// `onTaskStep` as the kernel runs it: in the identity of the step, inside the hook's operation.
+fn step(k: &Kernel, who: &'static str, params: &Value) -> Result<Value, String> {
+    on_task_step(&k.handle(who, declared("onTaskStep")), params)
+}
+
+/// `checkTasks` as the kernel runs it at the end of an order: as the carrier, only reading.
+fn check_end(k: &Kernel, changed: Value) -> Result<Value, String> {
+    let params =
+        json!({ "phase": "transaction", "type": TASK, "changed": changed, "page": 0, "pages": 1 });
+    check_tasks(&k.handle(SYSTEM, declared("checkTasks")), &params)
+}
+
+/// One entry of `changed`: the object and what happened to it in the order.
+fn entry(id: &str, kinds: &[&str]) -> Value {
+    json!({ "id": id, "kinds": kinds, "attached": [], "detached": [], "by": "caller", "deleted": false })
+}
+
+/// The entry of an object that `tasks:Task` was attached to.
+fn attached_entry(id: &str) -> Value {
+    let mut e = entry(id, &["attach"]);
+    e["attached"] = json!([TASK]);
+    e
+}
+
+/// The parameters of `onTaskStep` after `tasks:Task` was attached with `values`: the kernel runs
+/// the create hooks for it, with the operation in the shape of a create.
 fn attach_with(id: &str, values: Value) -> Value {
-    let event = json!({ "phase": "commit", "on": "create", "type": TASK, "id": id,
-                        "op": { "op": "attach", "id": id, "types": { TASK: values } } });
-    let mut p = event.clone();
-    p["triggers"] = json!([event]);
-    p
+    json!({ "phase": "after", "on": "create", "type": TASK, "id": id,
+            "op": { "op": "attach", "id": id, "types": { TASK: values } } })
 }
 
 fn attach_op(id: &str) -> Value {
     attach_with(id, json!({ "subject": "s", "status": "open" }))
 }
 
-/// The parameters of `checkRule` in phase `commit` after one update of the task with `values`.
+/// The parameters of `onTaskStep` after one update of the task with `values`.
 fn update_with(id: &str, values: Value) -> Value {
-    let event = json!({ "phase": "commit", "on": "update", "type": TASK, "id": id,
-                        "op": { "op": "update", "id": id, "types": { TASK: values } } });
-    let mut p = event.clone();
-    p["triggers"] = json!([event]);
-    p
+    json!({ "phase": "after", "on": "update", "type": TASK, "id": id,
+            "op": { "op": "update", "id": id, "types": { TASK: values } } })
+}
+
+/// The parameters of `onTaskStep` after a link of `tasks:Task.parent`, at the end `end` of `id`.
+fn linked(id: &str, end: &str, other: &str) -> Value {
+    let (from, to) = if end == "parent" {
+        (id, other)
+    } else {
+        (other, id)
+    };
+    json!({ "phase": "after", "on": "link", "type": TASK, "id": id, "end": end, "other": other,
+            "reference": "tasks:Task.parent",
+            "op": { "op": "link", "reference": "tasks:Task.parent", "from": from, "to": to } })
+}
+
+/// The parameters of `onTaskStep` after `tasks:Task` was detached.
+fn detached_params(id: &str) -> Value {
+    json!({ "phase": "after", "on": "detach", "type": TASK, "id": id, "typeName": TASK,
+            "op": { "op": "detach", "id": id, "type": TASK } })
 }
 
 #[test]
@@ -5060,27 +5536,24 @@ fn a_task_attached_to_an_object_needs_someone_responsible() {
             json!({ "subject": "Channel failing", "status": "open", "role": "  " }),
             json!({}),
         ),
-        carrier("dms-carrier", "dms"),
     ]);
-    // attaching to a dms object is the carrier of dms's
-    let c = k.who("dms-carrier");
     assert_eq!(
-        err_id(check_rule(&c, &attach_op("c1"))),
+        err_id(check_end(&k, json!([attached_entry("c1")]))),
         "tasks.no_responsible"
     );
-    assert!(check_rule(&c, &attach_op("c2")).is_ok());
-    assert!(check_rule(&c, &attach_op("c3")).is_ok());
+    assert!(check_end(&k, json!([attached_entry("c2")])).is_ok());
+    assert!(check_end(&k, json!([attached_entry("c3")])).is_ok());
     // a blank role is no role
     assert_eq!(
-        err_id(check_rule(&c, &attach_op("c4"))),
+        err_id(check_end(&k, json!([attached_entry("c4")]))),
         "tasks.no_responsible"
     );
     // created together with the object (a project step, an approval): no one needs to be named
-    let create = json!({ "phase": "commit", "on": "create", "type": TASK, "id": "c1",
-                         "op": { "op": "create", "types": { TASK: {} } } });
-    assert!(check_rule(&c, &create).is_ok());
-    // nor on a later update, nor for the module's own tasks
-    assert!(check_rule(&c, &json!({ "id": "c1" })).is_ok());
+    let mut created = attached_entry("c1");
+    created["kinds"] = json!(["create", "attach"]);
+    assert!(check_end(&k, json!([created])).is_ok());
+    // nor on a later update
+    assert!(check_end(&k, json!([entry("c1", &["update"])])).is_ok());
 }
 
 #[test]
@@ -5122,15 +5595,14 @@ fn a_role_must_name_a_profile_of_a_module_the_object_carries() {
             json!({ "subject": "s", "status": "open", "role": "mail:" }),
             json!({}),
         ),
-        task_view(
+        opened(task_view(
             "plain",
             json!({ "subject": "s", "status": "open", "role": "mail:processOwner" }),
-        ),
+        )),
     ]);
     k.objects
         .borrow_mut()
         .insert("mail-carrier".into(), carrier("mail-carrier", "mail"));
-    let c = k.who("mail-carrier");
     let role_of = |id: &str| {
         k.objects.borrow()[id]["parts"]
             .as_array()
@@ -5146,65 +5618,72 @@ fn a_role_must_name_a_profile_of_a_module_the_object_carries() {
             json!({ "subject": "s", "status": "open", "role": role_of(id) }),
         )
     };
-    assert!(check_rule(&c, &attach("ok")).is_ok());
+    assert!(step(&k, "mail-carrier", &attach("ok")).is_ok());
     for id in ["ns", "own", "form", "upper", "empty", "plain"] {
         assert_eq!(
-            err_id(check_rule(&c, &attach(id))),
+            err_id(step(&k, "mail-carrier", &attach(id))),
             "tasks.role_invalid",
             "{id}"
         );
         // an update that names the role is checked as well
         let update = update_with(id, json!({ "role": role_of(id) }));
         assert_eq!(
-            err_id(check_rule(&c, &update)),
+            err_id(step(&k, "mail-carrier", &update)),
             "tasks.role_invalid",
             "{id}"
         );
     }
-    // a malformed role is refused on any write, also one that does not name it
-    let status = update_with("form", json!({ "status": "done" }));
-    assert_eq!(err_id(check_rule(&c, &status)), "tasks.role_invalid");
+    // a malformed role is refused at the end of any order that changes the task
+    assert_eq!(
+        err_id(check_end(&k, json!([entry("form", &["update"])]))),
+        "tasks.role_invalid"
+    );
+    assert!(check_end(&k, json!([entry("ok", &["update"])])).is_ok());
 }
 
 #[test]
 fn an_assignee_who_cannot_see_the_modules_type_may_still_work_on_the_task() {
     // the view of an assignee who reads only the task part: the module's type is not shown
-    let k = Kernel::with(vec![task_view(
+    let k = Kernel::with(vec![opened(task_view(
         "m1",
         json!({ "subject": "Release the mailing", "status": "open", "role": "massmail:approver" }),
-    )]);
-    let c = k.who("caller");
-    assert!(check_rule(&c, &update_with("m1", json!({ "status": "in_progress" }))).is_ok());
+    ))]);
+    assert!(
+        step(
+            &k,
+            "caller",
+            &update_with("m1", json!({ "status": "in_progress" }))
+        )
+        .is_ok()
+    );
     // setting the role needs to see the module's type
     let set = update_with("m1", json!({ "role": "massmail:approver" }));
-    assert_eq!(err_id(check_rule(&c, &set)), "tasks.role_invalid");
+    assert_eq!(err_id(step(&k, "caller", &set)), "tasks.role_invalid");
 }
 
 #[test]
-fn attaching_is_found_among_all_events_of_the_order() {
-    let k = Kernel::with(vec![
-        attached(
-            "c1",
-            "dms:Channel",
-            json!({ "subject": "Channel failing", "status": "open" }),
-            json!({}),
-        ),
+fn an_attach_without_anyone_responsible_is_refused_at_the_end_of_the_order() {
+    let mut k = Kernel::with(vec![
+        json!({ "id": "c1", "room": "r1", "_version": 1, "references": {},
+            "parts": [{ "type": "dms:Channel", "attributes": {} }] }),
         carrier("dms-carrier", "dms"),
+        other("p1"),
     ]);
-    // attaching to a dms object is the carrier of dms's
-    let c = k.who("dms-carrier");
-    // attached, then updated in the same order
-    let mut p = attach_op("c1");
-    let later = update_with("c1", json!({ "status": "open" }))["triggers"][0].clone();
-    p["triggers"].as_array_mut().unwrap().push(later);
-    assert_eq!(err_id(check_rule(&c, &p)), "tasks.no_responsible");
-    // the attach as a later event of the order
-    let mut p = update_with("c1", json!({ "subject": "x" }));
-    let attach = attach_op("c1")["triggers"][0].clone();
-    p["triggers"].as_array_mut().unwrap().push(attach);
-    assert_eq!(err_id(check_rule(&c, &p)), "tasks.no_responsible");
-    // without any operation in the parameters nothing is taken for an attach
-    assert!(check_rule(&c, &json!({ "id": "c1", "phase": "commit" })).is_ok());
+    k.creators = ["dms-carrier"].into();
+    let attach = json!({ "op": "attach", "id": "c1", "type": TASK, "values": { "subject": "Channel failing", "status": "open" } });
+    assert_eq!(
+        err_id(k.order_as("dms-carrier", &json!([attach]))),
+        "tasks.no_responsible"
+    );
+    assert!(part(&k.obj("c1"), TASK).is_none());
+    assert!(part(&k.obj("c1"), OPEN).is_none());
+    // the assignee linked by a later operation of the same order counts
+    let assignee =
+        json!({ "op": "link", "reference": "tasks:Task.assignees", "from": "c1", "to": "p1" });
+    k.order_as("dms-carrier", &json!([attach, assignee]))
+        .unwrap();
+    assert!(part(&k.obj("c1"), TASK).is_some());
+    assert!(part(&k.obj("c1"), OPEN).is_some());
 }
 
 #[test]
@@ -5242,9 +5721,8 @@ fn a_task_with_a_role_is_no_series_and_no_part_of_a_tree() {
         sub,
         free,
     ]);
-    let c = k.who("caller");
     let with = |id: &str| -> Value {
-        let e = check_rule(&c, &json!({ "id": id })).unwrap_err();
+        let e = check_end(&k, json!([entry(id, &["link"])])).unwrap_err();
         serde_json::from_str::<Value>(&e).unwrap()["params"]["with"].clone()
     };
     assert_eq!(with("series"), json!("recurrence"));
@@ -5252,11 +5730,11 @@ fn a_task_with_a_role_is_no_series_and_no_part_of_a_tree() {
     assert_eq!(with("whole"), json!("subtasks"));
     // a subtask under a task with a role is refused at the subtask
     assert_eq!(
-        err_id(check_rule(&c, &json!({ "id": "sub" }))),
+        err_id(check_end(&k, json!([entry("sub", &["link"])]))),
         "tasks.role_not_allowed"
     );
-    assert!(check_rule(&c, &json!({ "id": "free" })).is_ok());
-    assert!(check_rule(&c, &json!({ "id": "withRole" })).is_ok());
+    assert!(check_end(&k, json!([entry("free", &["link"])])).is_ok());
+    assert!(check_end(&k, json!([entry("withRole", &["link"])])).is_ok());
 }
 
 #[test]
@@ -5292,40 +5770,44 @@ fn without_trays_neither_subtasks_nor_the_targets_tasks_make_a_task_oversized() 
 #[test]
 fn cancelling_a_task_closes_it_and_the_series_goes_on() {
     let k = started();
-    k.who("owner")
-        .order(
-            &json!([{ "op": "update", "id": "t1", "types": { TASK: { "status": "cancelled" } } }]),
-        )
-        .unwrap();
-    let r = on_done(&k.who("owner"), &json!({ "id": "t1" })).unwrap();
-    assert_eq!(r["next"], "new-1");
+    k.order_as(
+        "owner",
+        &json!([{ "op": "update", "id": "t1", "types": { TASK: { "status": "cancelled" } } }]),
+    )
+    .unwrap();
+    assert_eq!(k.occurrences("t1"), vec!["new-1".to_string()]);
     assert_eq!(k.attr("t1", "doneAt"), "2026-11-27T15:00:00Z");
     assert_eq!(k.attr("new-1", "status"), "open");
-    // done after cancelled, or the hook again, changes nothing more
-    assert_eq!(
-        on_done(&k.who("owner"), &json!({ "id": "t1" })).unwrap()["changed"],
-        false
-    );
+    // done after cancelled changes nothing more
+    k.order_as(
+        "owner",
+        &json!([{ "op": "update", "id": "t1", "types": { TASK: { "status": "done" } } }]),
+    )
+    .unwrap();
+    assert_eq!(k.occurrences("t1").len(), 1);
 }
 
 #[test]
 fn opening_a_cancelled_task_again_clears_done_at() {
     let k = Kernel::with(vec![task_view(
         "t1",
-        json!({ "status": "open", "doneAt": "2026-11-01T00:00:00Z" }),
-    )]);
-    let r = on_done(&k.who("caller"), &json!({ "id": "t1" })).unwrap();
-    assert_eq!(r["reopened"], true);
-    assert_eq!(k.attr("t1", "doneAt"), Value::Null);
-    let k = Kernel::with(vec![task_view(
-        "t1",
         json!({ "status": "cancelled", "doneAt": "2026-11-01T00:00:00Z" }),
     )]);
-    assert_eq!(
-        on_done(&k.who("caller"), &json!({ "id": "t1" })).unwrap()["changed"],
-        false
-    );
-    assert_eq!(k.writes(), 0);
+    // another write on the closed task keeps it
+    k.order_as(
+        "caller",
+        &json!([{ "op": "update", "id": "t1", "types": { TASK: { "subject": "x" } } }]),
+    )
+    .unwrap();
+    assert_eq!(k.attr("t1", "doneAt"), "2026-11-01T00:00:00Z");
+    assert!(part(&k.obj("t1"), OPEN).is_none());
+    k.order_as(
+        "caller",
+        &json!([{ "op": "update", "id": "t1", "types": { TASK: { "status": "open" } } }]),
+    )
+    .unwrap();
+    assert_eq!(k.attr("t1", "doneAt"), Value::Null);
+    assert!(part(&k.obj("t1"), OPEN).is_some());
 }
 
 #[test]
@@ -5347,16 +5829,15 @@ fn a_cancelled_task_is_not_escalated() {
 #[test]
 fn completing_a_cancelled_occurrence_makes_it_done_without_a_second_successor() {
     let k = started();
-    k.who("owner")
-        .order(
-            &json!([{ "op": "update", "id": "t1", "types": { TASK: { "status": "cancelled" } } }]),
-        )
+    k.order_as(
+        "owner",
+        &json!([{ "op": "update", "id": "t1", "types": { TASK: { "status": "cancelled" } } }]),
+    )
+    .unwrap();
+    assert_eq!(k.occurrences("t1"), vec!["new-1".to_string()]);
+    let r = k
+        .request("owner", "complete", &json!({ "id": "t1" }))
         .unwrap();
-    assert_eq!(
-        on_done(&k.who("owner"), &json!({ "id": "t1" })).unwrap()["next"],
-        "new-1"
-    );
-    let r = complete(&k.who("owner"), &json!({ "id": "t1" })).unwrap();
     assert_eq!(r["changed"], true);
     assert_eq!(r["next"], Value::Null);
     assert_eq!(k.attr("t1", "status"), "done");
@@ -5371,24 +5852,21 @@ fn a_task_due_both_at_a_time_and_on_a_day_is_refused() {
             json!({ "status": "open", "dueDate": "2026-12-24", "due": "2026-12-24T09:00:00Z" }),
         ),
         task_view("t2", json!({ "status": "open", "dueDate": "2026-12-24" })),
+        // as 0.7.0-alpha.3 wrote a task due on a day: `due` at noon UTC of the day
         task_view(
-            "t3",
-            json!({ "status": "open", "due": "2026-12-24T09:00:00Z" }),
+            "legacy",
+            json!({ "status": "open", "dueDate": "2026-12-24", "due": "2026-12-24T12:00:00Z" }),
         ),
     ]);
-    let c = k.who("caller");
-    let writing = |id: &str, values: Value| json!({ "id": id, "op": { "op": "update", "id": id, "types": { TASK: values } } });
-    // an order that writes neither date leaves a task of 0.7.0-alpha.3 (both set) alone
-    assert!(check_rule(&c, &writing("t1", json!({ "status": "done" }))).is_ok());
-    assert!(check_rule(&c, &json!({ "id": "t1" })).is_ok());
-    let e = check_rule(&c, &writing("t1", json!({ "dueDate": "2026-12-24" }))).unwrap_err();
+    let e = check_end(&k, json!([entry("t1", &["link"])])).unwrap_err();
     assert_eq!(
         err_id(Err::<Value, String>(e.clone())),
         "tasks.due_and_due_date"
     );
     assert!(e.contains("\"status\":422"));
-    assert!(check_rule(&c, &writing("t2", json!({ "dueDate": "2026-12-24" }))).is_ok());
-    assert!(check_rule(&c, &writing("t3", json!({ "due": "2026-12-24T09:00:00Z" }))).is_ok());
+    assert!(check_end(&k, json!([entry("t2", &["link"])])).is_ok());
+    // completing or escalating such a task of an earlier version is not stuck on it
+    assert!(check_end(&k, json!([entry("legacy", &["link"])])).is_ok());
 }
 
 fn with_due_day(k: Kernel, day: &str) -> Kernel {
@@ -5462,21 +5940,19 @@ fn linking_a_task_with_a_role_under_a_parent_is_refused_from_either_end() {
             t
         },
     ]);
-    let c = k.who("caller");
-    // the kernel runs the commit hook for the object at the end that was linked
-    let link = |id: &str, end: &str, other: &str| {
-        json!({ "phase": "commit", "on": "link", "type": TASK, "id": id, "end": end, "other": other,
-            "triggers": [{ "phase": "commit", "on": "link", "end": end, "other": other,
-                "op": { "op": "link", "reference": "tasks:Task.parent", "from": "channel", "to": "mine" } }] })
-    };
-    let child = check_rule(&c, &link("channel", "parent", "mine")).unwrap_err();
+    // the subtask is changed (`link`), its whole gets `part`
+    let e = check_end(
+        &k,
+        json!([entry("channel", &["link"]), entry("mine", &["part"])]),
+    )
+    .unwrap_err();
     assert_eq!(
-        err_id(Err::<Value, String>(child.clone())),
+        err_id(Err::<Value, String>(e.clone())),
         "tasks.role_not_allowed"
     );
-    assert!(child.contains("\"with\":\"parent\""));
+    assert!(e.contains("\"with\":\"parent\""));
     // from the parent's end only a role on the parent counts, and this parent has none
-    assert!(check_rule(&c, &link("mine", "subtasks", "channel")).is_ok());
+    assert!(check_end(&k, json!([entry("mine", &["part"])])).is_ok());
 }
 
 #[test]
@@ -5497,31 +5973,21 @@ fn another_modules_object_cannot_be_hung_under_a_task_by_a_link() {
         other("p1"),
         carrier("dms-carrier", "dms"),
     ]);
-    // attaching to a dms object is the carrier of dms's
-    let c = k.who("dms-carrier");
-    let link = |id: &str| {
-        json!({ "phase": "commit", "on": "link", "type": TASK, "id": id, "end": "parent", "other": "mine",
-            "triggers": [{ "phase": "commit", "on": "link", "end": "parent", "other": "mine",
-                "op": { "op": "link", "reference": "tasks:Task.parent", "from": id, "to": "mine" } }] })
-    };
-    let e = check_rule(&c, &link("record")).unwrap_err();
+    let e = step(&k, "dms-carrier", &linked("record", "parent", "mine")).unwrap_err();
     assert_eq!(
         err_id(Err::<Value, String>(e.clone())),
         "tasks.part_not_allowed"
     );
     assert!(e.contains("\"type\":\"dms:Record\""));
-    assert!(check_rule(&c, &link("plain")).is_ok());
-    // an object of an earlier version is not stuck on its updates
-    let update = json!({ "id": "record", "triggers": [{ "op": { "op": "update", "id": "record", "types": { TASK: { "status": "done" } } } }] });
-    assert!(check_rule(&c, &update).is_ok());
-    // nor when a subtask is linked under it (the kernel reports that to it as `subtasks`)
-    let sub = json!({ "phase": "commit", "on": "link", "type": TASK, "id": "record", "end": "subtasks", "other": "plain",
-        "triggers": [{ "phase": "commit", "on": "link", "end": "subtasks", "other": "plain",
-            "op": { "op": "link", "reference": "tasks:Task.parent", "from": "plain", "to": "record" } }] });
-    assert!(check_rule(&c, &sub).is_ok());
+    assert!(step(&k, "dms-carrier", &linked("plain", "parent", "mine")).is_ok());
     // creating or attaching it under a parent is refused like the link
-    let attach = json!({ "id": "record", "triggers": [{ "op": { "op": "attach", "id": "record", "types": { TASK: { "status": "open" } } } }] });
-    assert_eq!(err_id(check_rule(&c, &attach)), "tasks.part_not_allowed");
+    assert_eq!(
+        err_id(step(&k, "dms-carrier", &attach_op("record"))),
+        "tasks.part_not_allowed"
+    );
+    // an object of an earlier version is not stuck on its updates
+    let update = update_with("record", json!({ "subject": "t" }));
+    assert!(step(&k, "dms-carrier", &update).is_ok());
 }
 
 #[test]
@@ -5536,98 +6002,61 @@ fn a_task_on_an_object_with_base_types_may_be_hung_under_a_task() {
         task_view("mine", json!({ "subject": "m", "status": "open" })),
         other("p1"),
     ]);
-    let link = json!({ "id": "person", "on": "link", "end": "parent",
-        "triggers": [{ "on": "link", "end": "parent", "op": { "op": "link", "reference": "tasks:Task.parent", "from": "person", "to": "mine" } }] });
-    assert!(check_rule(&k.who("caller"), &link).is_ok());
-}
-
-/// Parameters as kernel 0.12.8 gives a commit hook: `triggers` without the operation.
-fn commit_without_op(id: &str, on: &str) -> Value {
-    json!({ "phase": "commit", "on": on, "type": TASK, "id": id,
-        "triggers": [{ "phase": "commit", "on": on, "type": TASK, "id": id }] })
-}
-
-fn after(id: &str, op: Value) -> Value {
-    json!({ "phase": "after", "on": "update", "type": TASK, "id": id, "op": op })
+    assert!(step(&k, "caller", &linked("person", "parent", "mine")).is_ok());
+    assert!(step(&k, "caller", &linked("mine", "subtasks", "person")).is_ok());
 }
 
 #[test]
-fn the_checks_on_what_was_written_run_after_the_operation_where_the_kernel_gives_it() {
-    let k = Kernel::with(vec![
-        task_view(
-            "both",
-            json!({ "status": "open", "dueDate": "2026-12-24", "due": "2026-12-24T09:00:00Z" }),
-        ),
-        attached(
-            "chan",
-            "dms:Channel",
-            json!({ "subject": "s", "status": "open", "role": "mail:processOwner" }),
-            json!({}),
-        ),
-    ]);
-    let c = k.who("caller");
-    // the commit call cannot see what was written without the operation
-    assert!(check_rule(&c, &commit_without_op("both", "update")).is_ok());
-    let e = check_rule(
-        &c,
-        &after(
-            "both",
-            json!({ "op": "update", "id": "both", "types": { TASK: { "due": "2026-12-24T09:00:00Z" } } }),
-        ),
+fn both_dates_are_refused_only_at_the_end_of_the_order() {
+    let k = Kernel::with(vec![task_view(
+        "t2",
+        json!({ "subject": "s", "status": "open", "dueDate": "2026-12-24" }),
+    )]);
+    // from a day to a time in two operations: both dates only in between
+    k.order_as(
+        "caller",
+        &json!([
+            { "op": "update", "id": "t2", "types": { TASK: { "due": "2026-12-24T09:00:00Z" } } },
+            { "op": "update", "id": "t2", "types": { TASK: { "dueDate": null } } }
+        ]),
+    )
+    .unwrap();
+    assert_eq!(k.attr("t2", "due"), "2026-12-24T09:00:00Z");
+    assert_eq!(k.attr("t2", "dueDate"), Value::Null);
+    // both at the end: the whole order is refused
+    assert_eq!(
+        err_id(k.order_as(
+            "caller",
+            &json!([{ "op": "update", "id": "t2", "types": { TASK: { "dueDate": "2026-12-31" } } }]),
+        )),
+        "tasks.due_and_due_date"
     );
-    assert_eq!(err_id(e), "tasks.due_and_due_date");
-    let e = check_rule(
-        &c,
-        &after(
-            "chan",
-            json!({ "op": "update", "id": "chan", "types": { TASK: { "role": "mail:processOwner" } } }),
-        ),
-    );
-    assert_eq!(err_id(e), "tasks.role_invalid");
-    // an operation that writes neither passes after it, too
-    assert!(
-        check_rule(
-            &c,
-            &after(
-                "both",
-                json!({ "op": "update", "id": "both", "types": { TASK: { "status": "done" } } })
-            )
-        )
-        .is_ok()
-    );
+    assert_eq!(k.attr("t2", "dueDate"), Value::Null);
 }
 
 #[test]
-fn after_an_operation_only_what_it_wrote_is_checked_the_end_state_at_commit() {
+fn a_rule_of_the_end_state_lets_a_later_operation_settle_it() {
     let k = Kernel::with(vec![
         attached(
             "series",
             "mail:CutRecord",
-            json!({ "subject": "s", "status": "open", "role": "mail:processOwner", "recurrence": "FREQ=WEEKLY" }),
+            json!({ "subject": "s", "status": "open", "recurrence": "FREQ=WEEKLY" }),
             json!({}),
         ),
-        attached(
-            "bare",
-            "mail:CutRecord",
-            json!({ "subject": "s", "status": "open" }),
-            json!({}),
-        ),
+        carrier("mail-carrier", "mail"),
     ]);
-    k.objects
-        .borrow_mut()
-        .insert("mail-carrier".into(), carrier("mail-carrier", "mail"));
-    let c = k.who("mail-carrier");
     let role = json!({ "op": "update", "id": "series", "types": { TASK: { "role": "mail:processOwner" } } });
-    // a later operation of the order may still clear the rule: not refused after the first one
-    assert!(check_rule(&c, &after("series", role)).is_ok());
+    let no_rule =
+        json!({ "op": "update", "id": "series", "types": { TASK: { "recurrence": null } } });
+    // a role on a series: refused at the end of the order
     assert_eq!(
-        err_id(check_rule(&c, &commit_without_op("series", "update"))),
+        err_id(k.order_as("mail-carrier", &json!([role]))),
         "tasks.role_not_allowed"
     );
-    // an assignee may still be linked later in the order
-    let attach = json!({ "phase": "after", "on": "create", "type": TASK, "id": "bare",
-        "op": { "op": "attach", "id": "bare", "types": { TASK: { "subject": "s" } } } });
-    assert!(check_rule(&c, &attach).is_ok());
+    assert_eq!(k.attr("series", "role"), Value::Null);
+    // a later operation of the same order clears the rule: passes
+    k.order_as("mail-carrier", &json!([role, no_rule])).unwrap();
+    assert_eq!(k.attr("series", "role"), "mail:processOwner");
 }
 
 #[test]
@@ -5636,17 +6065,27 @@ fn another_modules_object_linked_under_a_task_is_refused_after_the_link() {
         attached(
             "record",
             "dms:Record",
-            json!({ "subject": "s", "status": "open" }),
-            json!({ "parent": ["mine"] }),
+            json!({ "subject": "s", "status": "open", "role": "dms:intakeResponsible" }),
+            json!({}),
         ),
         task_view("mine", json!({ "subject": "m", "status": "open" })),
     ]);
-    let c = k.who("caller");
-    let link = json!({ "phase": "after", "on": "link", "type": TASK, "id": "record", "end": "parent", "other": "mine",
-        "reference": "tasks:Task.parent", "op": { "op": "link", "reference": "tasks:Task.parent", "from": "record", "to": "mine" } });
-    assert_eq!(err_id(check_rule(&c, &link)), "tasks.part_not_allowed");
-    // the commit call of kernel 0.12.8 does not know it was a link: nothing to hold it to
-    assert!(check_rule(&c, &commit_without_op("record", "link")).is_ok());
+    let link =
+        json!([{ "op": "link", "reference": "tasks:Task.parent", "from": "record", "to": "mine" }]);
+    // with a role it is a rule of the end state; without one the step refuses it
+    assert_eq!(
+        err_id(k.order_as("caller", &link)),
+        "tasks.role_not_allowed"
+    );
+    k.objects.borrow_mut().get_mut("record").unwrap()["parts"][1]["attributes"]
+        .as_object_mut()
+        .unwrap()
+        .remove("role");
+    assert_eq!(
+        err_id(k.order_as("caller", &link)),
+        "tasks.part_not_allowed"
+    );
+    assert_eq!(k.refs("record", "parent"), json!([]));
 }
 
 #[test]
@@ -5662,23 +6101,15 @@ fn only_the_carrier_of_the_objects_module_writes_its_role() {
         carrier("dms-carrier", "dms"),
         carrier("mail-carrier", "mail"),
     ]);
-    let writes = |values: Value| {
-        after(
-            "chan",
-            json!({ "op": "update", "id": "chan", "types": { TASK: values } }),
-        )
-    };
+    let writes = |values: Value| update_with("chan", values);
     let role = writes(json!({ "role": "dms:stockResponsible" }));
     // the holder of the role hands the task on within the same module: refused
+    assert_eq!(err_id(step(&k, "caller", &role)), "tasks.role_reserved");
     assert_eq!(
-        err_id(check_rule(&k.who("caller"), &role)),
+        err_id(step(&k, "mail-carrier", &role)),
         "tasks.role_reserved"
     );
-    assert_eq!(
-        err_id(check_rule(&k.who("mail-carrier"), &role)),
-        "tasks.role_reserved"
-    );
-    assert!(check_rule(&k.who("dms-carrier"), &role).is_ok());
+    assert!(step(&k, "dms-carrier", &role).is_ok());
     // clearing the role is the module's, too
     let cleared = writes(json!({ "role": null }));
     {
@@ -5689,40 +6120,19 @@ fn only_the_carrier_of_the_objects_module_writes_its_role() {
             .unwrap()
             .remove("role");
     }
+    assert_eq!(err_id(step(&k, "caller", &cleared)), "tasks.role_reserved");
+    assert!(step(&k, "dms-carrier", &cleared).is_ok());
+    // work on the task without the role stays open to the holder
+    assert!(step(&k, "caller", &writes(json!({ "status": "in_progress" }))).is_ok());
+    // a person's order that writes the role is refused as a whole
     assert_eq!(
-        err_id(check_rule(&k.who("caller"), &cleared)),
+        err_id(k.order_as(
+            "caller",
+            &json!([{ "op": "update", "id": "chan", "types": { TASK: { "role": "dms:other", "subject": "x" } } }]),
+        )),
         "tasks.role_reserved"
     );
-    assert!(check_rule(&k.who("dms-carrier"), &cleared).is_ok());
-    // work on the task without the role stays open to the holder
-    assert!(check_rule(&k.who("caller"), &writes(json!({ "status": "done" }))).is_ok());
-}
-
-#[test]
-fn the_modules_own_writes_pass_after_the_operation() {
-    let k = Kernel::with(vec![
-        task_view(
-            "legacy",
-            json!({ "status": "open", "dueDate": "2026-12-24", "due": "2026-12-24T09:00:00Z" }),
-        ),
-        task_view("next", json!({ "status": "open", "dueDate": "2026-12-31" })),
-    ]);
-    let c = k.who("caller");
-    // completing or escalating a task of an earlier version that carries both dates
-    let done = after(
-        "legacy",
-        json!({ "op": "update", "id": "legacy", "types": { TASK: { "status": "done", "doneAt": "2026-12-20T10:00:00Z" } } }),
-    );
-    assert!(check_rule(&c, &done).is_ok());
-    let escalated = after(
-        "legacy",
-        json!({ "op": "update", "id": "legacy", "types": { TASK: { "escalatedAt": "2026-12-20T10:00:00Z" } } }),
-    );
-    assert!(check_rule(&c, &escalated).is_ok());
-    // a successor due on a day
-    let created = json!({ "phase": "after", "on": "create", "type": TASK, "id": "next",
-        "op": { "op": "create", "ref": "next", "types": { TASK: { "status": "open", "dueDate": "2026-12-31" } } } });
-    assert!(check_rule(&c, &created).is_ok());
+    assert_eq!(k.attr("chan", "subject"), "s");
 }
 
 #[test]
@@ -5734,14 +6144,8 @@ fn an_account_the_hook_cannot_read_is_no_carrier() {
         json!({}),
     )]);
     // "ghost" is not among the objects: reading the account fails
-    let role = after(
-        "chan",
-        json!({ "op": "update", "id": "chan", "types": { TASK: { "role": "dms:stockResponsible" } } }),
-    );
-    assert_eq!(
-        err_id(check_rule(&k.who("ghost"), &role)),
-        "tasks.role_reserved"
-    );
+    let role = update_with("chan", json!({ "role": "dms:stockResponsible" }));
+    assert_eq!(err_id(step(&k, "ghost", &role)), "tasks.role_reserved");
 }
 
 #[test]
@@ -5755,28 +6159,18 @@ fn the_carrier_is_recognised_through_the_modules_own_carrier_inside_the_hook() {
         ),
         carrier("dms-carrier", "dms"),
     ]);
-    let role = after(
-        "chan",
-        json!({ "op": "update", "id": "chan", "types": { TASK: { "role": "dms:stockResponsible" } } }),
-    );
+    let role = update_with("chan", json!({ "role": "dms:stockResponsible" }));
     // a carrier does not see `base:Registered` on its own account; the carrier of tasks does
     k.hidden
         .insert("dms-carrier", ["dms-carrier".to_string()].into());
-    let hook = |who: &'static str| k.handle(who, declared("checkRule"));
-    assert!(check_rule(&hook("dms-carrier"), &role).is_ok());
+    assert!(step(&k, "dms-carrier", &role).is_ok());
     // without the carrier of tasks (a handle that may not impersonate) it is not recognised
     assert_eq!(
-        err_id(check_rule(&k.who("dms-carrier"), &role)),
+        err_id(on_task_step(&k.who("dms-carrier"), &role)),
         "tasks.role_reserved"
     );
-    assert_eq!(
-        err_id(check_rule(&hook("caller"), &role)),
-        "tasks.role_reserved"
-    );
-    assert_eq!(
-        err_id(check_rule(&hook("ghost"), &role)),
-        "tasks.role_reserved"
-    );
+    assert_eq!(err_id(step(&k, "caller", &role)), "tasks.role_reserved");
+    assert_eq!(err_id(step(&k, "ghost", &role)), "tasks.role_reserved");
 }
 
 #[test]
@@ -5792,14 +6186,15 @@ fn attaching_again_does_not_bring_back_the_old_run() {
         ),
         carrier("dms-carrier", "dms"),
     ]);
-    let c = k.handle("dms-carrier", declared("checkRule"));
-    let attach = json!({ "phase": "after", "on": "create", "type": TASK, "id": "rec",
-        "op": { "op": "attach", "id": "rec", "types": { TASK: { "subject": "new message", "role": "dms:intakeResponsible", "dueDate": "2026-12-24" } } } });
+    let attach = attach_with(
+        "rec",
+        json!({ "subject": "new message", "role": "dms:intakeResponsible", "dueDate": "2026-12-24" }),
+    );
     {
         let mut o = k.objects.borrow_mut();
         o.get_mut("rec").unwrap()["parts"][1]["attributes"]["dueDate"] = json!("2026-12-24");
     }
-    assert!(check_rule(&c, &attach).is_ok());
+    assert!(step(&k, "dms-carrier", &attach).is_ok());
     let t = k.objects.borrow()["rec"]["parts"][1]["attributes"].clone();
     assert_eq!(t["status"], "open");
     assert!(t.get("description").is_none_or(Value::is_null));
@@ -5810,13 +6205,10 @@ fn attaching_again_does_not_bring_back_the_old_run() {
     assert_eq!(t["dueDate"], "2026-12-24");
     assert_eq!(t["role"], "dms:intakeResponsible");
     // an update is no attach: nothing is reset
-    let update = after(
-        "rec",
-        json!({ "op": "update", "id": "rec", "types": { TASK: { "status": "done" } } }),
-    );
+    let update = update_with("rec", json!({ "status": "in_progress" }));
     k.objects.borrow_mut().get_mut("rec").unwrap()["parts"][1]["attributes"]["escalatedAt"] =
         json!("2026-12-03T10:00:00Z");
-    assert!(check_rule(&c, &update).is_ok());
+    assert!(step(&k, "dms-carrier", &update).is_ok());
     assert_eq!(
         k.objects.borrow()["rec"]["parts"][1]["attributes"]["escalatedAt"],
         "2026-12-03T10:00:00Z"
@@ -5824,7 +6216,7 @@ fn attaching_again_does_not_bring_back_the_old_run() {
 }
 
 #[test]
-fn a_first_attach_writes_nothing_and_the_commit_call_resets_nothing() {
+fn a_first_attach_writes_nothing() {
     let k = Kernel::with(vec![
         attached(
             "fresh",
@@ -5840,46 +6232,24 @@ fn a_first_attach_writes_nothing_and_the_commit_call_resets_nothing() {
         ),
         carrier("dms-carrier", "dms"),
     ]);
-    let c = k.handle("dms-carrier", declared("checkRule"));
-    let attach = |id: &str, values: Value| {
-        json!({ "phase": "after", "on": "create", "type": TASK, "id": id,
-            "op": { "op": "attach", "id": id, "types": { TASK: values } } })
-    };
     let before = k.objects.borrow()["fresh"].clone();
-    assert!(
-        check_rule(
-            &c,
-            &attach(
-                "fresh",
-                json!({ "subject": "s", "status": "open", "role": "dms:intakeResponsible" })
-            )
-        )
-        .is_ok()
+    let fresh = attach_with(
+        "fresh",
+        json!({ "subject": "s", "status": "open", "role": "dms:intakeResponsible" }),
     );
+    assert!(step(&k, "dms-carrier", &fresh).is_ok());
     assert_eq!(k.objects.borrow()["fresh"], before);
+    assert_eq!(k.writes(), 0);
     // a status the attach writes stays, so does what it writes of the run
-    assert!(
-        check_rule(
-            &c,
-            &attach(
-                "closed",
-                json!({ "subject": "s", "status": "done", "doneAt": "2026-12-01T10:00:00Z" })
-            )
-        )
-        .is_ok()
+    let closed = attach_with(
+        "closed",
+        json!({ "subject": "s", "status": "done", "doneAt": "2026-12-01T10:00:00Z" }),
     );
-    assert_eq!(
-        k.objects.borrow()["closed"]["parts"][1]["attributes"]["status"],
-        "done"
-    );
-    // the commit call does not reset
-    let commit = json!({ "phase": "commit", "on": "create", "type": TASK, "id": "closed",
-        "triggers": [{ "op": { "op": "attach", "id": "closed", "types": { TASK: { "subject": "s" } } } }] });
-    let _ = check_rule(&c, &commit);
-    assert_eq!(
-        k.objects.borrow()["closed"]["parts"][1]["attributes"]["status"],
-        "done"
-    );
+    assert!(step(&k, "dms-carrier", &closed).is_ok());
+    let t = k.objects.borrow()["closed"]["parts"][1]["attributes"].clone();
+    assert_eq!(t["status"], "done");
+    assert_eq!(t["doneAt"], "2026-12-01T10:00:00Z");
+    assert_eq!(k.writes(), 0);
 }
 
 #[test]
@@ -5895,19 +6265,12 @@ fn a_role_brought_back_is_cleared_only_when_the_modules_carrier_attaches() {
         other("p1"),
     ]);
     k.partial_writers = ["caller", "dms-carrier"].into();
-    let attach = json!({ "phase": "after", "on": "create", "type": TASK, "id": "rec",
-        "op": { "op": "attach", "id": "rec", "types": { TASK: { "subject": "s" } } } });
+    let attach = attach_with("rec", json!({ "subject": "s" }));
     let role = || k.objects.borrow()["rec"]["parts"][1]["attributes"]["role"].clone();
     // a person who may not write the dms part does not attach the task at all, so the role stays
-    assert_eq!(
-        err_id(check_rule(
-            &k.handle("caller", declared("checkRule")),
-            &attach
-        )),
-        "tasks.part_reserved"
-    );
+    assert_eq!(err_id(step(&k, "caller", &attach)), "tasks.part_reserved");
     assert_eq!(role(), "dms:intakeResponsible");
-    assert!(check_rule(&k.handle("dms-carrier", declared("checkRule")), &attach).is_ok());
+    assert!(step(&k, "dms-carrier", &attach).is_ok());
     assert!(role().is_null());
 }
 
@@ -5922,36 +6285,35 @@ fn a_task_with_a_role_is_not_closed_by_anyone() {
         ),
         carrier("dms-carrier", "dms"),
     ]);
-    let writes = |status: &str| {
-        after(
-            "rec",
-            json!({ "op": "update", "id": "rec", "types": { TASK: { "status": status } } }),
-        )
-    };
+    let writes = |status: &str| update_with("rec", json!({ "status": status }));
     for who in ["caller", "dms-carrier"] {
-        let c = k.handle(who, declared("checkRule"));
         assert_eq!(
-            err_id(check_rule(&c, &writes("done"))),
+            err_id(step(&k, who, &writes("done"))),
             "tasks.status_reserved"
         );
     }
     k.objects.borrow_mut().get_mut("rec").unwrap()["parts"][1]["attributes"]["status"] =
         json!("cancelled");
     assert_eq!(
-        err_id(check_rule(&k.who("caller"), &writes("cancelled"))),
+        err_id(step(&k, "caller", &writes("cancelled"))),
         "tasks.status_reserved"
     );
     // working on it stays open, and a task closed before is not stuck on other writes
     k.objects.borrow_mut().get_mut("rec").unwrap()["parts"][1]["attributes"]["status"] =
         json!("waiting");
-    assert!(check_rule(&k.who("caller"), &writes("waiting")).is_ok());
+    assert!(step(&k, "caller", &writes("waiting")).is_ok());
     k.objects.borrow_mut().get_mut("rec").unwrap()["parts"][1]["attributes"]["status"] =
         json!("done");
-    let note = after(
-        "rec",
-        json!({ "op": "update", "id": "rec", "types": { TASK: { "subject": "t" } } }),
+    let note = update_with("rec", json!({ "subject": "t" }));
+    assert!(step(&k, "caller", &note).is_ok());
+    // through an order: refused as a whole, also through complete
+    k.objects.borrow_mut().get_mut("rec").unwrap()["parts"][1]["attributes"]["status"] =
+        json!("in_progress");
+    assert_eq!(
+        err_id(k.request("caller", "complete", &json!({ "id": "rec" }))),
+        "tasks.status_reserved"
     );
-    assert!(check_rule(&k.who("caller"), &note).is_ok());
+    assert_eq!(k.attr("rec", "status"), "in_progress");
 }
 
 #[test]
@@ -5959,39 +6321,34 @@ fn waiting_for_is_cleared_once_the_task_waits_no_more() {
     let k = Kernel::with(vec![
         task_view(
             "w",
-            json!({ "subject": "s", "status": "open", "waitingFor": "the customer" }),
+            json!({ "subject": "s", "status": "waiting", "waitingFor": "the customer" }),
         ),
         task_view(
             "still",
             json!({ "subject": "s", "status": "waiting", "waitingFor": "the customer" }),
         ),
-    ]);
-    let c = k.who("caller");
-    on_done(&c, &json!({ "id": "w" })).unwrap();
-    assert!(k.objects.borrow()["w"]["parts"][0]["attributes"]["waitingFor"].is_null());
-    on_done(&c, &json!({ "id": "still" })).unwrap();
-    assert_eq!(
-        k.objects.borrow()["still"]["parts"][0]["attributes"]["waitingFor"],
-        "the customer"
-    );
-    // a task closed while it still waited: doneAt is set once, on the state after the clearing
-    k.objects.borrow_mut().insert(
-        "closed".into(),
         task_view(
             "closed",
-            json!({ "subject": "s", "status": "done", "waitingFor": "the customer" }),
+            json!({ "subject": "s", "status": "waiting", "waitingFor": "the customer" }),
         ),
-    );
-    let answer = on_done(&c, &json!({ "id": "closed" })).unwrap();
-    assert_eq!(answer["changed"], true);
-    let t = k.objects.borrow()["closed"]["parts"][0]["attributes"].clone();
-    assert!(t["waitingFor"].is_null());
-    assert!(t["doneAt"].is_string());
-    // run again (as the kernel does for the hook's own write): nothing more to do
-    assert_eq!(
-        on_done(&c, &json!({ "id": "closed" })).unwrap()["changed"],
-        false
-    );
+    ]);
+    let update = |id: &str, values: Value| {
+        k.order_as(
+            "caller",
+            &json!([{ "op": "update", "id": id, "types": { TASK: values } }]),
+        )
+        .unwrap()
+    };
+    update("w", json!({ "status": "open" }));
+    assert!(k.attr("w", "waitingFor").is_null());
+    update("still", json!({ "subject": "t" }));
+    assert_eq!(k.attr("still", "waitingFor"), "the customer");
+    // a task closed while it still waited: waitingFor goes, doneAt comes, in one write
+    let writes = k.writes();
+    update("closed", json!({ "status": "done" }));
+    assert!(k.attr("closed", "waitingFor").is_null());
+    assert_eq!(k.attr("closed", "doneAt"), "2026-11-27T15:00:00Z");
+    assert_eq!(k.writes(), writes + 2);
 }
 
 #[test]
@@ -6009,30 +6366,18 @@ fn a_drone_of_the_module_writes_its_role_like_the_carrier() {
         drone,
         carrier("dms-carrier", "dms"),
     ]);
-    let role = after(
-        "run",
-        json!({ "op": "update", "id": "run", "types": { TASK: { "role": "backup:operator" } } }),
-    );
-    assert!(check_rule(&k.handle("backup-drone", declared("checkRule")), &role).is_ok());
+    let role = update_with("run", json!({ "role": "backup:operator" }));
+    assert!(step(&k, "backup-drone", &role).is_ok());
     assert_eq!(
-        err_id(check_rule(
-            &k.handle("dms-carrier", declared("checkRule")),
-            &role
-        )),
+        err_id(step(&k, "dms-carrier", &role)),
         "tasks.role_reserved"
     );
     // a drone does not close the task either
-    let done = after(
-        "run",
-        json!({ "op": "update", "id": "run", "types": { TASK: { "status": "done" } } }),
-    );
+    let done = update_with("run", json!({ "status": "done" }));
     k.objects.borrow_mut().get_mut("run").unwrap()["parts"][1]["attributes"]["status"] =
         json!("done");
     assert_eq!(
-        err_id(check_rule(
-            &k.handle("backup-drone", declared("checkRule")),
-            &done
-        )),
+        err_id(step(&k, "backup-drone", &done)),
         "tasks.status_reserved"
     );
 }
@@ -6063,30 +6408,24 @@ fn a_task_with_a_role_is_no_part_of_a_series() {
             t
         },
     ]);
-    let c = k.who("caller");
-    let link = |id: &str, end: &str, other: &str, from: &str, to: &str| {
-        json!({ "phase": "commit", "on": "link", "type": TASK, "id": id, "end": end, "other": other,
-            "triggers": [{ "phase": "commit", "on": "link", "end": end, "other": other,
-                "op": { "op": "link", "reference": "tasks:Task.series", "from": from, "to": to } }] })
+    let with = |id: &str| {
+        let e = check_end(&k, json!([entry(id, &["link"])])).unwrap_err();
+        assert_eq!(
+            err_id(Err::<Value, String>(e.clone())),
+            "tasks.role_not_allowed"
+        );
+        serde_json::from_str::<Value>(&e).unwrap()["params"]["with"].clone()
     };
-    // the role task as the template: refused from its end, the plain occurrence passes
-    let e = check_rule(&c, &link("run", "occurrences", "plain", "plain", "run")).unwrap_err();
-    assert_eq!(
-        err_id(Err::<Value, String>(e.clone())),
-        "tasks.role_not_allowed"
-    );
-    assert!(e.contains("\"with\":\"occurrences\""));
-    assert!(check_rule(&c, &link("plain", "series", "run", "plain", "run")).is_ok());
+    // the role task as the template: refused at its end, the plain occurrence passes
+    assert_eq!(with("run"), "occurrences");
+    assert!(check_end(&k, json!([entry("plain", &["link"])])).is_ok());
     // the role task as the occurrence
-    let e = check_rule(&c, &link("occ", "series", "tpl", "occ", "tpl")).unwrap_err();
-    assert!(e.contains("\"with\":\"series\""));
+    assert_eq!(with("occ"), "series");
     // the pointer to the current occurrence counts as well, at both ends
     k.objects.borrow_mut().get_mut("run").unwrap()["references"] = json!({ "current": ["plain"] });
-    let e = check_rule(&c, &link("run", "current", "plain", "run", "plain")).unwrap_err();
-    assert!(e.contains("\"with\":\"current\""));
+    assert_eq!(with("run"), "current");
     k.objects.borrow_mut().get_mut("occ").unwrap()["references"] = json!({ "currentOf": ["tpl"] });
-    let e = check_rule(&c, &link("occ", "currentOf", "tpl", "tpl", "occ")).unwrap_err();
-    assert!(e.contains("\"with\":\"currentOf\""));
+    assert_eq!(with("occ"), "currentOf");
 }
 
 #[test]
@@ -6257,59 +6596,421 @@ fn the_task_of_another_modules_object_is_attached_and_detached_only_by_its_modul
         "dms-drone",
     ]
     .into();
-    let attach = |id: &str| {
-        json!({ "phase": "after", "on": "create", "type": TASK, "id": id,
-            "op": { "op": "attach", "id": id, "types": { TASK: { "subject": "s" } } } })
+    let attach =
+        |who: &'static str, id: &str| step(&k, who, &attach_with(id, json!({ "subject": "s" })));
+    // after a detach the object no longer carries the task: the hook sees it so
+    let detach = |who: &'static str, id: &str| {
+        let saved = k.obj(id);
+        k.objects.borrow_mut().get_mut(id).unwrap()["parts"]
+            .as_array_mut()
+            .unwrap()
+            .retain(|p| p["type"] != TASK);
+        let out = step(&k, who, &detached_params(id));
+        k.objects.borrow_mut().insert(id.to_string(), saved);
+        out
     };
-    let detach = |id: &str| {
-        json!({ "phase": "before", "on": "delete", "type": TASK, "id": id,
-            "op": { "op": "detach", "id": id, "type": TASK } })
-    };
-    let by = |who: &'static str, p: &Value| check_rule(&k.handle(who, declared("checkRule")), p);
-    for p in [attach("doc"), detach("doc")] {
+    type By<'a> = &'a dyn Fn(&'static str, &str) -> Result<Value, String>;
+    let ways: [By; 2] = [&attach, &detach];
+    for by in ways {
         // every module whose type the object carries: tpl on a dms document, and dms itself
-        assert!(by("tpl-carrier", &p).is_ok());
-        assert!(by("dms-carrier", &p).is_ok());
-        assert!(by("dms-drone", &p).is_ok());
+        assert!(by("tpl-carrier", "doc").is_ok());
+        assert!(by("dms-carrier", "doc").is_ok());
+        assert!(by("dms-drone", "doc").is_ok());
         // a person, or a module the object has nothing of
-        assert_eq!(err_id(by("p1", &p)), "tasks.part_reserved");
-        assert_eq!(err_id(by("crm-carrier", &p)), "tasks.part_reserved");
-        assert_eq!(err_id(by("mail-carrier", &p)), "tasks.part_reserved");
+        assert_eq!(err_id(by("p1", "doc")), "tasks.part_reserved");
+        assert_eq!(err_id(by("crm-carrier", "doc")), "tasks.part_reserved");
+        assert_eq!(err_id(by("mail-carrier", "doc")), "tasks.part_reserved");
+        // dms on a mail, and mail itself
+        assert!(by("dms-carrier", "mail").is_ok());
+        assert!(by("mail-carrier", "mail").is_ok());
+        assert_eq!(err_id(by("tpl-carrier", "mail")), "tasks.part_reserved");
+        // an object without another module's type: anyone who may write it
+        assert!(by("other-writer", "note").is_ok());
+        // whoever may write the whole object, e.g. a module's operation in its user's identity
+        assert!(by("other-writer", "doc").is_ok());
+        // each type it sees writable, the whole not: a type it cannot see, so another module's
+        assert_eq!(err_id(by("p1", "note")), "tasks.part_reserved");
     }
-    // dms on a mail, and mail itself
-    for p in [attach("mail"), detach("mail")] {
-        assert!(by("dms-carrier", &p).is_ok());
-        assert!(by("mail-carrier", &p).is_ok());
-        assert_eq!(err_id(by("tpl-carrier", &p)), "tasks.part_reserved");
-    }
-    // the attach among the events of a commit call (kernel 0.12.9) counts as well
-    let mut commit = attach("doc");
-    commit["phase"] = json!("commit");
-    commit["triggers"] = json!([{ "op": commit["op"].clone() }]);
-    commit.as_object_mut().unwrap().remove("op");
-    assert_eq!(err_id(by("p1", &commit)), "tasks.part_reserved");
     // deleting the whole object is the kernel's to decide
-    let delete = json!({ "phase": "before", "on": "delete", "type": TASK, "id": "doc",
+    let delete = json!({ "phase": "after", "on": "delete", "type": TASK, "id": "doc",
         "op": { "op": "delete", "id": "doc" } });
-    assert!(by("p1", &delete).is_ok());
-    // an object without another module's type: anyone who may write it
-    assert!(by("other-writer", &attach("note")).is_ok());
-    assert!(by("other-writer", &detach("note")).is_ok());
-    // whoever may write the whole object, e.g. a module's operation in its user's identity
-    assert!(by("other-writer", &attach("doc")).is_ok());
-    assert!(by("other-writer", &detach("doc")).is_ok());
-    // each type it sees writable, the whole not: a type it cannot see, so another module's
-    assert_eq!(err_id(by("p1", &attach("note"))), "tasks.part_reserved");
-    assert_eq!(err_id(by("p1", &detach("note"))), "tasks.part_reserved");
+    assert!(step(&k, "p1", &delete).is_ok());
 }
 
 #[test]
 fn an_object_of_base_types_the_caller_may_not_write_stays_free() {
-    let k = Kernel::with(vec![shared_object("note", &["base:Note"])]);
+    let mut k = Kernel::with(vec![shared_object("note", &["base:Note"])]);
     // without write at all: not hidden, only base, so tasks leaves it to the kernel's rights
-    let mut k = k;
     k.no_write = ["p1"].into();
-    let p = json!({ "phase": "after", "on": "create", "type": TASK, "id": "note",
-        "op": { "op": "attach", "id": "note", "types": { TASK: { "subject": "s" } } } });
-    assert!(check_rule(&k.handle("p1", declared("checkRule")), &p).is_ok());
+    assert!(step(&k, "p1", &attach_with("note", json!({ "subject": "s" }))).is_ok());
+}
+
+// ---------- the hooks onTaskStep and checkTasks ----------
+
+/// An update of `t1`'s status, as one operation of an order.
+fn status_op(id: &str, status: &str) -> Value {
+    json!({ "op": "update", "id": id, "types": { TASK: { "status": status } } })
+}
+
+#[test]
+fn closing_and_reopening_in_one_order_keeps_one_occurrence_and_both_stay_open() {
+    let k = started();
+    k.order_as(
+        "owner",
+        &json!([status_op("t1", "done"), status_op("t1", "open")]),
+    )
+    .unwrap();
+    assert_eq!(k.occurrences("t1"), vec!["new-1".to_string()]);
+    assert_eq!(k.attr("t1", "status"), "open");
+    assert_eq!(k.attr("new-1", "status"), "open");
+    assert!(k.attr("t1", "doneAt").is_null());
+    assert_eq!(k.attr("t1", "advancedAt"), "2026-11-27T15:00:00Z");
+    assert_eq!(k.refs("t1", "current"), json!(["new-1"]));
+    for id in ["t1", "new-1"] {
+        assert!(part(&k.obj(id), OPEN).is_some(), "{id}");
+    }
+}
+
+#[test]
+fn closing_reopening_and_closing_again_creates_one_occurrence() {
+    let k = started();
+    k.order_as(
+        "owner",
+        &json!([
+            status_op("t1", "done"),
+            status_op("t1", "open"),
+            status_op("t1", "done")
+        ]),
+    )
+    .unwrap();
+    assert_eq!(k.occurrences("t1"), vec!["new-1".to_string()]);
+    // also over several orders
+    k.order_as("owner", &json!([status_op("t1", "open")]))
+        .unwrap();
+    k.order_as("owner", &json!([status_op("t1", "cancelled")]))
+        .unwrap();
+    assert_eq!(k.occurrences("t1"), vec!["new-1".to_string()]);
+    assert_eq!(k.attr("t1", "status"), "cancelled");
+}
+
+#[test]
+fn a_closer_without_the_right_to_create_closes_and_the_generator_follows() {
+    let mut k = started();
+    k.creators.remove("owner");
+    let r = k
+        .request("owner", "complete", &json!({ "id": "t1" }))
+        .unwrap();
+    assert_eq!(
+        r,
+        json!({ "id": "t1", "changed": true, "next": null, "pending": true })
+    );
+    assert_eq!(k.attr("t1", "status"), "done");
+    assert_eq!(k.attr("t1", "doneAt"), "2026-11-27T15:00:00Z");
+    assert!(k.attr("t1", "advancedAt").is_null());
+    assert!(k.occurrences("t1").is_empty());
+    assert!(part(&k.obj("t1"), OPEN).is_none());
+    // once the right is back, the generator's next run creates it
+    k.creators.insert("owner");
+    assert_eq!(k.run_generator("t1").unwrap().unwrap()["next"], "new-1");
+}
+
+#[test]
+fn switching_between_done_and_cancelled_creates_no_occurrence() {
+    // the first closing could not create it: the switch does not try again, the generator does
+    let mut k = started();
+    k.creators.remove("owner");
+    k.order_as("owner", &json!([status_op("t1", "done")]))
+        .unwrap();
+    k.creators.insert("owner");
+    k.order_as("owner", &json!([status_op("t1", "cancelled")]))
+        .unwrap();
+    k.order_as("owner", &json!([status_op("t1", "done")]))
+        .unwrap();
+    assert!(k.occurrences("t1").is_empty());
+    assert!(k.attr("t1", "advancedAt").is_null());
+    // after an occurrence was created: still one
+    let k = started();
+    k.order_as("owner", &json!([status_op("t1", "done")]))
+        .unwrap();
+    k.order_as("owner", &json!([status_op("t1", "cancelled")]))
+        .unwrap();
+    assert_eq!(k.occurrences("t1").len(), 1);
+}
+
+#[test]
+fn a_used_up_rule_only_marks_the_occurrence_and_removes_the_generator() {
+    for rule in ["FREQ=WEEKLY;COUNT=1", "FREQ=MONTHLY;UNTIL=20261231T000000Z"] {
+        let mut k = Kernel::with(vec![task_view(
+            "t1",
+            json!({ "subject": "s", "status": "open", "recurrence": rule, "due": "2026-12-15T09:00:00Z" }),
+        )]);
+        k.creators = ["worker"].into();
+        on_series_start(&k.who("worker"), &json!({ "id": "t1" })).unwrap();
+        let r = k
+            .request("worker", "complete", &json!({ "id": "t1" }))
+            .unwrap();
+        assert_eq!(r["seriesEnded"], true, "{rule}");
+        assert!(k.occurrences("t1").is_empty(), "{rule}");
+        assert_eq!(k.attr("t1", "advancedAt"), "2026-11-27T15:00:00Z", "{rule}");
+        assert!(k.generators_of("t1").is_empty(), "{rule}");
+    }
+}
+
+/// A mail of the module `mail` with a task of its own, the marker and (as a later version
+/// attaches it) an escalation; the carriers of `mail` and `dms`, and a person.
+fn mail_with_task() -> Kernel {
+    let mut mail = attached(
+        "m",
+        "mail:Mail",
+        json!({ "subject": "Delivery unclear: send again?", "status": "open", "role": "mail:processOwner" }),
+        json!({}),
+    );
+    mail["parts"]
+        .as_array_mut()
+        .unwrap()
+        .push(json!({ "type": ESCALATION, "attributes": {} }));
+    let mut k = Kernel::with(vec![
+        mail,
+        carrier("mail-carrier", "mail"),
+        carrier("dms-carrier", "dms"),
+        other("p1"),
+    ]);
+    // the carriers write their own types only, not the whole mail
+    k.partial_writers = ["mail-carrier", "dms-carrier", "p1"].into();
+    k.creators = ["mail-carrier", "p1"].into();
+    k
+}
+
+#[test]
+fn only_the_objects_module_detaches_its_task_and_the_escalation_goes_with_it() {
+    let k = mail_with_task();
+    let detach = json!([{ "op": "detach", "id": "m", "type": TASK }]);
+    for who in ["dms-carrier", "p1"] {
+        assert_eq!(
+            err_id(k.order_as(who, &detach)),
+            "tasks.part_reserved",
+            "{who}"
+        );
+        assert!(part(&k.obj("m"), TASK).is_some());
+    }
+    k.order_as("mail-carrier", &detach).unwrap();
+    let m = k.obj("m");
+    for t in [TASK, OPEN, ESCALATION] {
+        assert!(part(&m, t).is_none(), "{t}");
+    }
+    assert!(part(&m, "mail:Mail").is_some());
+}
+
+#[test]
+fn a_person_writing_the_role_is_refused_as_a_whole() {
+    let k = mail_with_task();
+    let role = json!([{ "op": "update", "id": "m", "types": { TASK: { "role": "mail:other", "description": "mine now" } } }]);
+    assert_eq!(err_id(k.order_as("p1", &role)), "tasks.role_reserved");
+    assert_eq!(k.attr("m", "role"), "mail:processOwner");
+    assert!(k.attr("m", "description").is_null());
+    k.order_as("mail-carrier", &role).unwrap();
+    assert_eq!(k.attr("m", "role"), "mail:other");
+}
+
+#[test]
+fn a_task_with_a_role_is_no_occurrence_at_the_end_of_the_order() {
+    let k = mail_with_task();
+    k.objects.borrow_mut().insert(
+        "tpl".into(),
+        opened(task_view(
+            "tpl",
+            json!({ "subject": "t", "status": "open" }),
+        )),
+    );
+    let link = json!({ "op": "link", "reference": "tasks:Task.series", "from": "m", "to": "tpl" });
+    let e = k.order_as("mail-carrier", &json!([link])).unwrap_err();
+    assert_eq!(
+        err_id(Err::<Value, String>(e.clone())),
+        "tasks.role_not_allowed"
+    );
+    assert!(e.contains("\"with\":\"series\""));
+    assert_eq!(k.refs("m", "series"), json!([]));
+    // linked and unlinked again within the order: only the end counts
+    let unlink = json!({ "op": "unlink", "id": "m", "end": "series" });
+    k.order_as("mail-carrier", &json!([link, unlink])).unwrap();
+}
+
+#[test]
+fn a_task_at_another_modules_object_takes_no_subtasks_and_is_detached_without_them() {
+    // the module attaches a task with an assignee to its mail
+    let mut k = Kernel::with(vec![
+        json!({ "id": "m", "room": "r1", "_version": 1, "references": {},
+            "parts": [{ "type": "mail:Mail", "attributes": {} }] }),
+        carrier("mail-carrier", "mail"),
+        other("p1"),
+    ]);
+    k.partial_writers = ["mail-carrier"].into();
+    k.creators = ["mail-carrier", "p1"].into();
+    k.order_as(
+        "mail-carrier",
+        &json!([
+            { "op": "attach", "id": "m", "type": TASK, "values": { "subject": "Send again?", "status": "open" } },
+            { "op": "link", "reference": "tasks:Task.assignees", "from": "m", "to": "p1" }
+        ]),
+    )
+    .unwrap();
+    assert!(part(&k.obj("m"), OPEN).is_some());
+    // the person hangs a subtask under it: refused, with or without a role on the task
+    let sub = json!([
+        { "op": "create", "ref": "s", "room": "r1", "types": { TASK: { "subject": "Ask the provider", "status": "open" } } },
+        { "op": "link", "reference": "tasks:Task.parent", "from": "s", "to": "m" }
+    ]);
+    let e = k.order_as("p1", &sub).unwrap_err();
+    assert_eq!(
+        err_id(Err::<Value, String>(e.clone())),
+        "tasks.subtask_not_allowed"
+    );
+    assert!(e.contains("\"type\":\"mail:Mail\""));
+    assert!(k.objects.borrow().keys().all(|id| !id.starts_with("new-")));
+    // the module takes its task off: the ends first, then the type, in one order
+    let detach = json!([
+        { "op": "detach", "id": "m", "type": TASK }
+    ]);
+    assert_eq!(
+        err_id(k.order_as("mail-carrier", &detach)),
+        "integrity.violated"
+    );
+    k.order_as(
+        "mail-carrier",
+        &json!([
+            { "op": "unlink", "id": "m", "end": "assignees" },
+            { "op": "detach", "id": "m", "type": TASK }
+        ]),
+    )
+    .unwrap();
+    let m = k.obj("m");
+    assert!(part(&m, TASK).is_none());
+    assert!(part(&m, OPEN).is_none());
+}
+
+#[test]
+fn the_marker_holds_open_tasks_and_tasks_with_a_role_and_freezing_waits_for_it() {
+    let mut k = Kernel::with(vec![attached(
+        "rec",
+        "dms:Record",
+        json!({ "subject": "s", "status": "open", "role": "dms:intakeResponsible" }),
+        json!({}),
+    )]);
+    k.creators = ["caller"].into();
+    // a new task gets the marker in the order that creates it, a subtask too
+    k.order_as(
+        "caller",
+        &json!([
+            { "op": "create", "ref": "a", "room": "r1", "types": { TASK: { "subject": "a", "status": "open" } } },
+            { "op": "create", "ref": "b", "room": "r1", "types": { TASK: { "subject": "b", "status": "in_progress" } } },
+            { "op": "link", "reference": "tasks:Task.parent", "from": "b", "to": "a" }
+        ]),
+    )
+    .unwrap();
+    let (a, b) = ("new-1", "new-2");
+    for id in [a, b] {
+        assert!(part(&k.obj(id), OPEN).is_some(), "{id}");
+    }
+    // an open task, or an open part of it, holds the object open
+    let e = err(k.atomic(|| k.freeze_order(b).map(|_| json!({}))));
+    assert_eq!(e["error_id"], "object.no_freeze");
+    assert_eq!(e["params"]["type"], OPEN);
+    k.order_as("caller", &json!([status_op(a, "done")]))
+        .unwrap();
+    assert!(part(&k.obj(a), OPEN).is_none());
+    let e = err(k.atomic(|| k.freeze_order(a).map(|_| json!({}))));
+    assert_eq!(e["params"]["id"], b);
+    assert_eq!(e["params"]["whole"], a);
+    // closed with all its parts, a task of one's own is frozen
+    k.order_as("caller", &json!([status_op(b, "cancelled")]))
+        .unwrap();
+    assert!(part(&k.obj(b), OPEN).is_none());
+    k.freeze_order(a).unwrap();
+    assert_eq!(k.obj(b)["frozen"], true);
+    // a task with a role keeps the marker until its module detaches the task
+    assert!(part(&k.obj("rec"), OPEN).is_some());
+    assert_eq!(
+        err(k.atomic(|| k.freeze_order("rec").map(|_| json!({}))))["error_id"],
+        "object.no_freeze"
+    );
+    k.order_as(
+        "caller",
+        &json!([{ "op": "detach", "id": "rec", "type": TASK }]),
+    )
+    .unwrap();
+    assert!(part(&k.obj("rec"), OPEN).is_none());
+    k.freeze_order("rec").unwrap();
+}
+
+#[test]
+fn the_marker_put_on_a_closed_task_by_hand_is_refused_at_the_end() {
+    let mut k = Kernel::with(vec![task_view(
+        "t",
+        json!({ "subject": "s", "status": "done", "doneAt": "2026-11-01T00:00:00Z" }),
+    )]);
+    k.creators = ["caller"].into();
+    // the hook's own write would take it off again; without the hooks the end state shows it
+    k.no_task_hooks = true;
+    k.who("caller")
+        .order(&json!([{ "op": "attach", "id": "t", "type": OPEN, "values": {} }]))
+        .unwrap();
+    k.no_task_hooks = false;
+    let mut e = entry("t", &["attach"]);
+    e["attached"] = json!([OPEN]);
+    let refused = err(check_end(&k, json!([e])));
+    assert_eq!(refused["error_id"], "tasks.open_marker");
+    assert_eq!(
+        refused["params"],
+        json!({ "id": "t", "open": false, "marker": true })
+    );
+    // through the hooks the marker comes off in the same order
+    k.order_as(
+        "caller",
+        &json!([{ "op": "update", "id": "t", "types": { TASK: { "subject": "t" } } }]),
+    )
+    .unwrap();
+    assert!(part(&k.obj("t"), OPEN).is_none());
+}
+
+#[test]
+fn check_tasks_only_reads_in_pages_of_a_hundred() {
+    let mut objects = vec![];
+    for i in 0..230 {
+        objects.push(task_view(
+            &format!("t{i:03}"),
+            json!({ "subject": "s", "status": "open" }),
+        ));
+    }
+    let k = Kernel::with(objects);
+    let ops: Vec<Value> = (0..230)
+        .map(|i| json!({ "op": "update", "id": format!("t{i:03}"), "types": { TASK: { "description": "d" } } }))
+        .collect();
+    // the test kernel fails the test on any write of a transaction hook
+    k.order_as("caller", &json!(ops)).unwrap();
+    assert_eq!(
+        *k.check_pages.borrow(),
+        vec![(0, 3, 100), (1, 3, 100), (2, 3, 30)]
+    );
+    for i in 0..230 {
+        assert!(part(&k.obj(&format!("t{i:03}")), OPEN).is_some());
+    }
+}
+
+#[test]
+#[should_panic(expected = "checkTasks only reads")]
+fn a_write_of_the_transaction_hook_fails_the_test() {
+    let k = Kernel::with(vec![task_view("t", json!({ "status": "open" }))]);
+    let h = k.handle(SYSTEM, declared("checkTasks"));
+    let _ = h.order(&json!([{ "op": "update", "id": "t", "types": { TASK: { "subject": "x" } } }]));
+}
+
+#[test]
+fn an_order_without_tasks_runs_no_check() {
+    let k = Kernel::with(vec![other("x")]);
+    k.order_as(
+        "caller",
+        &json!([{ "op": "update", "id": "x", "types": { "base:Note": { "text": "n" } } }]),
+    )
+    .unwrap();
+    assert!(k.reads.borrow().iter().all(|(who, _)| *who != SYSTEM));
 }

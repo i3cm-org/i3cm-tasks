@@ -107,16 +107,18 @@ test("assignee and escalation act only at tasks-trays", () => {
   }
 });
 
-test("onDone and checkRule are for hooks only, only checkRule impersonates, none is a data source, setParent, trayRooms and hasParent are not declared", () => {
+test("onTaskStep and checkTasks are for hooks only, only onTaskStep impersonates, none is a data source, setParent, trayRooms and hasParent are not declared", () => {
   const ops = entries(moduleTs, "operations");
-  assert.ok(ops.has("onDone"), "onDone is declared");
-  assert.match(ops.get("onDone"), /hookOnly:\s*true/);
-  // checkRule reads the order's account as the module's carrier; no request may call it
-  assert.match(ops.get("checkRule"), /hookOnly:\s*true/);
-  assert.match(ops.get("checkRule"), /impersonates:\s*\["system"\]/);
-  for (const [name, def] of ops) {
-    if (name !== "checkRule") assert.doesNotMatch(def, /\bimpersonates\b/, name);
+  for (const name of ["onTaskStep", "checkTasks", "unlinkRoleSeries"]) {
+    assert.ok(ops.has(name), `${name} is declared`);
+    assert.match(ops.get(name), /hookOnly:\s*true/, name);
   }
+  // onTaskStep settles a task's state as the module's carrier; checkTasks only reads
+  assert.match(ops.get("onTaskStep"), /impersonates:\s*\["system"\]/);
+  for (const [name, def] of ops) {
+    if (name !== "onTaskStep") assert.doesNotMatch(def, /\bimpersonates\b/, name);
+  }
+  for (const name of ["onDone", "checkRule"]) assert.equal(ops.has(name), false, `${name} is gone`);
   assert.doesNotMatch(block(moduleTs, "operations"), /\bdataSource\b/);
   for (const name of ["setParent", "trayRooms", "hasParent"]) {
     assert.equal(ops.has(name), false, `${name} is not declared`);
@@ -127,7 +129,7 @@ test("onDone and checkRule are for hooks only, only checkRule impersonates, none
 test("the module's account reads no rooms", () => {
   const system = block(moduleTs, "profiles").match(/name:\s*"system"[\s\S]*?\] \},/);
   assert.ok(system, "the profile system is declared");
-  // checkRule tells a module's carrier by base:Registered, read as the carrier of tasks
+  // onTaskStep tells a module's carrier by base:Registered, read as the carrier of tasks
   assert.match(system[0], /"base:Registered"/);
   assert.doesNotMatch(system[0], /"base:Room"/);
 });
@@ -143,10 +145,41 @@ test("rooms, colour and version", () => {
   assert.equal(version[1], cargo[1], "module.ts and ops/Cargo.toml name the same version");
 });
 
-test("checkRule runs before a detach of tasks:Task (the kernel runs the delete hooks for it)", () => {
+test("one hook runs after every step of a task, one at the end of the order, none at commit", () => {
   const hooks = block(moduleTs, "hooks");
+  for (const on of ["create", "update", "attach", "detach"]) {
+    assert.match(
+      hooks,
+      new RegExp(`\\{\\s*type:\\s*"tasks:Task",\\s*on:\\s*"${on}",\\s*phase:\\s*"after",\\s*op:\\s*"onTaskStep"\\s*\\}`),
+      on,
+    );
+  }
+  for (const end of ["parent", "subtasks"]) {
+    assert.match(
+      hooks,
+      new RegExp(`on:\\s*"link",\\s*end:\\s*"${end}",\\s*phase:\\s*"after",\\s*op:\\s*"onTaskStep"`),
+      end,
+    );
+  }
   assert.match(
     hooks,
-    /\{\s*type:\s*"tasks:Task",\s*on:\s*"delete",\s*phase:\s*"before",\s*op:\s*"checkRule"\s*\}/,
+    /\{\s*type:\s*"tasks:Task",\s*phase:\s*"transaction",\s*on:\s*\[[^\]]*"part"[^\]]*\],\s*op:\s*"checkTasks"\s*\}/,
   );
+  assert.doesNotMatch(hooks, /phase:\s*"(commit|before)"/);
+});
+
+test("the marker tasks:Open is a facet that holds its object open and moves with it", () => {
+  const types = readFileSync(root + "i3cm/types/tasks.ts", "utf8");
+  assert.match(stripComments(types), /@ns\("tasks"\)\s*@requires\(Task\)\s*@noFreeze\s*@movesWithHost\s*export class Open \{\}/);
+  // only the module's account attaches and detaches it
+  const profiles = block(moduleTs, "profiles");
+  const system = profiles.match(/name:\s*"system"[\s\S]*?\] \},/);
+  assert.match(system[0], /"tasks:Open"/);
+  const worker = profiles.match(/name:\s*"worker"[\s\S]*?\] \},/);
+  const open = [...worker[0].matchAll(/\{[^{}]*"tasks:Open"[^{}]*\}/g)].map((m) => m[0]).join(" ");
+  assert.doesNotMatch(open, /"create"|"delete"/);
+});
+
+test("the module needs kernel 0.13.0", () => {
+  assert.match(stripComments(moduleTs), /minKernel:\s*"0\.13\.0"/);
 });

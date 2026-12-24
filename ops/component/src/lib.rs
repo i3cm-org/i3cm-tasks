@@ -97,13 +97,13 @@ impl Guest for Tasks {
         let host = Kernel::Call(conn);
         let out = match op.as_str() {
             "complete" => tasks_logic::complete(&host, &params),
-            "onDone" => tasks_logic::on_done(&host, &params),
+            "onTaskStep" => tasks_logic::on_task_step(&host, &params),
+            "checkTasks" => tasks_logic::check_tasks(&host, &params),
             "escalate" => tasks_logic::escalate(&host),
             "advance" => tasks_logic::advance(&host, &params),
             "adoptSeries" => tasks_logic::adopt_series(&host, &params),
             "onSeriesStart" => tasks_logic::on_series_start(&host, &params),
             "onSeriesEnd" => tasks_logic::on_series_end(&host, &params),
-            "checkRule" => tasks_logic::check_rule(&host, &params),
             "unlinkRoleSeries" => tasks_logic::unlink_role_series(&host, &params),
             other => Err(tasks_logic::error_with(
                 "tasks.unknown_operation",
