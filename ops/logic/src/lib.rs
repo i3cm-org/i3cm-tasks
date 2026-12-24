@@ -36,24 +36,18 @@ const CARRIED: [(&str, &str); 4] = [
 /// Rule of the generator behind every series: it only looks whether the current occurrence is done.
 pub const GENERATOR_RULE: &str = "FREQ=HOURLY";
 
-/// Cost budget of one order written by the module in a run (`escalate`, and the migration): about
-/// the number of objects one order may write and place within the kernel's deadline of 10 s.
+/// Cost budget of one order the tray migration and `repairTrays` write: about the number of
+/// objects one order may write and place within the kernel's deadline of 10 s.
 pub const CHUNK_COST: usize = 400;
-/// Above this cost a task is not escalated, a holder gets no tray from `repairTrays` (`oversized`),
-/// and the migration fails before writing; between `CHUNK_COST` and this, one is written alone as
-/// the only write of a run. Derived from the budget until the server has measured how much one
-/// order can write; raise it only after that measurement.
+/// Above this cost a holder gets no tray from `repairTrays` (`oversized`), and the tray migration
+/// fails before writing; between `CHUNK_COST` and this, one is written alone. Derived from the
+/// budget until the server has measured how much one order can write; raise it only after that
+/// measurement.
 pub const OVERSIZED: usize = CHUNK_COST * 7 / 5;
-/// Cost of a target that has no tray yet: the hook sets one up in the same order.
+/// Cost of a holder that has no tray yet: the tray with its rooms and assignments.
 pub const TRAY_COST: usize = 20;
-/// Whether the module places tasks in the trays of their assignees. This version does not: it
-/// declares no placement rules and sets up no trays, so escalating costs one link per target.
-/// Turned on with the version that declares the rules; the cost model for it stays tested.
-pub const PLACES_IN_TRAYS: bool = false;
 /// Levels of subtasks that a placement of their whole reaches.
 pub const SUBTASK_DEPTH: usize = 4;
-/// Most candidates one run of `escalate` looks at, skipped ones included.
-pub const ESCALATE_SCAN_LIMIT: usize = 2000;
 
 /// The module's room for tasks; the next occurrence of a series goes there when no other room fits.
 pub const TASKS_ROOM: &str = "tasks";
@@ -101,6 +95,20 @@ pub trait Host {
     /// "next"}`, at most `limit` objects from `cursor` ("" for the first page); child rooms only with
     /// the first page.
     fn room_children(&self, room: &str, limit: u32, cursor: &str) -> Result<Value, String>;
+    /// Opens an explicit transaction for this module and the handle's account
+    /// (`{"ttl", "expect"}`); answers it (`id`, `state`, `deadline`, …). Its orders run beside the
+    /// open order with `order({"ops", "transaction": id})` and stay pending until it ends; its
+    /// errors come back without aborting the open order.
+    fn begin_transaction(&self, request: &Value) -> Result<Value, String>;
+    /// Ends transaction `id` (`{"expect", "dry_run"}`): makes what it wrote valid at once, with its
+    /// transaction hooks; a failure has aborted it.
+    fn end_transaction(&self, id: &str, request: &Value) -> Result<Value, String>;
+    /// Throws transaction `id` away.
+    fn rollback_transaction(&self, id: &str) -> Result<Value, String>;
+    /// This module's transactions of the handle's account (`{"state"}`): `{"items": [...]}`.
+    fn transactions(&self, request: &Value) -> Result<Value, String>;
+    /// Milliseconds since the kernel started this call; module code has 10 s per call.
+    fn elapsed_ms(&self) -> u64;
 }
 
 /// A module error as the kernel expects it: `error_id`, `description`, `hint`, `params` and an
@@ -1104,8 +1112,8 @@ fn needs_create(template: &str) -> String {
 /// The marker facet a task carries while it is open or has a responsible role: `@noFreeze`, so
 /// the kernel does not freeze its object (or the whole it is part of) while work is left.
 pub const OPEN: &str = "tasks:Open";
-/// The escalation of a task as a facet of its own; a later version brings the type. Once it
-/// exists, it is detached together with `tasks:Task` when an object carries it.
+/// The escalation of a task as a facet of its own (`at`, `targets`, `reason`), attached by
+/// `escalate`; it is detached together with `tasks:Task`.
 pub const ESCALATION: &str = "tasks:Escalation";
 
 /// The values of `tasks:Task` the operation behind a hook call wrote: `op.types` of a create, an
@@ -2150,16 +2158,39 @@ fn latest_occurrence(host: &dyn Host, template: &str) -> Result<Option<String>, 
     Ok(best.map(|(_, o)| o))
 }
 
-/// Deadlines against us whose reminder date has come (or, without one, whose due date passed).
-pub const ESCALATE_DEADLINES: &str = "direction = 'against_us' and status != 'done' and status != 'cancelled' and escalatedAt.empty() and (reminderAt <= now() or (reminderAt.empty() and (dueDate < today() or due < now()))) and _frozen = false";
+/// Deadlines against us whose reminder date has come (or, without one, whose due date passed),
+/// neither escalated by this version (`at` of `tasks:Escalation`) nor by an earlier one
+/// (`escalatedAt`).
+pub const ESCALATE_DEADLINES: &str = "direction = 'against_us' and status != 'done' and status != 'cancelled' and escalatedAt.empty() and at.empty() and (reminderAt <= now() or (reminderAt.empty() and (dueDate < today() or due < now()))) and _frozen = false";
 /// Overdue tasks; those with a deadline facet are left to `ESCALATE_DEADLINES`.
 /// A task due on a day is overdue from the next day on, in the tenant's time zone.
-pub const ESCALATE_TASKS: &str = "(dueDate < today() or due < now()) and status != 'done' and status != 'cancelled' and escalatedAt.empty() and _frozen = false";
+pub const ESCALATE_TASKS: &str = "(dueDate < today() or due < now()) and status != 'done' and status != 'cancelled' and escalatedAt.empty() and at.empty() and _frozen = false";
+/// The term of the escalation filters that names the attribute of the facet. A kernel that
+/// refuses it (another module's facet on tasks with an attribute of that name makes it
+/// ambiguous) gets the filters without it, and the facet is looked for in each candidate.
+pub const NOT_ESCALATED: &str = " and at.empty()";
+/// Tasks an earlier version escalated (`escalatedAt`) that can still change: the stock the
+/// migration turns into `tasks:Escalation`. Frozen ones keep `escalatedAt` for good.
+pub const LEGACY_ESCALATED: &str = "escalatedAt.exists() and _frozen = false";
 
+/// Milliseconds into a call (module code has 10 s) after which `escalate` begins no further task:
+/// what is left follows in the next run. One task takes a transaction of its own (begin, one
+/// order, end), measured at well under a second.
+pub const ESCALATE_UNTIL_MS: u64 = 7_000;
+/// Milliseconds into a call after which the migration writes no further order into its section
+/// and ends it. The end checks every task of the section (`checkTasks`), work of about the size
+/// of writing them, so it fits in the rest of the call.
+pub const MIGRATE_UNTIL_MS: u64 = 3_000;
+/// Most tasks one section of the migration (one transaction) takes.
+pub const MIGRATE_SECTION: usize = 300;
+/// Tasks per order within a section.
+pub const MIGRATE_BATCH: usize = 25;
+/// Lifetime of the module's transactions in seconds: far above a call, so that only a call that
+/// ended in the middle leaves one behind, and the kernel rolls it back soon.
+pub const TX_TTL: u64 = 60;
 /// Why a task cannot be escalated now, as far as can be told before writing: gone since the query,
 /// frozen, or its task part not writable for the handle's identity. Only `tasks:Task` is asked: a
-/// facet of another module on the same object needs no right of ours. Locks are not shown in the
-/// view nor in `may`, so a lock held by someone else aborts the run.
+/// facet of another module on the same object needs no right of ours.
 fn escalation_blocker(
     host: &dyn Host,
     view: &Value,
@@ -2197,18 +2228,6 @@ fn with_param(e: String, key: &str, value: &str) -> String {
         }
         _ => e,
     }
-}
-
-/// What `escalate` does with one candidate.
-enum Escalation {
-    Nothing,
-    Skip(&'static str),
-    /// More than the rest of the budget allows: left to a later run, nothing of it written.
-    TooCostly,
-    Write {
-        ops: Vec<Value>,
-        cost: usize,
-    },
 }
 
 /// The search end from a task to its subtasks.
@@ -2291,108 +2310,207 @@ fn tray_placements(host: &dyn Host, holder: &str, limit: usize) -> Result<usize,
     Ok(n)
 }
 
-/// The order that escalates one task and its estimated cost: 1 for the task, and per target that
-/// is not yet an assignee 1 for its link; with `places` also the subtasks its placement reaches,
-/// and for a target without a tray `TRAY_COST` plus the placements that tray causes (as in the
-/// migration). Counting stops just above `limit`; only the first write of a run counts up to
-/// `OVERSIZED` and so can tell an oversized task. The weights are estimates, to be measured on
-/// the server.
-fn plan_escalation(
+// ---------- transactions of the module's own ----------
+
+/// How writing in a transaction of its own failed.
+#[derive(Debug)]
+enum TxFailure {
+    /// No transaction could be opened (too many open ones, a busy server): nothing was written, and
+    /// the next attempt would fail alike.
+    Begin(String),
+    /// An order or the end was refused: nothing of the transaction stays.
+    Write(String),
+}
+
+/// The id of a transaction the kernel answered.
+fn tx_id(answer: &Value) -> Result<String, String> {
+    answer["id"]
+        .as_str()
+        .map(String::from)
+        .ok_or_else(|| internal("the kernel answered a transaction without an id"))
+}
+
+/// Opens a transaction of the module's own, as the handle's account.
+fn tx_begin(host: &dyn Host) -> Result<String, TxFailure> {
+    host.begin_transaction(&json!({ "ttl": TX_TTL }))
+        .and_then(|t| tx_id(&t))
+        .map_err(TxFailure::Begin)
+}
+
+/// One order in transaction `tx`. A refused order has aborted the transaction, unless the error is
+/// a temporary conflict; either way it is rolled back here, so that nothing of it stays pending.
+fn tx_order(host: &dyn Host, tx: &str, ops: Vec<Value>) -> Result<(), TxFailure> {
+    match host.order(&json!({ "ops": ops, "transaction": tx })) {
+        Ok(_) => Ok(()),
+        Err(e) => {
+            // an aborted transaction answers `tx.not_open`, which changes nothing
+            let _ = host.rollback_transaction(tx);
+            Err(TxFailure::Write(e))
+        }
+    }
+}
+
+/// Ends transaction `tx`: what it wrote becomes valid at once, or (on a failure, which aborts it)
+/// nothing of it.
+fn tx_end(host: &dyn Host, tx: &str) -> Result<(), TxFailure> {
+    host.end_transaction(tx, &json!({}))
+        .map(|_| ())
+        .map_err(TxFailure::Write)
+}
+
+/// Writes `ops` in a transaction of their own: begin, one order, end.
+fn write_alone(host: &dyn Host, ops: Vec<Value>) -> Result<(), TxFailure> {
+    let tx = tx_begin(host)?;
+    tx_order(host, &tx, ops)?;
+    tx_end(host, &tx)
+}
+
+/// Rolls back the module's transactions of this account left open: by a call that ran out of time
+/// between opening and ending one. The module keeps no transaction open across calls, so every
+/// open one is such a leftover. Answers how many it rolled back.
+fn roll_back_leftovers(host: &dyn Host) -> usize {
+    let Ok(list) = host.transactions(&json!({ "state": "open" })) else {
+        return 0;
+    };
+    list["items"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|t| t["state"] == "open")
+        .filter_map(|t| t["id"].as_str())
+        .filter(|id| host.rollback_transaction(id).is_ok())
+        .count()
+}
+
+// ---------- escalation ----------
+
+/// Why a task is escalated: `overdue` once its due date (or day) lies before `at`, else
+/// `reminder` (the reminder date of a deadline came first).
+fn escalation_reason(task: &Map<String, Value>, at: DateTime<Utc>) -> &'static str {
+    let overdue = time(task.get("due")).is_some_and(|d| d < at)
+        || day(task.get("dueDate")).is_some_and(|d| d < at.date_naive());
+    if overdue { "overdue" } else { "reminder" }
+}
+
+/// The facet `tasks:Escalation` as attached: `targets` are the IDs of `escalateTo` as text, so
+/// that the record holds no target back from being deleted.
+fn escalation_op(id: &str, at: &str, targets: &[String], reason: &str) -> Value {
+    json!({ "op": "attach", "id": id, "type": ESCALATION,
+        "values": { "at": at, "targets": targets, "reason": reason } })
+}
+
+/// The escalation filter `wh` as the kernel takes it: without the facet's term once the kernel
+/// refused it (`plain`).
+fn escalation_filter(wh: &str, plain: bool) -> String {
+    if plain {
+        wh.replace(NOT_ESCALATED, "")
+    } else {
+        wh.to_string()
+    }
+}
+
+/// What `escalate` did with one candidate.
+enum Outcome {
+    /// Escalated already, or no task any more: nothing to do.
+    Nothing,
+    Skipped(&'static str),
+    Escalated,
+}
+
+/// Escalates one task in a transaction of its own: attaches `tasks:Escalation` and adds the targets
+/// of `escalateTo` that are not assignees yet. Read again first, as the module's account; what can
+/// be told before writing is skipped (`escalation_blocker`).
+fn escalate_one(
     host: &dyn Host,
     id: &str,
-    now: &str,
-    limit: usize,
-    first: bool,
-    places: bool,
-) -> Result<Escalation, String> {
+    now: DateTime<Utc>,
+    deadline: bool,
+) -> Result<Outcome, TxFailure> {
     let view = match host.get(id) {
         Ok(v) => v,
-        Err(e) if is_not_found(&e) => return Ok(Escalation::Skip("gone")),
-        Err(e) => return Err(e),
+        Err(e) if is_not_found(&e) => return Ok(Outcome::Skipped("gone")),
+        Err(e) => return Err(TxFailure::Write(e)),
     };
     let Some(task) = part(&view, TASK) else {
-        return Ok(Escalation::Nothing);
+        return Ok(Outcome::Nothing);
     };
-    if text(task, "escalatedAt").is_some() {
-        return Ok(Escalation::Nothing);
+    if part(&view, ESCALATION).is_some() || text(task, "escalatedAt").is_some() {
+        return Ok(Outcome::Nothing);
     }
-    if let Some(reason) = escalation_blocker(host, &view, id)? {
-        return Ok(Escalation::Skip(reason));
+    match escalation_blocker(host, &view, id) {
+        Ok(Some(reason)) => return Ok(Outcome::Skipped(reason)),
+        Ok(None) => {}
+        Err(e) => return Err(TxFailure::Write(e)),
     }
-    let assignees = end_of(host, &view, id, "assignees")?;
-    let mut ops =
-        vec![json!({ "op": "update", "id": id, "types": { TASK: { "escalatedAt": now } } })];
-    let mut cost = 1;
-    let mut subtasks: Option<usize> = None;
-    for target in end_of(host, &view, id, "escalateTo")? {
-        if assignees.contains(&target) {
-            continue;
-        }
+    let read = |end| end_of(host, &view, id, end).map_err(TxFailure::Write);
+    let assignees = read("assignees")?;
+    let targets = read("escalateTo")?;
+    // an overdue task is escalated as such; a deadline may come by its reminder date
+    let reason = if deadline {
+        escalation_reason(task, now)
+    } else {
+        "overdue"
+    };
+    let mut ops = vec![escalation_op(id, &stamp(now), &targets, reason)];
+    for target in targets.iter().filter(|t| !assignees.contains(t)) {
         ops.push(
             json!({ "op": "link", "reference": "tasks:Task.assignees", "from": id, "to": target }),
         );
-        // the link
-        cost += 1;
-        if places {
-            let n = match subtasks {
-                Some(n) => n,
-                None => *subtasks.insert(subtask_count(host, id, limit)?),
-            };
-            // the task's own placement in the target's room, and the subtasks it reaches
-            cost += n;
-            let has_tray = host.get(&target).is_ok_and(|v| part(&v, TRAY).is_some());
-            if !has_tray {
-                cost += TRAY_COST + tray_placements(host, &target, limit.saturating_sub(cost))?;
-            }
-        }
-        if cost > limit {
-            // the order is not complete: never write it
-            return Ok(if first {
-                Escalation::Skip("oversized")
-            } else {
-                Escalation::TooCostly
-            });
-        }
     }
-    Ok(Escalation::Write { ops, cost })
+    write_alone(host, ops)?;
+    Ok(Outcome::Escalated)
 }
 
-/// Schedule `escalate` (hourly, as the module's account `tasks:system`): marks the tasks found by
-/// `ESCALATE_DEADLINES` and `ESCALATE_TASKS` with `escalatedAt` and adds the targets of `escalateTo`
-/// to `assignees`. Each task is escalated once; emptying `escalatedAt` arms it again.
+/// Schedule `escalate` (hourly, as the module's account `tasks:system`): escalates overdue tasks and
+/// deadlines against us whose reminder date has come (`ESCALATE_TASKS`, `ESCALATE_DEADLINES`):
+/// attaches `tasks:Escalation` (when, to whom, why) and adds the targets of `escalateTo` to
+/// `assignees`. Each task is escalated once; detaching `tasks:Escalation` arms it again. A
+/// deadline for us, a closed and a frozen task are never escalated.
 ///
-/// A run writes tasks up to a cost of `CHUNK_COST` (see `plan_escalation`) and looks at no more than
-/// `ESCALATE_SCAN_LIMIT` candidates; the rest follows in the next runs (`truncated` when the scan
-/// limit stopped it). A task that alone costs more than the budget is escalated only as the single
-/// write of a run, one above `OVERSIZED` not at all (`oversized`).
+/// Every task is escalated in a transaction of its own, so a task the kernel refuses (a lock, a
+/// right, a rule) stays as it is and the others go on; it is named in `failed` and found again by
+/// the next run. What can be told before writing is skipped: a task gone since the query, a frozen
+/// one and one the module's account may not write. The run begins no task after
+/// `ESCALATE_UNTIL_MS` (`stopped: "deadline"`); the rest follows in the next run, which finds it by
+/// the same condition. A run whose transactions cannot be opened stops with that error id in
+/// `stopped`.
 ///
-/// The run is one order, so a single refusal undoes all of it. What can be told beforehand is
-/// skipped instead: a task gone since the query, a frozen one and one the identity may not write.
-/// Any other error ends the run with `params.task` added; nothing is escalated then and the next
-/// run tries again. Answers `{escalated: [id, …], skipped: [{id, reason}, …], truncated}` with
-/// `reason` one of `gone`, `frozen`, `not_writable`, `oversized`.
+/// Before it escalates, the run rolls back transactions an earlier run left open (`leftovers`) and
+/// turns tasks an earlier version escalated into the new form (`migrate_escalations`, `migration`).
+///
+/// Answers `{escalated: [id, …], skipped: [{id, reason}, …], failed: [{id, error}, …], stopped}`
+/// with `reason` one of `gone`, `frozen`, `not_writable`; `migration` and `leftovers` only when
+/// there was something to report.
 pub fn escalate(host: &dyn Host) -> Result<Value, String> {
-    escalate_with(host, PLACES_IN_TRAYS)
-}
-
-/// `escalate` with the cost model chosen: `places` counts the placements in trays (see
-/// `PLACES_IN_TRAYS`).
-pub fn escalate_with(host: &dyn Host, places: bool) -> Result<Value, String> {
-    let now = stamp(host.now());
+    let leftovers = roll_back_leftovers(host);
+    let migration = migrate_escalations(host);
+    let now = host.now();
     let mut done: Vec<String> = vec![];
     let mut skipped = vec![];
+    let mut failed = vec![];
     let mut seen: Vec<String> = vec![];
-    let mut spent = 0;
-    let mut truncated = false;
-    'scan: for (t, wh, skip_deadlines) in [
-        (DEADLINE, ESCALATE_DEADLINES, false),
-        (TASK, ESCALATE_TASKS, true),
+    let mut stopped = migration.stopped.clone();
+    let mut plain = false;
+    'scan: for (t, wh, deadline) in [
+        (DEADLINE, ESCALATE_DEADLINES, true),
+        (TASK, ESCALATE_TASKS, false),
     ] {
         let mut after = Value::Null;
-        loop {
-            let page = host.query(t, &json!({ "where": wh, "after": after, "limit": 100 }))?;
+        while stopped.is_none() {
+            let filter = |plain| json!({ "where": escalation_filter(wh, plain), "after": after, "limit": 100 });
+            let page = match host.query(t, &filter(plain)) {
+                Ok(p) => p,
+                Err(e) if !plain && is_filter_refusal(&e) => {
+                    plain = true;
+                    host.query(t, &filter(true))?
+                }
+                Err(e) => return Err(e),
+            };
             for item in page["items"].as_array().into_iter().flatten() {
-                if skip_deadlines && part(item, DEADLINE).is_some() {
+                if !deadline && part(item, DEADLINE).is_some() {
+                    continue;
+                }
+                if part(item, ESCALATION).is_some() {
                     continue;
                 }
                 let Some(id) = item["id"]
@@ -2401,36 +2519,24 @@ pub fn escalate_with(host: &dyn Host, places: bool) -> Result<Value, String> {
                 else {
                     continue;
                 };
-                if seen.len() >= ESCALATE_SCAN_LIMIT {
-                    truncated = true;
+                if host.elapsed_ms() >= ESCALATE_UNTIL_MS {
+                    stopped = Some("deadline".into());
                     break 'scan;
                 }
                 seen.push(id.to_string());
-                let first = done.is_empty();
-                let limit = if first { OVERSIZED } else { CHUNK_COST - spent };
-                let (ops, cost) = match plan_escalation(host, id, &now, limit, first, places)
-                    .map_err(|e| with_param(e, "task", id))?
-                {
-                    Escalation::Nothing => continue,
-                    Escalation::Skip(reason) => {
-                        skipped.push(json!({ "id": id, "reason": reason }));
-                        continue;
+                match escalate_one(host, id, now, deadline) {
+                    Ok(Outcome::Nothing) => {}
+                    Ok(Outcome::Skipped(reason)) => {
+                        skipped.push(json!({ "id": id, "reason": reason }))
                     }
-                    // the budget is used up; this task comes first in a later run
-                    Escalation::TooCostly => break 'scan,
-                    Escalation::Write { ops, cost } => (ops, cost),
-                };
-                let alone = cost > CHUNK_COST;
-                if spent + cost > CHUNK_COST && !(alone && done.is_empty()) {
-                    // the budget is used up; this task comes first in a later run
-                    break 'scan;
-                }
-                host.order(&Value::Array(ops))
-                    .map_err(|e| with_param(e, "task", id))?;
-                done.push(id.to_string());
-                spent += cost;
-                if alone {
-                    break 'scan;
+                    Ok(Outcome::Escalated) => done.push(id.to_string()),
+                    Err(TxFailure::Write(e)) => {
+                        failed.push(json!({ "id": id, "error": error_id_of(e) }))
+                    }
+                    Err(TxFailure::Begin(e)) => {
+                        stopped = Some(error_id(&e).unwrap_or(e));
+                        break 'scan;
+                    }
                 }
             }
             after = page["next"].clone();
@@ -2439,7 +2545,213 @@ pub fn escalate_with(host: &dyn Host, places: bool) -> Result<Value, String> {
             }
         }
     }
-    Ok(json!({ "escalated": done, "skipped": skipped, "truncated": truncated }))
+    let mut out =
+        json!({ "escalated": done, "skipped": skipped, "failed": failed, "stopped": stopped });
+    if !migration.is_empty() {
+        out["migration"] = migration.answer();
+    }
+    if leftovers > 0 {
+        out["leftovers"] = json!(leftovers);
+    }
+    Ok(out)
+}
+
+// ---------- the migration of escalatedAt ----------
+
+/// What `migrate_escalations` did in one run.
+#[derive(Default)]
+struct Migration {
+    migrated: usize,
+    sections: usize,
+    skipped: Vec<Value>,
+    failed: Vec<Value>,
+    /// Set when no transaction could be opened: the run stops altogether.
+    stopped: Option<String>,
+}
+
+impl Migration {
+    fn is_empty(&self) -> bool {
+        self.migrated == 0
+            && self.skipped.is_empty()
+            && self.failed.is_empty()
+            && self.stopped.is_none()
+    }
+
+    fn answer(&self) -> Value {
+        json!({ "migrated": self.migrated, "sections": self.sections,
+            "skipped": self.skipped, "failed": self.failed })
+    }
+
+    fn stop(&mut self, e: String) {
+        self.stopped = Some(error_id(&e).unwrap_or(e));
+    }
+}
+
+/// The operations that turn one task of an earlier version into the new form: `tasks:Escalation`
+/// with `at = escalatedAt`, `targets` its `escalateTo` and `reason` by its due date, then
+/// `escalatedAt` cleared. A task that carries the facet already only gets `escalatedAt` cleared.
+/// `None` when the task is not to be migrated (frozen, or without `escalatedAt`).
+fn migration_ops(host: &dyn Host, item: &Value, id: &str) -> Result<Option<Vec<Value>>, String> {
+    let Some(task) = part(item, TASK) else {
+        return Ok(None);
+    };
+    let Some(at) = time(task.get("escalatedAt")) else {
+        return Ok(None);
+    };
+    if is_frozen(item) {
+        return Ok(None);
+    }
+    let clear = json!({ "op": "update", "id": id, "types": { TASK: { "escalatedAt": null } } });
+    if part(item, ESCALATION).is_some() {
+        return Ok(Some(vec![clear]));
+    }
+    let targets = end_of(host, item, id, "escalateTo")?;
+    let attach = escalation_op(id, &stamp(at), &targets, escalation_reason(task, at));
+    Ok(Some(vec![attach, clear]))
+}
+
+/// One task of the migration, ready to be written, or why it is left as it is.
+enum Step {
+    Write(String, Vec<Value>),
+    Skip(String, &'static str),
+}
+
+/// The next tasks to migrate after `after`, at most `limit`, with their operations. Tasks the
+/// module's account may not write are skipped (and named), not written: they would fail the order.
+fn next_steps(host: &dyn Host, after: &Value, limit: usize) -> Result<(Vec<Step>, Value), String> {
+    let page = host.query(
+        TASK,
+        &json!({ "where": LEGACY_ESCALATED, "after": after, "limit": limit, "references": true }),
+    )?;
+    let mut steps = vec![];
+    for item in page["items"].as_array().into_iter().flatten() {
+        let Some(id) = item["id"].as_str() else {
+            continue;
+        };
+        let Some(ops) = migration_ops(host, item, id)? else {
+            continue;
+        };
+        match host.may(id, &format!("write@{TASK}")) {
+            Ok(true) => steps.push(Step::Write(id.to_string(), ops)),
+            Ok(false) => steps.push(Step::Skip(id.to_string(), "not_writable")),
+            Err(e) if is_not_found(&e) => steps.push(Step::Skip(id.to_string(), "gone")),
+            Err(e) => return Err(e),
+        }
+    }
+    let next = page["next"].clone();
+    Ok((steps, next))
+}
+
+/// Turns tasks an earlier version escalated (`escalatedAt`, not frozen) into the new form
+/// (`migration_ops`), in sections: each section is one transaction of up to `MIGRATE_SECTION`
+/// tasks, written in orders of `MIGRATE_BATCH`, and complete or not at all. A section takes no
+/// further order once the call has run `MIGRATE_UNTIL_MS`; then it ends, and the rest follows in
+/// the next run, found by the same condition (a converted task no longer has `escalatedAt`).
+///
+/// A section the kernel refuses is rolled back and stays in the old form; its tasks are then tried
+/// one per transaction (until `ESCALATE_UNTIL_MS`), so that one task the kernel refuses holds back
+/// no other. Such a task is named in `failed` and tried again by the next run; until then it counts
+/// as escalated by its `escalatedAt`, as a frozen task does for good. A task the module's account
+/// may not write is named in `skipped`.
+///
+/// It runs in the hourly schedule, not in the module's `upgrade` hook: while the hooks of an
+/// upgrade run, the kernel refuses orders of the module's transactions that would run the
+/// module's own hooks (`module.upgrade_pending`), and every write of a task does.
+fn migrate_escalations(host: &dyn Host) -> Migration {
+    let mut m = Migration::default();
+    let mut after = Value::Null;
+    while host.elapsed_ms() < MIGRATE_UNTIL_MS {
+        // opened with the first order: a run with nothing to migrate opens none
+        let mut tx: Option<String> = None;
+        let mut section: Vec<(String, Vec<Value>)> = vec![];
+        let mut refused = None;
+        let mut exhausted = false;
+        while section.len() < MIGRATE_SECTION && host.elapsed_ms() < MIGRATE_UNTIL_MS {
+            let limit = MIGRATE_BATCH.min(MIGRATE_SECTION - section.len());
+            let (steps, next) = match next_steps(host, &after, limit) {
+                Ok(x) => x,
+                Err(e) => {
+                    refused = Some(e);
+                    break;
+                }
+            };
+            let mut batch = vec![];
+            for step in steps {
+                match step {
+                    Step::Write(id, ops) => {
+                        batch.extend(ops.iter().cloned());
+                        section.push((id, ops));
+                    }
+                    Step::Skip(id, reason) => {
+                        m.skipped.push(json!({ "id": id, "reason": reason }));
+                    }
+                }
+            }
+            // the tasks of the section stay in the query until its end: go on after the page
+            if next.is_null() {
+                exhausted = true;
+            } else {
+                after = next;
+            }
+            if !batch.is_empty() {
+                let id = match &tx {
+                    Some(id) => id.clone(),
+                    None => match tx_begin(host) {
+                        Ok(id) => tx.insert(id).clone(),
+                        Err(TxFailure::Begin(e) | TxFailure::Write(e)) => {
+                            m.stop(e);
+                            return m;
+                        }
+                    },
+                };
+                if let Err(TxFailure::Write(e) | TxFailure::Begin(e)) = tx_order(host, &id, batch) {
+                    refused = Some(e);
+                    break;
+                }
+            }
+            if exhausted {
+                break;
+            }
+        }
+        let Some(tx) = tx else {
+            if let Some(e) = refused {
+                m.failed.push(json!({ "error": error_id_of(e) }));
+            }
+            return m;
+        };
+        m.sections += 1;
+        let outcome = match refused {
+            Some(e) => Err(e),
+            None => tx_end(host, &tx).map_err(|(TxFailure::Write(e) | TxFailure::Begin(e))| e),
+        };
+        if outcome.is_ok() {
+            m.migrated += section.len();
+        } else {
+            // an aborted transaction answers `tx.not_open`, which changes nothing
+            let _ = host.rollback_transaction(&tx);
+            // the section stays in the old form: its tasks one per transaction, so that the one
+            // the kernel refuses holds back no other
+            for (id, ops) in section {
+                if host.elapsed_ms() >= ESCALATE_UNTIL_MS {
+                    return m;
+                }
+                match write_alone(host, ops) {
+                    Ok(()) => m.migrated += 1,
+                    Err(TxFailure::Write(e)) => {
+                        m.failed.push(json!({ "id": id, "error": error_id_of(e) }))
+                    }
+                    Err(TxFailure::Begin(e)) => {
+                        m.stop(e);
+                        return m;
+                    }
+                }
+            }
+        }
+        if exhausted {
+            return m;
+        }
+    }
+    m
 }
 
 /// The type parts of the next occurrence: `subject` and `description` (not the rule, which stays on
@@ -2586,6 +2898,21 @@ impl Host for Counted<'_> {
     fn room_children(&self, room: &str, limit: u32, cursor: &str) -> Result<Value, String> {
         self.read();
         self.inner.room_children(room, limit, cursor)
+    }
+    fn begin_transaction(&self, request: &Value) -> Result<Value, String> {
+        self.inner.begin_transaction(request)
+    }
+    fn end_transaction(&self, id: &str, request: &Value) -> Result<Value, String> {
+        self.inner.end_transaction(id, request)
+    }
+    fn rollback_transaction(&self, id: &str) -> Result<Value, String> {
+        self.inner.rollback_transaction(id)
+    }
+    fn transactions(&self, request: &Value) -> Result<Value, String> {
+        self.inner.transactions(request)
+    }
+    fn elapsed_ms(&self) -> u64 {
+        self.inner.elapsed_ms()
     }
 }
 
@@ -3338,7 +3665,10 @@ pub fn mark_open_tasks(host: &dyn Host, params: &Value) -> Result<Value, String>
 /// Whether the kernel refused a query for its filter (a syntax or a path it does not take).
 fn is_filter_refusal(e: &str) -> bool {
     error_id(e).is_some_and(|id| {
-        id.starts_with("query.") || id == "path.bad_filter" || id == "filter.invalid"
+        id.starts_with("query.")
+            || id == "path.bad_filter"
+            || id == "path.ambiguous"
+            || id == "filter.invalid"
     })
 }
 

@@ -60,7 +60,11 @@ export class Task {
   /** When the next occurrence was created after this one, or the series ended with it. */
   @indexed advancedAt?: DateTime;
   concerns!: Ref<AnyObject, "relatedTasks">[];
-  /** When the task was escalated; empty means not escalated. Emptying it arms the escalation again. */
+  /**
+   * When an earlier version escalated the task. This version records an escalation as
+   * `tasks:Escalation` and writes this attribute no more: the schedule turns the value of a task
+   * into the facet and clears it; a frozen task keeps it for good. Either form counts as escalated.
+   */
   @indexed escalatedAt?: DateTime;
   /** Who is added to the assignees when the task is escalated. */
   escalateTo!: Ref<Carrier, "escalationTasks">[];
@@ -91,6 +95,23 @@ export class Deadline {
  */
 @ns("tasks") @requires(Task) @noFreeze @movesWithHost
 export class Open {}
+
+/**
+ * The escalation of a task: when the module escalated it, to whom and why. The module's account
+ * attaches it when it escalates the task and adds the targets to the assignees; detaching it arms
+ * the escalation again, and it goes with `tasks:Task`. `targets` names the escalation targets by
+ * their IDs as text, not as references, so a record of an escalation never holds a person or a
+ * group back from being deleted.
+ */
+@ns("tasks") @requires(Task) @movesWithHost
+export class Escalation {
+  /** When the task was escalated. */
+  @indexed at!: DateTime;
+  /** The IDs of the targets (`escalateTo`) at that time. */
+  targets?: string[];
+  /** `overdue`: the task was past its due date; `reminder`: the reminder date of a deadline came. */
+  reason!: Enum<"overdue" | "reminder">;
+}
 
 /**
  * The trays of a rights holder (an account or a group): two rooms the module keeps for it.

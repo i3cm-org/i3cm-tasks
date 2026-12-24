@@ -2,7 +2,8 @@ import { aspect } from "@i3cm/lib";
 
 const taskNode = {
   attributes: { subject: "subject", status: "status", due: "due", dueDate: "dueDate", deferredTo: "deferredTo",
-    followUpAt: "followUpAt", plannedAt: "plannedAt", waitingFor: "waitingFor", escalatedAt: "escalatedAt", role: "role",
+    followUpAt: "followUpAt", plannedAt: "plannedAt", waitingFor: "waitingFor", escalatedAt: "escalatedAt", escalationAt: "at",
+    escalationReason: "reason", role: "role",
     subtaskCount: "subtasks.count()" },
   subNodes: { subtasks: { path: "subtasks", folder: true, dropType: "tasks:Task" } },
   tabs: {
@@ -39,7 +40,7 @@ export const overdue = aspect("overdue", {
 
 const deadlineNode = {
   attributes: { subject: "subject", due: "due", dueDate: "dueDate", direction: "direction", reminderAt: "reminderAt",
-    status: "status", basis: "basis", escalatedAt: "escalatedAt" },
+    status: "status", basis: "basis", escalatedAt: "escalatedAt", escalationAt: "at", escalationReason: "reason" },
   tabs: { assignees: { path: "assignees" }, concerns: { path: "concerns" }, escalateTo: { path: "escalateTo" } },
 };
 
@@ -86,9 +87,10 @@ export const projects = aspect("projects", {
   nodes: { "tasks:Task": taskNode },
 });
 
-/** Escalated: open tasks that were escalated, by day of escalation. */
+/** Escalated: open tasks that were escalated, by due day. Both forms count: `tasks:Escalation`, and
+ *  `escalatedAt` of an earlier version on a task not yet turned into the new form. */
 export const escalated = aspect("escalated", {
-  entry: { type: "tasks:Task", groupBy: ["escalatedAt.toString().substring(0, 10)"], where: "escalatedAt.exists() and status != 'done' and status != 'cancelled'" },
+  entry: { type: "tasks:Task", groupBy: ["due.toString().substring(0, 10)"], where: "(escalatedAt.exists() or at.exists()) and status != 'done' and status != 'cancelled'" },
   nodes: { "tasks:Task": taskNode },
 });
 

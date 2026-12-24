@@ -189,3 +189,30 @@ test("the marker tasks:Open is a facet that holds its object open and moves with
 test("the module needs kernel 0.13.0", () => {
   assert.match(stripComments(moduleTs), /minKernel:\s*"0\.13\.0"/);
 });
+
+test("tasks:Escalation records an escalation without references and goes with its task", () => {
+  const types = stripComments(readFileSync(root + "i3cm/types/tasks.ts", "utf8"));
+  const m = types.match(/@ns\("tasks"\)\s*@requires\(Task\)\s*@movesWithHost\s*export class Escalation \{([^}]*)\}/);
+  assert.ok(m, "tasks:Escalation is a facet of tasks:Task that moves with it");
+  assert.match(m[1], /\bat!: DateTime;/);
+  assert.match(m[1], /\btargets\?: string\[\];/);
+  assert.match(m[1], /\breason!: Enum<"overdue" \| "reminder">;/);
+  // the targets are text: a record of an escalation holds nobody back from being deleted
+  assert.doesNotMatch(m[1], /Ref</);
+  assert.doesNotMatch(types, /@noFreeze\s*(@\w+\s*)*export class Escalation/);
+  // only the module's account attaches it; workers delete it with the task, readers read it
+  const profiles = block(moduleTs, "profiles");
+  const rights = (name) => profiles.match(new RegExp(`name:\\s*"${name}"[\\s\\S]*?\\] \\},`))[0];
+  const withType = (p) => [...rights(p).matchAll(/\{[^{}]*"tasks:Escalation"[^{}]*\}/g)].map((x) => x[0]).join(" ");
+  assert.match(withType("system"), /"create"/);
+  assert.match(withType("reader"), /"read"/);
+  assert.doesNotMatch(withType("worker"), /"create"/);
+  assert.match(withType("worker"), /"delete"/);
+});
+
+test("the view of escalated tasks reads both forms", () => {
+  const aspects = stripComments(readFileSync(root + "i3cm/aspects/tasks.ts", "utf8"));
+  const escalated = aspects.match(/export const escalated = aspect\("escalated", \{[\s\S]*?\}\);/);
+  assert.ok(escalated, "the aspect escalated is declared");
+  assert.match(escalated[0], /escalatedAt\.exists\(\) or at\.exists\(\)/);
+});
