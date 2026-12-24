@@ -18,14 +18,20 @@ Needs kernel 0.13.0-alpha.2 or later with explicit transactions for module code 
   the escalation again (before: emptying `escalatedAt`).
 - **Security fix:** whether a task belongs to another module's object no longer depends on what
   the writer may read. An account that could not read the other module's type on the object saw
-  no owner and could clear or change the task's `role` (`role: null` passed). Now a new `before`
-  hook of `onTaskStep` on `update` refuses any write of a role of another module by anyone but that
-  module's carrier (`tasks.role_reserved`), on the state before the step; the checks of the role,
-  of attaching and detaching the task and of subtasks read the object's types also as the
-  module's account, and count a type the writer cannot see as another module's.
+  no owner and could clear or change the task's `role` (`role: null` passed). Now new `before`
+  hooks of `onTaskStep` on `update` and `detach`, on the state before the step, refuse a change
+  of a role of another module (`tasks.role_reserved`) and detaching such a task
+  (`tasks.part_reserved`) by anyone but that module's carrier. The checks of the role, of
+  attaching and detaching the task and of subtasks and parents read the object's types also as
+  the module's account, count a type the writer cannot see as another module's, and count a
+  task with a role of another module as that module's: no subtasks under it, and a series whose
+  parent is such a task gets its next occurrence without it (`parentLeft`). A role or an
+  `escalatedAt` sent back with the value it has passes, so clients may send whole parts. A writer
+  whose account cannot be read as the module's account counts as no carrier.
 - Only the module's account writes the record: an update of `tasks:Escalation` by anyone else is
   refused (`tasks.escalation_reserved`, 422), and so is setting `escalatedAt` to a value
-  (`tasks.escalated_at_reserved`, 422); detaching the record and clearing `escalatedAt` stay open.
+  (`tasks.escalated_at_reserved`, 422; the value it has passes, checked before the update);
+  detaching the record and clearing `escalatedAt` stay open.
 - `escalate` escalates each task in a transaction of its own (begin, one order, end): a task the
   kernel refuses (a lock, a right, a rule) is named in `failed` and stays as it was; the others go
   on, and the run succeeds. The cost budget and the limit of 2,000 candidates are gone: the run
@@ -41,8 +47,8 @@ Needs kernel 0.13.0-alpha.2 or later with explicit transactions for module code 
   escalated by earlier versions (not frozen) into the record, `escalationAt = escalatedAt`,
   `escalationTargets` their `escalateTo`, `escalationReason` `overdue` where the due date lies
   before `escalatedAt` or the task has no deadline, else `reminder`, and clears `escalatedAt`. It
-  works in sections of one transaction each (up to 300 tasks, orders of 25, no order after 6 s of
-  the call); a section the kernel refuses stays in the old form (`discarded`) and its tasks are
+  works in sections of one transaction each (up to 300 tasks, orders of 25, written for half of the
+  time left until 9 s of the call, the other half for its end); a section the kernel refuses stays in the old form (`discarded`) and its tasks are
   tried one by one for at most 1 s, so one refused task holds back no other. Frozen tasks keep
   `escalatedAt` for good; an `escalatedAt` that is no time is skipped (`unreadable`).
 - German labels: `plannedAt` reads "Geplant für" instead of "Termin" in every view.
@@ -54,9 +60,9 @@ Needs kernel 0.13.0-alpha.2 or later with explicit transactions for module code 
   the object's own rooms and under its whole would succeed.
 - **Upgrade notes:**
   - Kernel: 0.13.0-alpha.2 or later; on 0.13.0-alpha.1 every run of `escalate` fails.
-  - Hooks: `onTaskStep` also runs in phase `before` on `update` of `tasks:Task`; it only reads.
-    Writing `role` of another module's task now needs that module's carrier even where the writer
-    does not see the module's type.
+  - Hooks: `onTaskStep` also runs in phase `before` on `update` and `detach` of `tasks:Task`; it
+    only reads. Changing `role` of another module's task, or detaching it, now needs that module's
+    carrier even where the writer does not see the module's type.
   - Profiles: `tasks:reader` reads `tasks:Escalation`; `tasks:worker` writes and deletes it (the
     kernel asks `delete` on every type of an object it deletes, and `may(id, "write")` asks write
     on every type, as `setParent` and `adoptSeries` do; detaching the record arms the escalation

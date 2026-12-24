@@ -433,9 +433,9 @@ fn create_next(host: &dyn Host, s: &Series) -> Result<Value, String> {
         if *reference == "tasks:Task.parent" {
             let mut kept = vec![];
             for p in targets.drain(..) {
-                let foreign = host
-                    .get(&p)
-                    .is_ok_and(|v| part(&v, TASK).is_some() && foreign_type(&v).is_some());
+                let foreign = host.get(&p).is_ok_and(|v| {
+                    part(&v, TASK).is_some() && foreign_mark(host, &p, &v).is_some()
+                });
                 if foreign {
                     left.push(p);
                     continue;
@@ -1156,7 +1156,14 @@ pub fn on_task_step(host: &dyn Host, params: &Value) -> Result<Value, String> {
         return Ok(json!({ "changed": false }));
     };
     if params["phase"] == "before" {
-        check_role_before(host, params, id)?;
+        match params["on"].as_str() {
+            Some("update") => {
+                check_role_before(host, params, id)?;
+                check_escalated_at_before(host, params, id)?;
+            }
+            Some("detach") if params["typeName"] == TASK => check_detach_before(host, id)?,
+            _ => {}
+        }
         return Ok(unchanged(id));
     }
     match params["on"].as_str() {
@@ -1192,11 +1199,12 @@ pub fn on_task_step(host: &dyn Host, params: &Value) -> Result<Value, String> {
         check_part_writer(host, &view, id)?;
     }
     let role = text(task, "role");
-    if writes(params, "role") {
+    // an update is checked before it, against the role it had (`check_role_before`)
+    if writes(params, "role") && kind != "update" {
         if let Some(role) = role {
             check_role_module(&carried_view(host, id, &view), id, role, true)?;
         }
-        check_role_writer(host, &view, id, role)?;
+        check_role_writer(host, &view, id, None, role)?;
     }
     // an attached task ends by detaching it, when its cause is gone, not by closing it
     if role.is_some() && writes(params, "status") && is_closed(task) {
@@ -1251,16 +1259,19 @@ fn is_module_account(host: &dyn Host) -> bool {
 /// The record of an escalation is the module's: only its account writes `tasks:Escalation`
 /// (`tasks.escalation_reserved`; detaching it, which arms the escalation again, stays open to
 /// whoever may), and nobody sets `escalatedAt` of an earlier version any more
-/// (`tasks.escalated_at_reserved`; clearing it, which arms the escalation again, stays open).
+/// (`tasks.escalated_at_reserved`; clearing it, which arms the escalation again, stays open). An
+/// update is checked for `escalatedAt` before it (`check_escalated_at_before`), which lets the
+/// value it has pass; a create or an attach here.
 fn check_escalation_writer(
     host: &dyn Host,
     params: &Value,
     id: &str,
     kind: &str,
 ) -> Result<(), String> {
-    let sets_escalated_at = written(params)
-        .and_then(|w| w.get("escalatedAt"))
-        .is_some_and(|v| !v.is_null());
+    let sets_escalated_at = kind != "update"
+        && written(params)
+            .and_then(|w| w.get("escalatedAt"))
+            .is_some_and(|v| !v.is_null());
     let writes_record = kind == "update" && params["op"]["types"].get(ESCALATION).is_some();
     if !(sets_escalated_at || writes_record) || is_module_account(host) {
         return Ok(());
@@ -1274,13 +1285,36 @@ fn check_escalation_writer(
             json!({ "id": id }),
         ));
     }
-    Err(error_with(
+    Err(escalated_at_reserved(id))
+}
+
+fn escalated_at_reserved(id: &str) -> String {
+    error_with(
         "tasks.escalated_at_reserved",
         422,
         "escalatedAt is no longer set; the module records an escalation in tasks:Escalation",
         "Leave escalatedAt out, or clear it (null) to escalate the task again.",
         json!({ "id": id }),
-    ))
+    )
+}
+
+/// Phase `before` of an update: `escalatedAt` set to a value other than the one it has is refused
+/// to anyone but the module's account; a client that sends the whole part back passes.
+fn check_escalated_at_before(host: &dyn Host, params: &Value, id: &str) -> Result<(), String> {
+    let Some(new) = written(params)
+        .and_then(|w| w.get("escalatedAt"))
+        .filter(|v| !v.is_null())
+    else {
+        return Ok(());
+    };
+    let old = host
+        .get(id)
+        .ok()
+        .and_then(|v| part(&v, TASK).and_then(|t| t.get("escalatedAt").cloned()));
+    if old.as_ref() == Some(new) || is_module_account(host) {
+        return Ok(());
+    }
+    Err(escalated_at_reserved(id))
 }
 
 /// `tasks:Task` was detached: the module's facets that need it go with it (the marker
@@ -1474,7 +1508,7 @@ fn check_not_under_parent(host: &dyn Host, view: &Value, id: &str) -> Result<(),
     let Some(parent) = first_end(view, "parent") else {
         return Ok(());
     };
-    if let Some(foreign) = foreign_type(&carried_view(host, id, view)) {
+    if let Some(foreign) = foreign_mark(host, id, view) {
         return Err(error_with(
             "tasks.part_not_allowed",
             422,
@@ -1484,6 +1518,22 @@ fn check_not_under_parent(host: &dyn Host, view: &Value, id: &str) -> Result<(),
         ));
     }
     Ok(())
+}
+
+/// Whether the object is another module's, and by what: a type of another module (as the identity
+/// or the module's account reads it), else the role of the task when it is another module's
+/// (`<ns>:` and the role), else `null` for a type the identity cannot see (`has_hidden_type`).
+fn foreign_mark(host: &dyn Host, id: &str, view: &Value) -> Option<Value> {
+    if let Some(t) = foreign_type(&carried_view(host, id, view)) {
+        return Some(json!(t));
+    }
+    if let Some(role) = part(view, TASK)
+        .and_then(|t| text(t, "role"))
+        .filter(|r| role_namespace(r).is_some_and(|ns| ns != "tasks"))
+    {
+        return Some(json!(role));
+    }
+    has_hidden_type(host, id, view).then_some(Value::Null)
 }
 
 /// A task at an object that carries another module's type takes no subtasks, with or without a
@@ -1498,7 +1548,7 @@ fn check_takes_subtasks(
     if part(view, TASK).is_none() {
         return Ok(());
     }
-    if let Some(foreign) = foreign_type(&carried_view(host, id, view)) {
+    if let Some(foreign) = foreign_mark(host, id, view) {
         return Err(error_with(
             "tasks.subtask_not_allowed",
             422,
@@ -1783,16 +1833,25 @@ fn check_role_module(view: &Value, id: &str, role: &str, written: bool) -> Resul
 
 /// The role of another module's object is that module's to set: only its carrier writes `role`
 /// (also `null`), and a set role must be of the carrier's own module. Whoever holds the role may
-/// work on the task (status, notes) but not hand it on by changing the role.
+/// work on the task (status, notes) but not hand it on by changing the role. `old` is the role
+/// before the step, when known: a role of another module makes the object that module's, and only
+/// its carrier changes it. A writer whose account cannot be read as the module's account counts as
+/// no carrier.
 fn check_role_writer(
     host: &dyn Host,
     view: &Value,
     id: &str,
+    old: Option<&str>,
     role: Option<&str>,
 ) -> Result<(), String> {
     let carried = carried_view(host, id, view);
-    let owners: Vec<&str> = foreign_namespaces(&carried);
+    let mut owners: Vec<&str> = foreign_namespaces(&carried);
     let writer = carrier_module(host).filter(|w| w != "tasks");
+    let old_ns = old.and_then(role_namespace).filter(|ns| *ns != "tasks");
+    if let Some(ns) = old_ns {
+        // the role's module, and no other, hands its task on
+        owners = vec![ns];
+    }
     let allowed = if !owners.is_empty() {
         match (writer.as_deref(), role) {
             (Some(w), Some(r)) => role_namespace(r) == Some(w) && owners.contains(&w),
@@ -1882,13 +1941,41 @@ fn carried_view(host: &dyn Host, id: &str, view: &Value) -> Value {
     out
 }
 
-/// Phase `before` of an update that writes `role`, on the state before the step: a role of another
-/// module may be changed or cleared only by that module's carrier (`tasks.role_reserved`), also
-/// where neither the identity nor the module's account sees that module's type on the object.
+/// Phase `before` of an update that writes `role`, on the state before the step: the role
+/// written is checked against the role the task has (`check_role_writer` with `old`), so a role
+/// of another module is changed or cleared only by that module's carrier (`tasks.role_reserved`),
+/// also where neither the identity nor the module's account sees that module's type on the object.
+/// Writing the value the role has changes nothing and passes.
 fn check_role_before(host: &dyn Host, params: &Value, id: &str) -> Result<(), String> {
     if !writes(params, "role") {
         return Ok(());
     }
+    let Ok(view) = host.get(id) else {
+        return Ok(());
+    };
+    let Some(task) = part(&view, TASK) else {
+        return Ok(());
+    };
+    let old = text(task, "role");
+    let new = written(params)
+        .and_then(|w| w.get("role"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|r| !r.is_empty());
+    if new == old {
+        return Ok(());
+    }
+    check_role_writer(host, &view, id, old, new)?;
+    if let Some(new) = new {
+        check_role_module(&carried_view(host, id, &view), id, new, true)?;
+    }
+    Ok(())
+}
+
+/// Phase `before` of detaching `tasks:Task`: a task with a role of another module is detached only
+/// by that module's carrier (`tasks.part_reserved`), whatever types of the object the identity
+/// may read.
+fn check_detach_before(host: &dyn Host, id: &str) -> Result<(), String> {
     let Ok(view) = host.get(id) else {
         return Ok(());
     };
@@ -1903,11 +1990,11 @@ fn check_role_before(host: &dyn Host, params: &Value, id: &str) -> Result<(), St
         return Ok(());
     }
     Err(error_with(
-        "tasks.role_reserved",
+        "tasks.part_reserved",
         422,
-        "the role of another module's object is set only by that module",
-        "Work on the task (status, notes) and leave the role to the module; it hands the task on.",
-        json!({ "id": id }),
+        "the task of another module's object is attached and detached only by that module",
+        "Create a task of your own and refer to the object with concerns.",
+        json!({ "id": id, "modules": [ns] }),
     ))
 }
 
@@ -2296,10 +2383,11 @@ pub const LEGACY_ESCALATED: &str = "escalatedAt.exists() and _frozen = false";
 /// order, end), measured at well under a second. Escalation comes first; the migration has the
 /// rest of the call.
 pub const ESCALATE_UNTIL_MS: u64 = 4_000;
-/// Milliseconds into a call after which the migration writes no further order into its section
-/// and ends it. The end checks every task of the section (`checkTasks`), work of about the size
-/// of writing them, so it fits in the rest of the call.
-pub const MIGRATE_UNTIL_MS: u64 = 6_000;
+/// Milliseconds into a call by which the migration should be done, its ends included. It writes
+/// orders into its sections for half of the time left when it begins (`migrate_until`): the end
+/// of a section checks every task in it (`checkTasks`), work of about the size of writing them,
+/// so the other half is left for it.
+pub const MIGRATE_DONE_MS: u64 = 9_000;
 /// Milliseconds the migration gives the tasks of a refused section, one per transaction, before it
 /// leaves the rest to the next run; never past `CALL_UNTIL_MS`.
 pub const MIGRATE_ALONE_MS: u64 = 1_000;
@@ -2830,10 +2918,16 @@ fn next_steps(host: &dyn Host, after: &Value, limit: usize) -> Result<(Vec<Step>
     Ok((steps, next))
 }
 
+/// Until when the migration writes orders, when it begins `start` ms into the call: half of what is
+/// left until `MIGRATE_DONE_MS`, so that the ends of its sections have the other half.
+pub fn migrate_until(start: u64) -> u64 {
+    start + MIGRATE_DONE_MS.saturating_sub(start) / 2
+}
+
 /// Turns tasks an earlier version escalated (`escalatedAt`, not frozen) into the new form
 /// (`migration_step`), in sections: each section is one transaction of up to `MIGRATE_SECTION`
 /// tasks, written in orders of `MIGRATE_BATCH`, and complete or not at all. A section takes no
-/// further order once the call has run `MIGRATE_UNTIL_MS`; then it ends, and the rest follows in
+/// further order once the call has run `migrate_until` of its start; then it ends, and the rest follows in
 /// the next run, found by the same condition (a converted task no longer has `escalatedAt`).
 ///
 /// A section the kernel refuses is rolled back (`discarded`) and stays in the old form; its tasks
@@ -2849,13 +2943,14 @@ fn next_steps(host: &dyn Host, after: &Value, limit: usize) -> Result<(Vec<Step>
 fn migrate_escalations(host: &dyn Host) -> Migration {
     let mut m = Migration::default();
     let mut after = Value::Null;
-    while host.elapsed_ms() < MIGRATE_UNTIL_MS {
+    let until = migrate_until(host.elapsed_ms());
+    while host.elapsed_ms() < until {
         // opened with the first order: a run with nothing to migrate opens none
         let mut tx: Option<String> = None;
         let mut section: Vec<(String, Vec<Value>)> = vec![];
         let mut refused = None;
         let mut exhausted = false;
-        while section.len() < MIGRATE_SECTION && host.elapsed_ms() < MIGRATE_UNTIL_MS {
+        while section.len() < MIGRATE_SECTION && host.elapsed_ms() < until {
             let limit = MIGRATE_BATCH.min(MIGRATE_SECTION - section.len());
             let (steps, next) = match next_steps(host, &after, limit) {
                 Ok(x) => x,
@@ -2922,9 +3017,9 @@ fn migrate_escalations(host: &dyn Host) -> Migration {
             let _ = host.rollback_transaction(&tx);
             // the section stays in the old form: its tasks one per transaction, so that the one
             // the kernel refuses holds back no other
-            let until = (host.elapsed_ms() + MIGRATE_ALONE_MS).min(CALL_UNTIL_MS);
+            let alone = (host.elapsed_ms() + MIGRATE_ALONE_MS).min(CALL_UNTIL_MS);
             for (id, ops) in section {
-                if host.elapsed_ms() >= until {
+                if host.elapsed_ms() >= alone {
                     return m;
                 }
                 match write_alone(host, ops) {

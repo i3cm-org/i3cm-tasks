@@ -11,7 +11,7 @@ code is in the kernel's
 | `adoptSeries` | callers | `adopt_series` |
 | `advance` | the generator of each series, hourly | `advance` |
 | `escalate` | the schedule, hourly, as `tasks:system` | `escalate` |
-| `onTaskStep` | object hook only (`hookOnly`, `impersonates: ["system"]`): `tasks:Task`, phase `after`, on `create`, `update`, `attach`, `detach`, and `link` at the ends `parent` and `subtasks`; phase `before` on `update` (only reads) | `on_task_step` |
+| `onTaskStep` | object hook only (`hookOnly`, `impersonates: ["system"]`): `tasks:Task`, phase `after`, on `create`, `update`, `attach`, `detach`, and `link` at the ends `parent` and `subtasks`; phase `before` on `update` and `detach` (only reads) | `on_task_step` |
 | `checkTasks` | transaction hook only (`hookOnly`): `tasks:Task`, phase `transaction`, on `create`, `update`, `attach`, `detach`, `link` and `part` | `check_tasks` |
 | `onSeriesStart` | filter hook: `@seriesRoot`, `enter` | `on_series_start` |
 | `onSeriesEnd` | filter hook: `@seriesRoot`, `leave` | `on_series_end` |
@@ -55,7 +55,7 @@ Answers and errors are JSON. Errors of the module carry `error_id`, `status`, `d
 |---|---|
 | `"next": null` | no series, or the task is not the current occurrence, or it was advanced already |
 | `"next": "<id>", "due": "<date>"` | the next occurrence was created at once; for a task due on a day `"dueDate": "<day>"` instead of `due` |
-| `"next": "<id>", …, "parentLeft": ["<task>"]` | as above, but created without the parent named: that parent is the task of another module's object, which takes no subtasks (an occurrence an earlier version hung there) |
+| `"next": "<id>", …, "parentLeft": ["<task>"]` | as above, but created without the parent named: that parent is the task of another module's object (by a type of that module, also one the identity cannot see, or by its role), which takes no subtasks (an occurrence an earlier version hung there) |
 | `"next": null, "pending": true` | the generator creates it at its next hourly run, or once the rights fit |
 | `"next": null, "seriesEnded": true` | `COUNT` or `UNTIL` is used up; the generator was removed |
 | `"next": null, "seriesEnded": true, "frozen": true` | the template or the parent of the occurrence is frozen; the generator was removed ([frozen series](#frozen-series)) |
@@ -78,36 +78,53 @@ attach, with `op.op` = `"attach"`, and the attach and detach hooks for every typ
 with `typeName`), and linking it under a parent or a subtask under it. Marked `hookOnly`: it cannot
 be called directly. It does two things.
 
-**Before an update** (phase `before`, on the state before the step, only reading): a step that
-writes `role` (also `null`, also the value it has) of a task whose role is of another module is
-refused with `tasks.role_reserved` (422, `params`: `id`) unless the order runs as that module's
-carrier. This holds whatever types of the object the identity of the step may read.
+**Before an update and before detaching `tasks:Task`** (phase `before`, on the state before the
+step, only reading):
+
+- a step that changes `role` (to another value or `null`) of a task whose role is of another
+  module is refused with `tasks.role_reserved` (422, `params`: `id`) unless the order runs as that
+  module's carrier; a role written with the value it has passes, so clients may send whole parts
+  back. This holds whatever types of the object the identity of the step may read;
+- a step that sets `escalatedAt` to a value other than the one it has is refused with
+  `tasks.escalated_at_reserved` (422) to anyone but the module's account; the value it has
+  passes;
+- detaching `tasks:Task` from a task whose role is of another module is refused with
+  `tasks.part_reserved` (422, `params`: `id`, `modules`) unless the order runs as that module's
+  carrier.
+
+The carrier is told by `base:Registered` on the order's account, read as the module's account:
+when that fails (`as_carrier` refused, the account not readable), the writer counts as no
+carrier and is not allowed.
 
 **Whose object it is** is told by the object as the identity of the step reads it together with
 what the module's account reads of it. Where neither sees another module's type, a type the
 identity cannot see still counts: it may write every type it sees but not the whole object
 (`may(id, "write")`). Then `role` is written only by a module's carrier, with a role of its own
-module, and `tasks:Task` is attached or detached only by a module's carrier.
+module, and `tasks:Task` is attached or detached only by a module's carrier. A role of another
+module on the task makes the object that module's as well: only its carrier changes the role,
+and for subtasks and parents the object counts as another module's.
 
 **It checks what depends on the step**, on the state right after it; a refusal aborts the whole
 order:
 
 - the step updates `tasks:Escalation` and does not run as the module's account `tasks:system`:
   `tasks.escalation_reserved` (422, `params`: `id`); detaching the record (to escalate the task
-  again) stays open to whoever may. A step that sets `escalatedAt` to a value (any account but
-  the module's): `tasks.escalated_at_reserved` (422, `params`: `id`); clearing it stays open;
-- the step writes `role` (also `null`) on an object that carries a type of another module, and
-  the order does not run as the carrier of that module, or sets a role of another module:
+  again) stays open to whoever may. A create or attach that sets `escalatedAt` to a value (any
+  account but the module's): `tasks.escalated_at_reserved` (422, `params`: `id`); an update is
+  checked before it (above);
+- a create or attach writes `role` (also `null`) on an object that carries a type of another
+  module, and the order does not run as the carrier of that module, or sets a role of another
+  module (an update is checked before it, above, with the same rule):
   `tasks.role_reserved` (422, `params`: `id`). Whoever holds the role works on the task (status,
   notes) but does not hand it on; the module does. The carrier is recognised by `base:Registered`
   on the order's account (`<module>:<name>`; a drone account of the module's form,
   `<module>:drone:<form>`, counts like the carrier), which `onTaskStep` reads as the carrier of
   `tasks` (a carrier does not see that part on its own account); an account that cannot be read
-  counts as no carrier. Any write of `role` counts, also of the value it has: clients that send
-  whole parts leave `role` out unless they change it. A tenant administrator cannot change the role
-  either; the module's own operations do;
+  counts as no carrier. An update that writes the value the role has changes nothing and passes. A
+  tenant administrator cannot change the role either; the module's own operations do;
 - the step writes a `role` that is not a profile name `<ns>:<name>` or one of a module whose type
-  the object carries as the identity sees it (`tasks` itself does not count): `tasks.role_invalid`
+  the object carries as the identity or the module's account sees it (for an update: a role it
+  changes, checked before the update) (`tasks` itself does not count): `tasks.role_invalid`
   (`params`: `id`, `role`). The module's type must be on the object when the role is written:
   attach it before or together with the role;
 - the step sets `status` of a task with a `role` to `done` or `cancelled`: `tasks.status_reserved`
@@ -125,12 +142,15 @@ order:
   the whole object is not checked; it needs the rights on every type it carries anyway. A task of
   one's own about such an object is a `tasks:Task` object of its own that refers to it with
   `concerns`;
-- a task without a `role` at an object that carries a type of another module is created, attached
-  or linked under a parent: `tasks.part_not_allowed` (`params`: `id`, `type`, `parent`). Through
+- a task without a `role` at an object that carries a type of another module (also one the
+  identity cannot see) is created, attached or linked under a parent: `tasks.part_not_allowed`
+  (`params`: `id`, `type`, `parent`; `type` is `null` for a type the identity cannot see). Through
   `parent` the object would become a part of the parent's whole and be read and deleted with it.
   Orders that only update such an object are not held to it;
-- a subtask is linked under a task at an object that carries a type of another module, with or
-  without a `role`: `tasks.subtask_not_allowed` (`params`: `id`, `type`, `subtask`). The task
+- a subtask is linked under a task at an object that carries a type of another module (also one
+  the identity cannot see), with or without a `role`, or under a task with a role of another
+  module: `tasks.subtask_not_allowed` (`params`: `id`, `type`, `subtask`; `type` is the role
+  for a task known by its role, `null` for a type the identity cannot see). The task
   belongs to that module, which detaches it once its cause is gone; subtasks would hold it.
 
 **It writes the step's consequences**, one operation per order and only what is missing; each of
@@ -466,8 +486,9 @@ already only loses `escalatedAt`.
 
 - It works in sections: one transaction of up to 300 tasks (`MIGRATE_SECTION`), written in orders
   of 25, so a section is converted completely or not at all, and nobody waits on a large
-  transaction. A section takes no further order once 6 s of the call have passed
-  (`MIGRATE_UNTIL_MS`) and ends; the end checks each task (`checkTasks`) in the rest of the call.
+  transaction. The migration writes orders for half of the time left when it begins until 9 s of
+  the call (`MIGRATE_DONE_MS`, `migrate_until`): beginning at 0 s, until 4.5 s; at 4 s, until
+  6.5 s. Then a section ends; the end checks each task (`checkTasks`) in the other half.
   The next run goes on: a converted task no longer matches the condition.
 - A section the kernel refuses is rolled back (counted in `discarded`) and stays in the old form.
   Its tasks are then tried one per transaction for at most 1 s (`MIGRATE_ALONE_MS`, and never past
@@ -562,10 +583,10 @@ It answers `{marked: [ids], frozen, failed: [{id, error}]}` for its section, wit
 | `tasks.no_room` | 422 | there is no room the next occurrence of a series may be created in (internal: `complete`, `onTaskStep` and `adoptSeries` turn it into `"pending": true` without a reason, `advance` into `pending` with `reason: "no_room"`) |
 | `tasks.due_and_due_date` | 422 | the task carries both `due` and `dueDate` at the end of an order; clear one in the same order (`params`: `id`) |
 | `tasks.status_reserved` | 422 | a task with a `role` set to `done` or `cancelled` (`params`: `id`, `status`) |
-| `tasks.role_reserved` | 422 | `role` of another module's object written by someone other than that module's carrier, or a role of another module changed or cleared by anyone else (checked before the update) (`params`: `id`) |
+| `tasks.role_reserved` | 422 | `role` of another module's object written by someone other than that module's carrier, or a role of another module changed or cleared by anyone else (checked before the update; the value it has passes) (`params`: `id`) |
 | `tasks.role_invalid` | 422 | `role` is not a profile name of a module whose type the object carries (`params`: `id`, `role`) |
 | `tasks.role_not_allowed` | 422 | a task with a `role` has a rule, a parent, subtasks or a link of a series, or a subtask is hung under it (`params`: `id`, `with`; `parent` in the second case) |
-| `tasks.part_reserved` | 422 | `tasks:Task` attached to or detached from an object carrying another module's type by someone who may neither write the whole object nor runs as the carrier of one of those modules (`params`: `id`, `modules`) |
+| `tasks.part_reserved` | 422 | `tasks:Task` attached to or detached from an object carrying another module's type by someone who may neither write the whole object nor runs as the carrier of one of those modules (`params`: `id`, `modules`); also `tasks:Task` detached from a task with a role of another module by anyone but that module's carrier (checked before the detach) |
 | `tasks.part_not_allowed` | 422 | the task part of another module's object was hung under a task (`params`: `id`, `type`, `parent`) |
 | `tasks.subtask_not_allowed` | 422 | a subtask was hung under the task of another module's object (`params`: `id`, `type`, `subtask`) |
 | `tasks.escalation_reserved` | 422 | `tasks:Escalation` updated by someone other than the module's account; detaching it stays open (`params`: `id`) |

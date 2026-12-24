@@ -145,7 +145,7 @@ test("rooms, colour and version", () => {
   assert.equal(version[1], cargo[1], "module.ts and ops/Cargo.toml name the same version");
 });
 
-test("one hook runs after every step of a task, one before an update, one at the end of the order, none at commit", () => {
+test("one hook runs after every step of a task, before an update and a detach, at the end of the order, none at commit", () => {
   const hooks = block(moduleTs, "hooks");
   for (const on of ["create", "update", "attach", "detach"]) {
     assert.match(
@@ -166,10 +166,12 @@ test("one hook runs after every step of a task, one before an update, one at the
     /\{\s*type:\s*"tasks:Task",\s*phase:\s*"transaction",\s*on:\s*\[[^\]]*"part"[^\]]*\],\s*op:\s*"checkTasks"\s*\}/,
   );
   assert.doesNotMatch(hooks, /phase:\s*"commit"/);
-  // the only `before` hook: the role check on the state before an update
+  // the only `before` hooks: the checks on the state before an update and a detach
   const before = [...hooks.matchAll(/\{[^{}]*phase:\s*"before"[^{}]*\}/g)].map((m) => m[0]);
-  assert.equal(before.length, 1);
-  assert.match(before[0], /type:\s*"tasks:Task",\s*on:\s*"update",\s*phase:\s*"before",\s*op:\s*"onTaskStep"/);
+  assert.equal(before.length, 2);
+  for (const [i, on] of ["update", "detach"].entries()) {
+    assert.match(before[i], new RegExp(`type:\\s*"tasks:Task",\\s*on:\\s*"${on}",\\s*phase:\\s*"before",\\s*op:\\s*"onTaskStep"`));
+  }
 });
 
 test("the marker tasks:Open is a facet that holds its object open and moves with it", () => {
