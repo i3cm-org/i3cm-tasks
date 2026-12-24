@@ -414,17 +414,30 @@ fn create_next(host: &dyn Host, s: &Series) -> Result<Value, String> {
     ];
     // the kernel shows the identity only what it may read, so that is what is carried over; a
     // parent it reads but may not hang a part under leaves the successor pending, never without it
-    let carried: Vec<(&str, Vec<String>)> = CARRIED
+    let mut carried: Vec<(&str, Vec<String>)> = CARRIED
         .iter()
         .map(|(end, reference)| Ok((*reference, end_of(host, &s.cview, &s.current, end)?)))
         .collect::<Result<_, String>>()?;
-    for (reference, targets) in &carried {
+    // a parent whose task belongs to another module's object takes no subtasks: the successor is
+    // created without it (an occurrence an earlier version hung there), so the series goes on
+    let mut left = vec![];
+    for (reference, targets) in &mut carried {
         if *reference == "tasks:Task.parent" {
-            for p in targets {
-                if !host.may(p, "write@tasks:Task")? {
-                    return Err(parent_not_writable(p));
+            let mut kept = vec![];
+            for p in targets.drain(..) {
+                let foreign = host
+                    .get(&p)
+                    .is_ok_and(|v| part(&v, TASK).is_some() && foreign_type(&v).is_some());
+                if foreign {
+                    left.push(p);
+                    continue;
                 }
+                if !host.may(&p, "write@tasks:Task")? {
+                    return Err(parent_not_writable(&p));
+                }
+                kept.push(p);
             }
+            *targets = kept;
         }
     }
     for (reference, targets) in carried {
@@ -447,10 +460,15 @@ fn create_next(host: &dyn Host, s: &Series) -> Result<Value, String> {
             json!({}),
         )
     })?;
-    if day(task.get("dueDate")).is_some() {
-        return Ok(json!({ "next": next, "dueDate": next_due.date_naive().to_string() }));
+    let mut out = if day(task.get("dueDate")).is_some() {
+        json!({ "next": next, "dueDate": next_due.date_naive().to_string() })
+    } else {
+        json!({ "next": next, "due": stamp(next_due) })
+    };
+    if !left.is_empty() {
+        out["parentLeft"] = json!(left);
     }
-    Ok(json!({ "next": next, "due": stamp(next_due) }))
+    Ok(out)
 }
 
 /// The rooms a view lists that the identity can read (`rooms`, as IDs or `{id}` objects), if it
@@ -1086,8 +1104,8 @@ fn needs_create(template: &str) -> String {
 /// The marker facet a task carries while it is open or has a responsible role: `@noFreeze`, so
 /// the kernel does not freeze its object (or the whole it is part of) while work is left.
 pub const OPEN: &str = "tasks:Open";
-/// The escalation of a task as a facet of its own; a later version brings the type. Detached
-/// together with `tasks:Task` when an object carries it.
+/// The escalation of a task as a facet of its own; a later version brings the type. Once it
+/// exists, it is detached together with `tasks:Task` when an object carries it.
 pub const ESCALATION: &str = "tasks:Escalation";
 
 /// The values of `tasks:Task` the operation behind a hook call wrote: `op.types` of a create, an
@@ -1115,10 +1133,11 @@ fn unchanged(id: &str) -> Value {
 ///   `tasks.role_invalid`), that a task with a role is not closed (`tasks.status_reserved`), that
 ///   another module's object is not hung under a task (`tasks.part_not_allowed`) and that a task
 ///   at another module's object takes no subtasks (`tasks.subtask_not_allowed`);
-/// - consequences, as the carrier of `tasks`: a fresh run after an attach (`reset_on_attach`),
-///   `doneAt` set on closing and cleared on reopening, `waitingFor` cleared once the task waits no
-///   more, the marker `tasks:Open` attached while the task is open or has a role and detached
-///   otherwise, and the module's facets that need the task detached with it;
+/// - consequences: in the identity of the step `doneAt` set on closing and cleared on reopening
+///   and `waitingFor` cleared once the task waits no more (`consequences`); as the carrier of
+///   `tasks` a fresh run after an attach (`reset_on_attach`), the marker `tasks:Open` attached
+///   while the task is open or has a role and detached otherwise, and the module's facets that
+///   need the task detached with it (`marked`);
 /// - the next occurrence of a series when this step closes its current occurrence, in the
 ///   identity of the step (see `after_done`).
 ///
@@ -1131,9 +1150,12 @@ pub fn on_task_step(host: &dyn Host, params: &Value) -> Result<Value, String> {
     match params["on"].as_str() {
         // the create hooks of the attach handle the task's own attach
         Some("attach") if params["typeName"] == TASK => return Ok(unchanged(id)),
-        Some("attach") => return settled(host, id, false),
+        Some("attach") => {
+            check_foreign_attach(host, id, params["typeName"].as_str().unwrap_or_default())?;
+            return marked(host, id);
+        }
         Some("detach") if params["typeName"] == TASK => return task_detached(host, id),
-        Some("detach") => return settled(host, id, false),
+        Some("detach") => return marked(host, id),
         Some("link") => {
             check_link(host, params, id)?;
             return Ok(unchanged(id));
@@ -1142,10 +1164,16 @@ pub fn on_task_step(host: &dyn Host, params: &Value) -> Result<Value, String> {
         _ => {}
     }
     let kind = params["op"]["op"].as_str().unwrap_or("");
+    // whether the task was open before the step, as the marker shows it: read before anything is
+    // written; `None` when the module's account cannot read the object
+    let was_open = match host.as_carrier("system").and_then(|c| c.get(id)) {
+        Ok(v) => Some(part(&v, OPEN).is_some()),
+        Err(_) => None,
+    };
     let view = host.get(id)?;
     let Some(task) = part(&view, TASK) else {
         // the identity of the step does not read the task part: only the marker is kept right
-        return settled(host, id, false);
+        return marked(host, id);
     };
     if kind == "attach" {
         check_part_writer(host, &view, id)?;
@@ -1173,13 +1201,20 @@ pub fn on_task_step(host: &dyn Host, params: &Value) -> Result<Value, String> {
     if kind == "attach" {
         reset_on_attach(host, id, &params["op"])?;
     }
-    // this step closes the task: it writes a closed status where `doneAt` is still empty (a task
-    // created closed, and a change from done to cancelled or back, are no closing)
+    // this step closes the task: it writes a closed status on a task that was open before (a task
+    // created closed, and a change from done to cancelled or back, are no closing). The marker
+    // tells the state before; where the module's account cannot read it, an empty `doneAt` does.
     let closing = kind == "update"
         && writes(params, "status")
         && is_closed(task)
-        && text(task, "doneAt").is_none();
-    let mut out = settled(host, id, closing)?;
+        && was_open.unwrap_or_else(|| text(task, "doneAt").is_none());
+    // the consequences on the task's own attributes, in the identity of the step, which wrote the
+    // task part and so may write it; a step that wrote other types only leaves them
+    let wrote = written(params).is_some() && consequences(host, id, closing)?;
+    let mut out = marked(host, id)?;
+    if wrote {
+        out["changed"] = json!(true);
+    }
     if closing {
         let view = host.get(id)?;
         // an unusable rule does not block closing the task; complete reports it instead
@@ -1199,7 +1234,7 @@ pub fn on_task_step(host: &dyn Host, params: &Value) -> Result<Value, String> {
 /// The facets go first, so that whether the identity may write the whole object is asked of the
 /// object as it stays.
 fn task_detached(host: &dyn Host, id: &str) -> Result<Value, String> {
-    let out = settled(host, id, false)?;
+    let out = marked(host, id)?;
     let view = host.get(id)?;
     if part(&view, TASK).is_none() {
         check_part_writer(host, &view, id)?;
@@ -1207,47 +1242,22 @@ fn task_detached(host: &dyn Host, id: &str) -> Result<Value, String> {
     Ok(out)
 }
 
-/// What a task's state asks of its facets and attributes, written as the carrier of `tasks`, and
-/// only what is missing: `doneAt` (set when `closing`, cleared on an open task), `waitingFor`
-/// (cleared unless the task waits), the marker `tasks:Open` (attached while the task is open or has
-/// a role, detached otherwise) and, on an object that no longer carries `tasks:Task`, the marker
-/// and an escalation detached. One operation per order, reading again before the next: each write
-/// runs the hooks again, and they may have done the rest already. A frozen object is left as it is.
-fn settled(host: &dyn Host, id: &str, closing: bool) -> Result<Value, String> {
-    let carrier = host.as_carrier("system")?;
-    let mut changed = false;
-    // at most one update and two types to attach or detach
-    for _ in 0..4 {
-        let view = match carrier.get(id) {
-            Ok(v) => v,
-            Err(e) if is_not_found(&e) => break,
-            Err(e) => return Err(e),
-        };
-        let Some(op) = next_settling(&view, id, closing, host.now()) else {
-            break;
-        };
-        carrier.order(&json!([op]))?;
-        changed = true;
+/// What a step asks of the task's own attributes, written in the identity of the step (as the
+/// step itself was) and only what is missing: `doneAt` set when `closing`, cleared on an open
+/// task, and `waitingFor` cleared unless the task waits. Answers whether it wrote. A frozen object,
+/// or one whose task part the identity does not read, is left as it is.
+fn consequences(host: &dyn Host, id: &str, closing: bool) -> Result<bool, String> {
+    let view = host.get(id)?;
+    if is_frozen(&view) {
+        return Ok(false);
     }
-    Ok(json!({ "id": id, "changed": changed }))
-}
-
-/// The next write `settled` makes on the object as the view shows it, if any.
-fn next_settling(view: &Value, id: &str, closing: bool, now: DateTime<Utc>) -> Option<Value> {
-    if is_frozen(view) {
-        return None;
-    }
-    let has = |t: &str| part(view, t).is_some();
-    let Some(task) = part(view, TASK) else {
-        return [OPEN, ESCALATION]
-            .into_iter()
-            .find(|t| has(t))
-            .map(|t| json!({ "op": "detach", "id": id, "type": t }));
+    let Some(task) = part(&view, TASK) else {
+        return Ok(false);
     };
     let closed = is_closed(task);
     let mut values = Map::new();
     if closing && closed && text(task, "doneAt").is_none() {
-        values.insert("doneAt".into(), json!(stamp(now)));
+        values.insert("doneAt".into(), json!(stamp(host.now())));
     }
     if !closed && task.get("doneAt").is_some_and(|v| !v.is_null()) {
         values.insert("doneAt".into(), Value::Null);
@@ -1258,10 +1268,76 @@ fn next_settling(view: &Value, id: &str, closing: bool, now: DateTime<Utc>) -> O
     {
         values.insert("waitingFor".into(), Value::Null);
     }
-    if !values.is_empty() {
-        return Some(json!({ "op": "update", "id": id, "types": { TASK: values } }));
+    if values.is_empty() {
+        return Ok(false);
     }
-    let open = !closed || text(task, "role").is_some();
+    host.order(&json!([{ "op": "update", "id": id, "types": { TASK: values } }]))?;
+    Ok(true)
+}
+
+/// The module's facets on the object, written as the carrier of `tasks` and only what is missing:
+/// the marker `tasks:Open` attached while the task is open or has a role and detached otherwise,
+/// and on an object that no longer carries `tasks:Task` the marker and an escalation (once that
+/// type exists) detached. One operation per order, reading again before the next: each write runs
+/// the hooks again, and they may have done the rest already. A frozen object is left as it is.
+///
+/// Where the module's account cannot read the object (a room of another module it holds no profile
+/// in, a hidden object), the marker stays as it is and the answer says `"marker": "not_readable"`;
+/// only facets left behind by a detached task are then detached in the identity of the step, if it
+/// sees them.
+fn marked(host: &dyn Host, id: &str) -> Result<Value, String> {
+    let carrier = host.as_carrier("system")?;
+    let mut changed = false;
+    // at most two types to attach or detach
+    for _ in 0..3 {
+        let view = match carrier.get(id) {
+            Ok(v) => v,
+            Err(e) if is_not_found(&e) => return left_behind(host, id, changed),
+            Err(e) => return Err(e),
+        };
+        let Some(op) = next_marking(&view, id) else {
+            break;
+        };
+        carrier.order(&json!([op]))?;
+        changed = true;
+    }
+    Ok(json!({ "id": id, "changed": changed }))
+}
+
+/// `marked` where the module's account cannot read the object: the facets a detached task left
+/// behind go in the identity of the step (it needs `delete` on them); the marker of a task that is
+/// still there stays as it is.
+fn left_behind(host: &dyn Host, id: &str, mut changed: bool) -> Result<Value, String> {
+    let view = match host.get(id) {
+        Ok(v) => v,
+        Err(e) if is_not_found(&e) => return Ok(json!({ "id": id, "changed": changed })),
+        Err(e) => return Err(e),
+    };
+    if part(&view, TASK).is_none() {
+        for t in [OPEN, ESCALATION] {
+            if part(&view, t).is_some() && !is_frozen(&view) {
+                host.order(&json!([{ "op": "detach", "id": id, "type": t }]))?;
+                changed = true;
+            }
+        }
+        return Ok(json!({ "id": id, "changed": changed }));
+    }
+    Ok(json!({ "id": id, "changed": changed, "marker": "not_readable" }))
+}
+
+/// The next write `marked` makes on the object as the view shows it, if any.
+fn next_marking(view: &Value, id: &str) -> Option<Value> {
+    if is_frozen(view) {
+        return None;
+    }
+    let has = |t: &str| part(view, t).is_some();
+    let Some(task) = part(view, TASK) else {
+        return [OPEN, ESCALATION]
+            .into_iter()
+            .find(|t| has(t))
+            .map(|t| json!({ "op": "detach", "id": id, "type": t }));
+    };
+    let open = !is_closed(task) || text(task, "role").is_some();
     if open && !has(OPEN) {
         return Some(json!({ "op": "attach", "id": id, "type": OPEN, "values": {} }));
     }
@@ -1269,6 +1345,27 @@ fn next_settling(view: &Value, id: &str, closing: bool, now: DateTime<Utc>) -> O
         return Some(json!({ "op": "detach", "id": id, "type": OPEN }));
     }
     None
+}
+
+/// Another module's type was attached to the object of a task: the task becomes that module's, so
+/// it may hang under no task (unless it has a role, which the end of the order refuses anyway) and
+/// take no subtasks, as if it had been attached there.
+fn check_foreign_attach(host: &dyn Host, id: &str, t: &str) -> Result<(), String> {
+    let ns = t.split(':').next().unwrap_or_default();
+    if ns.is_empty() || ns == "tasks" || ns == "base" {
+        return Ok(());
+    }
+    let view = host.get(id)?;
+    let Some(task) = part(&view, TASK) else {
+        return Ok(());
+    };
+    if text(task, "role").is_none() {
+        check_not_under_parent(&view, id)?;
+    }
+    if let Some(sub) = end_of(host, &view, id, "subtasks")?.into_iter().next() {
+        check_takes_subtasks(&view, id, &sub)?;
+    }
+    Ok(())
 }
 
 /// The checks of a link at `parent` (the hook runs for the subtask) or `subtasks` (for the parent):
@@ -1442,6 +1539,29 @@ fn check_end_state(host: &dyn Host, entry: &Value, view: &Value, id: &str) -> Re
     let Some(task) = part(view, TASK) else {
         return Ok(());
     };
+    // an order that only attached or detached other types (the marker the upgrade attaches to
+    // tasks of earlier versions, another module's type) is held to the marker only
+    let touched = ["create", "update", "link", "unlink", "part"]
+        .iter()
+        .any(|k| has_kind(entry, k))
+        || was_attached(entry, TASK)
+        || entry["detached"]
+            .as_array()
+            .is_some_and(|a| a.iter().any(|x| x == TASK));
+    if touched {
+        check_task_rules(host, entry, view, id, task)?;
+    }
+    check_marker(entry, view, id, task)
+}
+
+/// The rules on the end state of a task the order touched (see `check_end_state`).
+fn check_task_rules(
+    host: &dyn Host,
+    entry: &Value,
+    view: &Value,
+    id: &str,
+    task: &Map<String, Value>,
+) -> Result<(), String> {
     if time(task.get("due")).is_some()
         && day(task.get("dueDate")).is_some()
         && !is_noon_mirror(task)
@@ -1490,6 +1610,17 @@ fn check_end_state(host: &dyn Host, entry: &Value, view: &Value, id: &str) -> Re
             json!({ "id": id }),
         ));
     }
+    Ok(())
+}
+
+/// The marker `tasks:Open` on the end state: exactly on open tasks and tasks with a role.
+fn check_marker(
+    entry: &Value,
+    view: &Value,
+    id: &str,
+    task: &Map<String, Value>,
+) -> Result<(), String> {
+    let role = text(task, "role");
     // the marker follows every step that runs `onTaskStep`; a task only linked keeps what an
     // earlier version left, and a frozen one cannot change
     let stepped = ["create", "update", "attach", "detach"]
@@ -1810,14 +1941,26 @@ fn series_outcome(
             });
         }
         let next = part(&s.cview, TASK);
-        if let Some(d) = next.and_then(|t| t.get("dueDate")).filter(|v| !v.is_null()) {
-            return Ok(json!({ "next": s.current, "dueDate": d }));
+        let mut out = if let Some(d) = next.and_then(|t| t.get("dueDate")).filter(|v| !v.is_null())
+        {
+            json!({ "next": s.current, "dueDate": d })
+        } else {
+            let due = next
+                .and_then(|t| t.get("due"))
+                .cloned()
+                .unwrap_or(Value::Null);
+            json!({ "next": s.current, "due": due })
+        };
+        // parents the successor was created without (see `create_next`)
+        let kept = end_of(host, &s.cview, &s.current, "parent")?;
+        let left: Vec<String> = end_of(host, view, id, "parent")?
+            .into_iter()
+            .filter(|p| !kept.contains(p))
+            .collect();
+        if !left.is_empty() {
+            out["parentLeft"] = json!(left);
         }
-        let due = next
-            .and_then(|t| t.get("due"))
-            .cloned()
-            .unwrap_or(Value::Null);
-        return Ok(json!({ "next": s.current, "due": due }));
+        return Ok(out);
     }
     let Some((_, owner)) = find_generator(host, &template)? else {
         return Ok(json!({ "next": null, "seriesNeedsAdoption": true, "series": template }));
@@ -3011,7 +3154,7 @@ fn version_key(text: &str) -> Option<(u64, u64, u64, u64)> {
 ///   unlinking the kernel refuses (such as `lock.held`) fails the whole section even though the
 ///   hook catches it: the kernel (up to 0.12.8 at least) fails the outer order with any refused
 ///   inner one. The sync then stays undone until the cause is gone and starts again at that task.
-///   Links to a task the carrier cannot see are not found and stay; `checkRule` does not see them
+///   Links to a task the carrier cannot see are not found and stay; `checkTasks` does not see them
 ///   either.
 ///
 /// Answers `{unlinked: [{id, ends}], failed: [{id, error}]}` for the section, with `more` and
@@ -3082,6 +3225,80 @@ pub fn unlink_role_series(host: &dyn Host, params: &Value) -> Result<Value, Stri
         after = page["next"].clone();
     }
     Ok(json!({ "more": true, "state": { "after": after }, "unlinked": unlinked, "failed": failed }))
+}
+
+/// Pages of 100 tasks one section of `markOpenTasks` reads at most, and orders it writes at most:
+/// a section must end well within the kernel's time limit.
+const MARK_PAGES: usize = 5;
+const MARK_ORDERS: usize = 50;
+
+/// Lifecycle hooks `activate` and `upgrade` (`markOpenTasks`, as the carrier): attaches the marker
+/// `tasks:Open` to every task that is open or has a role and does not carry it yet, the tasks of
+/// versions before 0.8.0-alpha.1. Until the hooks ran for this version the kernel runs no order of
+/// others on tasks (`module.upgrade_pending`), so no open task is left without the marker after it.
+///
+/// - `upgrade` from a readable version of 0.8.0-alpha.1 or later ends at once.
+/// - Otherwise it reads the tasks in sections, answering `{more: true, state: {after}}` until the
+///   last one; a section ends after `MARK_PAGES` pages or `MARK_ORDERS` orders, with `after` the
+///   last task it finished, and a section run twice finds nothing left to do.
+/// - A frozen task is left out (it cannot change, and the kernel would leave the write out as
+///   well) and counted in `frozen`. A task whose marker the kernel refuses is named in `failed`.
+///
+/// Answers `{marked: [ids], frozen, failed: [{id, error}]}` for the section, with `more` and
+/// `state` while tasks are left.
+pub fn mark_open_tasks(host: &dyn Host, params: &Value) -> Result<Value, String> {
+    if params["on"] == "upgrade"
+        && params["from"]
+            .as_str()
+            .and_then(version_key)
+            .is_some_and(|v| v >= (0, 8, 0, 1))
+    {
+        return Ok(json!({ "skipped": "current" }));
+    }
+    let mut after = state_after(params).map(Value::from).unwrap_or(Value::Null);
+    let mut marked = vec![];
+    let mut failed = vec![];
+    let mut frozen = 0;
+    let mut orders = 0;
+    for _ in 0..MARK_PAGES {
+        let page = host.query(TASK, &json!({ "where": "", "after": after, "limit": 100 }))?;
+        for item in page["items"].as_array().into_iter().flatten() {
+            let Some(id) = item["id"].as_str() else {
+                continue;
+            };
+            let Some(task) = part(item, TASK) else {
+                after = json!(id);
+                continue;
+            };
+            let wanted = !is_closed(task) || text(task, "role").is_some();
+            if !wanted || part(item, OPEN).is_some() {
+                after = json!(id);
+                continue;
+            }
+            if is_frozen(item) {
+                frozen += 1;
+                after = json!(id);
+                continue;
+            }
+            if orders >= MARK_ORDERS {
+                return Ok(json!({ "more": true, "state": { "after": after },
+                    "marked": marked, "frozen": frozen, "failed": failed }));
+            }
+            orders += 1;
+            match host.order(&json!([{ "op": "attach", "id": id, "type": OPEN, "values": {} }])) {
+                Ok(_) => marked.push(json!(id)),
+                Err(e) => failed.push(json!({ "id": id, "error": error_id_of(e) })),
+            }
+            after = json!(id);
+        }
+        if page["next"].is_null() {
+            return Ok(json!({ "marked": marked, "frozen": frozen, "failed": failed }));
+        }
+        after = page["next"].clone();
+    }
+    Ok(
+        json!({ "more": true, "state": { "after": after }, "marked": marked, "frozen": frozen, "failed": failed }),
+    )
 }
 
 /// The `error_id` of a kernel error, or its text when it is none.

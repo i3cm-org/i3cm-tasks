@@ -10,15 +10,16 @@ export const color = { start: 1 };
 /**
  * Profiles carry no conditions and no minus rights (the kernel refuses both). Rights at `root` cover
  * every room. Workers neither place nor remove tasks: rooms are not moved by hand. The marker
- * `tasks:Open` is read and written (as part of writing the whole object) by whoever works on tasks;
- * only the module's account attaches and detaches it.
+ * `tasks:Open` is read and written (as part of writing the whole object) by whoever works on tasks,
+ * and deleted by whoever may delete tasks (the kernel asks `delete` on every type of an object it
+ * deletes); only the module's account attaches it.
  */
 export const profiles: ProfileDef[] = [
   { name: "reader", rights: [
     { sign: "+", art: ["read"], types: ["tasks:Task", "tasks:Deadline", "tasks:Open"], room: "root" } ] },
   { name: "worker", includes: ["tasks:reader"], rights: [
     { sign: "+", art: ["write", "create", "delete"], types: ["tasks:Task", "tasks:Deadline"], room: "root" },
-    { sign: "+", art: ["write"], types: ["tasks:Open"], room: "root" } ] },
+    { sign: "+", art: ["write", "delete"], types: ["tasks:Open"], room: "root" } ] },
   /** Acts at tray rooms once the module keeps them; gives nothing before. */
   { name: "assignee", rights: [
     { sign: "+", art: ["read", "write"], types: ["tasks:Task", "tasks:Deadline", "tasks:Open"], room: "tasks-trays" } ] },
@@ -60,6 +61,7 @@ export const operations: OperationDef[] = [
   { name: "onTaskStep", hookOnly: true, impersonates: ["system"] }, { name: "checkTasks", hookOnly: true },
   { name: "onSeriesStart" }, { name: "onSeriesEnd" }, { name: "escalate" },
   { name: "unlinkRoleSeries", hookOnly: true },
+  { name: "markOpenTasks", hookOnly: true },
 ];
 /** `onTaskStep` runs after each step: `create` (also attaching `tasks:Task`, for which the kernel
  *  runs the create hooks), `update`, `attach` and `detach` of any type of a task's object (so also
@@ -80,6 +82,10 @@ export const hooks: HookDef[] = [
    *  0.7.0-alpha.10 let someone write (in sections; an upgrade from 0.7.0-alpha.10 on ends at once). */
   { on: "activate", op: "unlinkRoleSeries" },
   { on: "upgrade", op: "unlinkRoleSeries" },
+  /** Lifecycle, as the carrier: attaches the marker tasks:Open to open tasks and tasks with a role
+   *  of versions before 0.8.0-alpha.1 (in sections; an upgrade from 0.8.0-alpha.1 on ends at once). */
+  { on: "activate", op: "markOpenTasks" },
+  { on: "upgrade", op: "markOpenTasks" },
 ];
 /** Runs as the module's account (`carriers`). */
 export const schedules: ScheduleDef[] = [ { op: "escalate", rrule: "FREQ=HOURLY" } ];

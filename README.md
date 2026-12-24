@@ -1,14 +1,12 @@
 # i3cm-tasks
 
-**Version 0.6.0 is an interim version for the kernel 0.12: it loads there, but assigning a task or
-naming an escalation target gives nobody access to it yet.** People who work on their tasks only
-through `tasks:assignee` or `tasks:escalation` lose that access until the next version. 0.6.0 is
-meant for test instances and demonstrations, not for tenants whose people work that way; see
-[Version 0.6.0](#version-060-what-it-does-not-do-yet) and the [CHANGELOG](CHANGELOG.md).
-
-The pre-release 0.7.0-alpha.1 adds tasks that other modules attach to their objects, with a
-responsible role ([Tasks from other modules](docs/developer/types.md#tasks-from-other-modules));
-everything above still holds for it.
+**Version 0.8.0-alpha.1 needs kernel 0.13.0 or later.** As since 0.6.0, assigning a task or naming
+an escalation target gives nobody access to it yet: people who work on their tasks only through
+`tasks:assignee` or `tasks:escalation` have no access through these profiles until trays come; see
+[Version 0.6.0](#version-060-what-it-does-not-do-yet) and the [CHANGELOG](CHANGELOG.md). Tasks
+that other modules attach to their objects, with a responsible role, came with 0.7.0
+([Tasks from other modules](docs/developer/types.md#tasks-from-other-modules)). From 0.8.0-alpha.1
+an open task keeps its object from being frozen ([Frozen tasks](#frozen-tasks)).
 
 Due to limitations in my Claude plan, work on the next milestone is paused: this repo contains the current implementation plus the spec and decisions for the next milestone; its implementation will be delivered soon.
 
@@ -155,8 +153,13 @@ Details for tenant administrators: [Interim version 0.6.0](docs/tenant-admin/REA
 
 ## Frozen tasks
 
-An object frozen in the kernel cannot be changed any more. The module works around frozen tasks
-instead of failing on them:
+An object frozen in the kernel cannot be changed any more. From 0.8.0-alpha.1 (kernel 0.13) an
+open task cannot be frozen at all: the module keeps the marker `tasks:Open` on every open task and
+every task with a role, and the kernel refuses to freeze an object, or a whole it is part of, while
+it carries one (`object.no_freeze`, 409). Close the task, or let its module detach it, first. Where
+the module's account cannot read a task (a room it holds no profile in, a hidden object) the
+marker is not kept ([operations](docs/developer/operations.md#ontaskstep-object-hook)). The module
+works around tasks frozen before, instead of failing on them:
 
 - **Escalation leaves frozen tasks out.** A frozen overdue task or deadline is never escalated, and
   it is not named in the result of a run, so it would not show up there every hour. Only a task

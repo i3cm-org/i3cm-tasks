@@ -43,7 +43,7 @@ struct Ctx {
     read_only: bool,
 }
 
-const OPS: [Ctx; 12] = [
+const OPS: [Ctx; 13] = [
     Ctx {
         op: "complete",
         hook_only: false,
@@ -77,6 +77,12 @@ const OPS: [Ctx; 12] = [
     Ctx {
         op: "onSeriesEnd",
         hook_only: false,
+        impersonates: false,
+        read_only: false,
+    },
+    Ctx {
+        op: "markOpenTasks",
+        hook_only: true,
         impersonates: false,
         read_only: false,
     },
@@ -239,8 +245,26 @@ struct As<'a> {
     ctx: Ctx,
 }
 
+/// A task as this version leaves it: open, or with a role, it carries the marker `tasks:Open`.
 fn task_view(id: &str, attrs: Value) -> Value {
-    json!({ "id": id, "room": "r1", "parts": [{ "type": TASK, "attributes": attrs }], "references": {}, "_version": 1 })
+    let open = is_open_attrs(&attrs);
+    let t = json!({ "id": id, "room": "r1", "parts": [{ "type": TASK, "attributes": attrs }], "references": {}, "_version": 1 });
+    if open { opened(t) } else { t }
+}
+
+/// Whether task attributes ask for the marker: not closed, or with a role.
+fn is_open_attrs(attrs: &Value) -> bool {
+    !matches!(attrs["status"].as_str(), Some("done" | "cancelled"))
+        || attrs["role"].as_str().is_some_and(|r| !r.trim().is_empty())
+}
+
+/// `t` as an earlier version left it: without the marker `tasks:Open`.
+fn legacy(mut t: Value) -> Value {
+    t["parts"]
+        .as_array_mut()
+        .unwrap()
+        .retain(|p| p["type"] != OPEN);
+    t
 }
 
 /// The account of a module's carrier: it carries `base:Registered` with the key `<module>:system`.
@@ -452,10 +476,14 @@ impl Kernel {
                 return Err(json!({ "error_id": "integrity.violated", "status": 409, "params": { "violations": [{ "reason": "type.precondition", "id": id, "type": OPEN }] } }).to_string());
             }
         }
+        // the kinds `checkTasks` is declared for (module.ts); the kernel passes only objects that
+        // had one of them
+        const ON: [&str; 6] = ["create", "update", "attach", "detach", "link", "part"];
         let changed: Vec<Value> = self
             .changed
             .borrow()
             .iter()
+            .filter(|(_, c)| c.kinds.iter().any(|k| ON.contains(k)))
             .map(|(id, c)| {
                 let by = if c.by.len() == 1 { json!(c.by[0]) } else { json!(c.by) };
                 json!({ "id": id, "kinds": c.kinds, "attached": c.attached, "detached": c.detached, "deleted": c.deleted, "by": by })
@@ -477,7 +505,8 @@ impl Kernel {
     }
 
     /// Freezing as an order asks for it: refused with `object.no_freeze` while the object or one of
-    /// its parts carries `tasks:Open`; then as `freeze`.
+    /// its parts carries `tasks:Open`; then as `freeze`. A model of the kernel's refusal for a
+    /// `@noFreeze` facet: a runtime test against the kernel confirms it.
     fn freeze_order(&self, id: &str) -> Result<(), String> {
         let mut todo = vec![(id.to_string(), None::<String>)];
         while let Some((cur, whole)) = todo.pop() {
@@ -925,7 +954,7 @@ fn world() -> Kernel {
                     vec!["read", "write", "create", "delete"],
                     task_types.clone(),
                 ),
-                (vec!["read", "write"], vec![OPEN]),
+                (vec!["read", "write", "delete"], vec![OPEN]),
             ],
         ),
         (
@@ -947,16 +976,15 @@ fn world() -> Kernel {
             vec![(vec!["read"], vec![HOLDER, GROUP, PROFILE])],
         ),
         (
+            // as module.ts declares it: `tasks:worker`, reading accounts, creating and deleting the
+            // marker (the tray rights belong to the planned trays)
             "system",
             vec![
                 (
-                    vec!["read", "write", "create", "delete", "place"],
+                    vec!["read", "write", "create", "delete"],
                     task_types.clone(),
                 ),
-                (
-                    vec!["read", "write", "create", "delete", "place"],
-                    vec![OPEN],
-                ),
+                (vec!["read", "write", "create", "delete"], vec![OPEN]),
                 (vec!["read"], vec![HOLDER]),
                 (vec!["read", "write", "create", "delete"], vec![TRAY]),
             ],
@@ -1010,6 +1038,7 @@ fn dispatch(h: &As, op: &str, params: &Value) -> Result<Value, String> {
         "onSeriesStart" => on_series_start(h, params),
         "onSeriesEnd" => on_series_end(h, params),
         "unlinkRoleSeries" => unlink_role_series(h, params),
+        "markOpenTasks" => mark_open_tasks(h, params),
         "ensureTray" => ensure_tray_hook(h, params),
         "migrate" => migrate(h, params),
         "repairTrays" => repair_trays(h),
@@ -1319,6 +1348,25 @@ impl<'a> As<'a> {
         self.check_write_type(id, None)
     }
 
+    /// Checks of deleting an object: as a write, but with `delete` on every explicit type it
+    /// carries, as the kernel asks (`@movesWithHost` spares only `place` and `remove`).
+    fn check_delete(&self, id: &str) -> Result<(), String> {
+        let k = self.k;
+        if !k.world {
+            return self.check_write(id);
+        }
+        if !k.objects.borrow().contains_key(id) || !k.can(self.who, "read", id, None) {
+            return Err(not_found());
+        }
+        if k.objects.borrow()[id]["frozen"] == json!(true) {
+            return Err(json!({ "error_id": "object.frozen", "params": { "id": id } }).to_string());
+        }
+        if !k.can(self.who, "delete", id, None) {
+            return Err(json!({ "error_id": "rights.denied", "params": { "id": id } }).to_string());
+        }
+        Ok(())
+    }
+
     /// As `check_write`, with write needed only on type `t` when given (an end of that type); the
     /// ends of an assignment need `grant`.
     fn check_write_type(&self, id: &str, t: Option<&str>) -> Result<(), String> {
@@ -1585,6 +1633,10 @@ impl<'a> As<'a> {
                     let id = op["id"].as_str().unwrap();
                     let t = op["type"].as_str().unwrap();
                     self.check_write_type(id, Some(t))?;
+                    // detaching a type deletes its part: it needs `delete` on the type
+                    if k.world && !k.can(self.who, "delete", id, Some(t)) {
+                        return Err(kernel_error("rights.denied"));
+                    }
                     let mut objects = k.objects.borrow_mut();
                     let o = objects.get_mut(id).unwrap();
                     o["parts"]
@@ -1642,7 +1694,7 @@ impl<'a> As<'a> {
                             .borrow_mut()
                             .retain(|a| !(a.0 == holder && a.1 == profile && rooms.contains(&a.2)));
                     } else {
-                        self.check_write(&id)?;
+                        self.check_delete(&id)?;
                     }
                     k.objects.borrow_mut().remove(&id);
                     k.placements.borrow_mut().remove(&id);
@@ -2158,7 +2210,7 @@ fn monthly() -> Kernel {
             "due": "2026-11-02T09:00:00Z", "plannedAt": "2026-10-30T09:00:00Z", "followUpAt": "2026-11-01T09:00:00Z" } } ] });
     t["references"] = json!({ "assignees": ["p1"], "concerns": ["g1"], "parent": ["proj"], "escalateTo": ["boss"] });
     let mut k = Kernel::with(vec![
-        t,
+        opened(t),
         other("p1"),
         other("g1"),
         other("proj"),
@@ -2361,7 +2413,7 @@ fn an_assignee_completes_and_the_generator_follows() {
         k.log
             .borrow()
             .iter()
-            .skip(1)
+            .skip(2)
             .map(|(who, _)| *who)
             .filter(|who| *who != SYSTEM)
             .collect::<Vec<_>>(),
@@ -2891,10 +2943,11 @@ fn reopening_clears_done_at() {
 
 #[test]
 fn the_hook_skips_an_unsupported_rule_but_completes() {
-    let k = Kernel::with(vec![task_view(
+    // closed by the update the hook follows: the marker still shows it was open
+    let k = Kernel::with(vec![opened(task_view(
         "t1",
         json!({ "status": "done", "recurrence": "FREQ=SECONDLY" }),
-    )]);
+    ))]);
     let r = step(
         &k,
         "caller",
@@ -3393,7 +3446,10 @@ fn only_operations_that_name_the_carrier_may_impersonate_it() {
 #[test]
 fn a_hook_only_operation_runs_only_as_a_hook() {
     let k = world();
-    k.add_task("t", "r1", json!({ "status": "done" }), json!({}));
+    // closed by the update the hook follows: the marker still shows it was open
+    k.add_task("t", "r1", json!({ "status": "open" }), json!({}));
+    k.objects.borrow_mut().get_mut("t").unwrap()["parts"][0]["attributes"]["status"] =
+        json!("done");
     let params = update_with("t", json!({ "status": "done" }));
     for op in ["onTaskStep", "checkTasks"] {
         let e = err(k.request("worker", op, &params));
@@ -3449,8 +3505,11 @@ fn frozen_objects_and_locks_stop_writing() {
         "object.frozen"
     );
     // a frozen object may still be placed
-    k.order_as(SYSTEM, &json!([{ "op": "place", "id": "u", "room": "r2" }]))
-        .unwrap();
+    k.order_as(
+        SYSTEM,
+        &json!([{ "op": "place", "id": "u", "room": "tasks-trays" }]),
+    )
+    .unwrap();
     // escalate cannot see the lock beforehand: the run ends with the kernel's refusal
     let e = err(k.request(SYSTEM, "escalate", &json!({})));
     assert_eq!(e["error_id"], "lock.held");
@@ -5443,10 +5502,10 @@ fn attached(id: &str, foreign: &str, task: Value, refs: Value) -> Value {
 
 /// `t` with the marker `tasks:Open`.
 fn opened(mut t: Value) -> Value {
-    t["parts"]
-        .as_array_mut()
-        .unwrap()
-        .push(json!({ "type": OPEN, "attributes": {} }));
+    let parts = t["parts"].as_array_mut().unwrap();
+    if !parts.iter().any(|p| p["type"] == OPEN) {
+        parts.push(json!({ "type": OPEN, "attributes": {} }));
+    }
     t
 }
 
@@ -6348,7 +6407,8 @@ fn waiting_for_is_cleared_once_the_task_waits_no_more() {
     update("closed", json!({ "status": "done" }));
     assert!(k.attr("closed", "waitingFor").is_null());
     assert_eq!(k.attr("closed", "doneAt"), "2026-11-27T15:00:00Z");
-    assert_eq!(k.writes(), writes + 2);
+    // the status, then doneAt and waitingFor in one write, then the marker off
+    assert_eq!(k.writes(), writes + 3);
 }
 
 #[test]
@@ -7013,4 +7073,298 @@ fn an_order_without_tasks_runs_no_check() {
     )
     .unwrap();
     assert!(k.reads.borrow().iter().all(|(who, _)| *who != SYSTEM));
+}
+
+// ---------- review: deleting, the upgrade, the carrier's reach, foreign types, closing ----------
+
+#[test]
+fn a_worker_deletes_an_open_task_with_its_marker() {
+    let k = world();
+    k.add_task(
+        "t",
+        "r1",
+        json!({ "subject": "s", "status": "open" }),
+        json!({}),
+    );
+    assert!(part(&k.obj("t"), OPEN).is_some());
+    k.order_as("worker", &json!([{ "op": "delete", "id": "t" }]))
+        .unwrap();
+    assert!(!k.objects.borrow().contains_key("t"));
+}
+
+#[test]
+fn another_modules_account_deletes_its_object_after_detaching_the_task() {
+    let mut k = world();
+    k.profiles.insert(
+        "dms",
+        vec![(
+            vec!["read", "write", "create", "delete"],
+            vec![TASK, "dms:Record"],
+        )],
+    );
+    k.assign("dms-carrier", "dms", ROOT);
+    k.add_task(
+        "rec",
+        "r1",
+        json!({ "subject": "s", "status": "open", "role": "dms:intakeResponsible" }),
+        json!({}),
+    );
+    k.objects.borrow_mut().get_mut("rec").unwrap()["parts"]
+        .as_array_mut()
+        .unwrap()
+        .push(json!({ "type": "dms:Record", "attributes": {} }));
+    // the kernel asks `delete` on every type, the marker included
+    let delete = json!({ "op": "delete", "id": "rec" });
+    assert_eq!(
+        err(k.order_as("dms-carrier", &json!([delete])))["error_id"],
+        "rights.denied"
+    );
+    assert!(k.objects.borrow().contains_key("rec"));
+    // detaching the task first takes the marker with it
+    k.order_as(
+        "dms-carrier",
+        &json!([{ "op": "detach", "id": "rec", "type": TASK }, delete]),
+    )
+    .unwrap();
+    assert!(!k.objects.borrow().contains_key("rec"));
+}
+
+/// The parameters of an upgrade from `from`.
+fn upgrade_from(from: &str) -> Value {
+    json!({ "on": "upgrade", "module": "tasks", "from": from, "to": "0.8.0-alpha.1" })
+}
+
+#[test]
+fn the_upgrade_marks_open_tasks_of_earlier_versions() {
+    let k = Kernel::with(vec![
+        legacy(task_view("a", json!({ "subject": "s", "status": "open" }))),
+        legacy(task_view("b", json!({ "subject": "s", "status": "done" }))),
+        legacy(attached(
+            "r",
+            "mail:Mail",
+            json!({ "subject": "s", "status": "done", "role": "mail:processOwner" }),
+            json!({}),
+        )),
+        task_view("c", json!({ "subject": "s", "status": "waiting" })),
+        {
+            let mut f = legacy(task_view("f", json!({ "subject": "s", "status": "open" })));
+            f["frozen"] = json!(true);
+            f
+        },
+    ]);
+    let h = k.handle(SYSTEM, declared("markOpenTasks"));
+    let r = mark_open_tasks(&h, &upgrade_from("0.7.0-alpha.12")).unwrap();
+    assert_eq!(r["marked"], json!(["a", "r"]));
+    assert_eq!(r["frozen"], 1);
+    assert_eq!(r["failed"], json!([]));
+    assert!(r.get("more").is_none());
+    for id in ["a", "r", "c"] {
+        assert!(part(&k.obj(id), OPEN).is_some(), "{id}");
+    }
+    for id in ["b", "f"] {
+        assert!(part(&k.obj(id), OPEN).is_none(), "{id}");
+    }
+    // run again (a section twice), and from this version on: nothing to do
+    let again = mark_open_tasks(&h, &upgrade_from("0.7.0-alpha.12")).unwrap();
+    assert_eq!(again["marked"], json!([]));
+    assert_eq!(
+        mark_open_tasks(&h, &upgrade_from("0.8.0-alpha.1")).unwrap(),
+        json!({ "skipped": "current" })
+    );
+}
+
+#[test]
+fn marking_open_tasks_works_in_sections() {
+    let objects: Vec<Value> = (0..120)
+        .map(|i| {
+            legacy(task_view(
+                &format!("t{i:03}"),
+                json!({ "subject": "s", "status": "open" }),
+            ))
+        })
+        .collect();
+    let k = Kernel::with(objects);
+    let h = k.handle(SYSTEM, declared("markOpenTasks"));
+    let first = mark_open_tasks(&h, &upgrade_from("0.7.0-alpha.12")).unwrap();
+    assert_eq!(first["more"], true);
+    assert_eq!(first["marked"].as_array().unwrap().len(), 50);
+    let mut params = upgrade_from("0.7.0-alpha.12");
+    params["state"] = first["state"].clone();
+    let mut marked = 50;
+    loop {
+        let r = mark_open_tasks(&h, &params).unwrap();
+        marked += r["marked"].as_array().unwrap().len();
+        if r.get("more").is_none() {
+            break;
+        }
+        params["state"] = r["state"].clone();
+    }
+    assert_eq!(marked, 120);
+}
+
+#[test]
+fn any_step_on_an_object_of_an_earlier_version_attaches_the_marker() {
+    let mut deadline = legacy(task_view("d", json!({ "subject": "s", "status": "open" })));
+    deadline["parts"]
+        .as_array_mut()
+        .unwrap()
+        .push(json!({ "type": DEADLINE, "attributes": { "direction": "for_us" } }));
+    let k = Kernel::with(vec![
+        deadline,
+        legacy(attached(
+            "m",
+            "mail:Mail",
+            json!({ "subject": "s", "status": "open", "role": "mail:processOwner" }),
+            json!({}),
+        )),
+        carrier("mail-carrier", "mail"),
+    ]);
+    k.order_as(
+        "caller",
+        &json!([{ "op": "update", "id": "d", "types": { DEADLINE: { "effect": "Penalty" } } }]),
+    )
+    .unwrap();
+    assert!(part(&k.obj("d"), OPEN).is_some());
+    k.order_as(
+        "mail-carrier",
+        &json!([{ "op": "update", "id": "m", "types": { "mail:Mail": { "state": "x" } } }]),
+    )
+    .unwrap();
+    assert!(part(&k.obj("m"), OPEN).is_some());
+}
+
+#[test]
+fn where_the_carrier_cannot_read_the_task_closing_still_works_and_says_so() {
+    let mut k = started();
+    k.hidden.insert(SYSTEM, ["t1".to_string()].into());
+    let r = k
+        .request("owner", "complete", &json!({ "id": "t1" }))
+        .unwrap();
+    assert_eq!(r["next"], "new-1");
+    // doneAt is written by the account of the order, the marker cannot be kept
+    assert_eq!(k.attr("t1", "doneAt"), "2026-11-27T15:00:00Z");
+    assert!(part(&k.obj("t1"), OPEN).is_some());
+    assert!(
+        k.log
+            .borrow()
+            .iter()
+            .any(|(who, ops)| *who == "owner" && ops.to_string().contains("doneAt"))
+    );
+    // the hook says so
+    let k = Kernel::with(vec![task_view(
+        "t",
+        json!({ "subject": "s", "status": "done" }),
+    )]);
+    let mut k = k;
+    k.hidden.insert(SYSTEM, ["t".to_string()].into());
+    let r = step(&k, "caller", &update_with("t", json!({ "status": "done" }))).unwrap();
+    assert_eq!(r["marker"], "not_readable");
+    assert_eq!(k.attr("t", "doneAt"), "2026-11-27T15:00:00Z");
+}
+
+#[test]
+fn attaching_another_modules_type_to_a_task_in_a_tree_is_refused() {
+    let mut k = Kernel::with(vec![
+        {
+            let mut t = task_view("child", json!({ "subject": "c", "status": "open" }));
+            t["references"] = json!({ "parent": ["top"] });
+            t
+        },
+        {
+            let mut t = task_view("top", json!({ "subject": "t", "status": "open" }));
+            t["references"] = json!({ "subtasks": ["child"] });
+            t
+        },
+        carrier("dms-carrier", "dms"),
+    ]);
+    k.creators = ["dms-carrier"].into();
+    let attach =
+        |id: &str| json!([{ "op": "attach", "id": id, "type": "dms:Record", "values": {} }]);
+    assert_eq!(
+        err_id(k.order_as("dms-carrier", &attach("child"))),
+        "tasks.part_not_allowed"
+    );
+    assert_eq!(
+        err_id(k.order_as("dms-carrier", &attach("top"))),
+        "tasks.subtask_not_allowed"
+    );
+    assert!(part(&k.obj("top"), "dms:Record").is_none());
+    // a type of tasks or base is no other module's
+    k.order_as(
+        "dms-carrier",
+        &json!([{ "op": "attach", "id": "top", "type": DEADLINE, "values": { "direction": "for_us" } }]),
+    )
+    .unwrap();
+}
+
+#[test]
+fn an_occurrence_under_another_modules_task_gets_its_successor_without_that_parent() {
+    let k = started();
+    k.objects.borrow_mut().insert(
+        "proj".into(),
+        attached(
+            "proj",
+            "mail:Mail",
+            json!({ "subject": "p", "status": "open" }),
+            json!({ "subtasks": ["t1"], "assignees": ["p2"] }),
+        ),
+    );
+    let r = k
+        .request("owner", "complete", &json!({ "id": "t1" }))
+        .unwrap();
+    assert_eq!(r["next"], "new-1");
+    assert_eq!(r["parentLeft"], json!(["proj"]));
+    assert_eq!(k.attr("t1", "status"), "done");
+    assert_eq!(k.refs("new-1", "parent"), json!([]));
+    assert_eq!(k.refs("new-1", "assignees"), json!(["p1"]));
+}
+
+#[test]
+fn done_at_written_with_the_closing_counts_as_closing() {
+    let k = started();
+    k.order_as(
+        "owner",
+        &json!([{ "op": "update", "id": "t1", "types": { TASK: { "status": "done", "doneAt": "2026-11-20T08:00:00Z" } } }]),
+    )
+    .unwrap();
+    assert_eq!(k.attr("t1", "doneAt"), "2026-11-20T08:00:00Z");
+    assert_eq!(k.occurrences("t1"), vec!["new-1".to_string()]);
+    assert!(part(&k.obj("t1"), OPEN).is_none());
+}
+
+#[test]
+fn a_task_created_closed_is_not_closed_again_by_switching() {
+    let mut k = Kernel::with(vec![]);
+    k.creators = ["caller"].into();
+    k.order_as(
+        "caller",
+        &json!([{ "op": "create", "ref": "t", "room": "r1", "types": { TASK: { "subject": "s", "status": "done" } } }]),
+    )
+    .unwrap();
+    let id = "new-1";
+    assert!(k.attr(id, "doneAt").is_null());
+    assert!(part(&k.obj(id), OPEN).is_none());
+    for status in ["cancelled", "done"] {
+        k.order_as("caller", &json!([status_op(id, status)]))
+            .unwrap();
+        assert!(k.attr(id, "doneAt").is_null(), "{status}");
+    }
+}
+
+#[test]
+fn an_order_that_only_unlinks_runs_no_check() {
+    let k = Kernel::with(vec![
+        {
+            let mut t = task_view("t", json!({ "subject": "s", "status": "open" }));
+            t["references"] = json!({ "assignees": ["p1"] });
+            t
+        },
+        other("p1"),
+    ]);
+    k.order_as(
+        "caller",
+        &json!([{ "op": "unlink", "id": "t", "end": "assignees" }]),
+    )
+    .unwrap();
+    assert!(k.check_pages.borrow().is_empty());
 }

@@ -109,7 +109,7 @@ test("assignee and escalation act only at tasks-trays", () => {
 
 test("onTaskStep and checkTasks are for hooks only, only onTaskStep impersonates, none is a data source, setParent, trayRooms and hasParent are not declared", () => {
   const ops = entries(moduleTs, "operations");
-  for (const name of ["onTaskStep", "checkTasks", "unlinkRoleSeries"]) {
+  for (const name of ["onTaskStep", "checkTasks", "unlinkRoleSeries", "markOpenTasks"]) {
     assert.ok(ops.has(name), `${name} is declared`);
     assert.match(ops.get(name), /hookOnly:\s*true/, name);
   }
@@ -171,13 +171,19 @@ test("one hook runs after every step of a task, one at the end of the order, non
 test("the marker tasks:Open is a facet that holds its object open and moves with it", () => {
   const types = readFileSync(root + "i3cm/types/tasks.ts", "utf8");
   assert.match(stripComments(types), /@ns\("tasks"\)\s*@requires\(Task\)\s*@noFreeze\s*@movesWithHost\s*export class Open \{\}/);
-  // only the module's account attaches and detaches it
+  // only the module's account attaches it; whoever may delete tasks deletes it with its object
   const profiles = block(moduleTs, "profiles");
   const system = profiles.match(/name:\s*"system"[\s\S]*?\] \},/);
   assert.match(system[0], /"tasks:Open"/);
   const worker = profiles.match(/name:\s*"worker"[\s\S]*?\] \},/);
   const open = [...worker[0].matchAll(/\{[^{}]*"tasks:Open"[^{}]*\}/g)].map((m) => m[0]).join(" ");
-  assert.doesNotMatch(open, /"create"|"delete"/);
+  assert.doesNotMatch(open, /"create"/);
+  assert.match(open, /"delete"/);
+  // the upgrade marks the open tasks of earlier versions
+  const hooks = block(moduleTs, "hooks");
+  for (const on of ["activate", "upgrade"]) {
+    assert.match(hooks, new RegExp(`\\{\\s*on:\\s*"${on}",\\s*op:\\s*"markOpenTasks"\\s*\\}`), on);
+  }
 });
 
 test("the module needs kernel 0.13.0", () => {

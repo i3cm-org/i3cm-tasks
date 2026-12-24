@@ -16,6 +16,7 @@ code is in the kernel's
 | `onSeriesStart` | filter hook: `@seriesRoot`, `enter` | `on_series_start` |
 | `onSeriesEnd` | filter hook: `@seriesRoot`, `leave` | `on_series_end` |
 | `unlinkRoleSeries` | lifecycle hook only (`hookOnly`): `activate` and `upgrade`, as `tasks:system` | `unlink_role_series` |
+| `markOpenTasks` | lifecycle hook only (`hookOnly`): `activate` and `upgrade`, as `tasks:system` | `mark_open_tasks` |
 
 Every operation runs as one order in the identity of whoever runs it (caller, order of the hook,
 generator owner, or the carrier for the schedule and the lifecycle hooks). Calling an operation needs no right of its own;
@@ -23,7 +24,7 @@ each read and write inside is checked against that identity. Only `onTaskStep` i
 `impersonates` (for the carrier `tasks:system`); `checkTasks` runs as that carrier anyway, as the
 kernel runs every transaction hook. None is a data source (`dataSource`).
 
-- `onTaskStep`, `checkTasks` and `unlinkRoleSeries` are marked `hookOnly`: only their hooks run them. A request, a schedule or a call from module
+- `onTaskStep`, `checkTasks`, `unlinkRoleSeries` and `markOpenTasks` are marked `hookOnly`: only their hooks run them. A request, a schedule or a call from module
   code is refused by the kernel with `module.hook_only` (400) before it runs, and `GET /v1/modules`
   leaves it out. To complete a task from outside, call `complete` or set
   `status` to `done`; to cancel it, set `status` to `cancelled`.
@@ -54,6 +55,7 @@ Answers and errors are JSON. Errors of the module carry `error_id`, `status`, `d
 |---|---|
 | `"next": null` | no series, or the task is not the current occurrence, or it was advanced already |
 | `"next": "<id>", "due": "<date>"` | the next occurrence was created at once; for a task due on a day `"dueDate": "<day>"` instead of `due` |
+| `"next": "<id>", …, "parentLeft": ["<task>"]` | as above, but created without the parent named: that parent is the task of another module's object, which takes no subtasks (an occurrence an earlier version hung there) |
 | `"next": null, "pending": true` | the generator creates it at its next hourly run, or once the rights fit |
 | `"next": null, "seriesEnded": true` | `COUNT` or `UNTIL` is used up; the generator was removed |
 | `"next": null, "seriesEnded": true, "frozen": true` | the template or the parent of the occurrence is frozen; the generator was removed ([frozen series](#frozen-series)) |
@@ -116,30 +118,47 @@ order:
   without a `role`: `tasks.subtask_not_allowed` (`params`: `id`, `type`, `subtask`). The task
   belongs to that module, which detaches it once its cause is gone; subtasks would hold it.
 
-**It writes the step's consequences**, as the carrier `tasks:system`, one operation per order and
-only what is missing; each of these writes runs the hooks again, and they find nothing more to do:
+**It writes the step's consequences**, one operation per order and only what is missing; each of
+these writes runs the hooks again, and they find nothing more to do. The task's own attributes are
+written in the identity of the step, which wrote the task part and so may write it (a step that
+wrote other types only, such as `tasks:Deadline`, leaves them); the marker is written as the
+carrier `tasks:system`:
 
-- closed (`done` or `cancelled`) by the step without `doneAt`: sets `doneAt`, then runs the series
-  step: the next occurrence is created at once when the closer owns the series generator and may
-  create it, and `advancedAt` marks the closed occurrence. A closer without that right closes the
-  task all the same; no occurrence is created, `advancedAt` stays empty, and the generator creates
-  it at its next run. A rule that is used up (`COUNT`, `UNTIL`) only marks `advancedAt` and removes
-  the generator. An unusable rule does not block the status change (`"skipped":
-  "tasks.unsupported_rrule"` in the answer). `advancedAt` makes sure closing, opening and closing
-  again, also within one order, never creates a second occurrence; from `done` to `cancelled` or
-  back creates none;
+- closed (`done` or `cancelled`) by the step: a task that was open before (the marker shows it)
+  gets `doneAt` unless the step wrote it, then the series step runs: the next occurrence is
+  created at once when the closer owns the series generator and may create it, and `advancedAt`
+  marks the closed occurrence. A closer without that right closes the task all the same; no
+  occurrence is created, `advancedAt` stays empty, and the generator creates it at its next run.
+  A rule that is used up (`COUNT`, `UNTIL`) only marks `advancedAt` and removes the generator. An
+  unusable rule does not block the status change (`"skipped": "tasks.unsupported_rrule"` in the
+  answer). `advancedAt` makes sure closing, opening and closing again, also within one order,
+  never creates a second occurrence. From `done` to `cancelled` or back is no closing, nor is a
+  task created closed: neither gets `doneAt` nor an occurrence;
 - open (`open`, `in_progress`, `waiting`) but with `doneAt`: clears `doneAt`;
 - not `waiting` but with `waitingFor`: clears `waitingFor`;
 - open or with a `role` but without the marker `tasks:Open`: attaches it; closed without a role but
-  with the marker: detaches it ([types](types.md#tasksopen));
-- `tasks:Task` detached: detaches `tasks:Open` and, where the object carries it, `tasks:Escalation`
-  in the same order;
+  with the marker: detaches it ([types](types.md#tasksopen)). Any step on the object counts, an
+  update of `tasks:Deadline` or of another module's type included;
+- `tasks:Task` detached: detaches `tasks:Open` in the same order (and an escalation facet, once a
+  later version brings that type);
 - **attaching again:** a `tasks:Task` that is attached again may bring back its old values on
-  kernels up to 0.12.8. After an attach `onTaskStep` first clears what the attach did not write of
-  the task's run (`description`, `due`, `dueDate`, `deferredTo`, `followUpAt`, `plannedAt`,
-  `doneAt`, `waitingFor`, `origin`, `recurrence`, `advancedAt`, `escalatedAt`) and opens a task
-  brought back `done` or `cancelled` when the attach names no status. A role brought back is
-  cleared only when the module's own carrier attaches.
+  kernels up to 0.12.8. After an attach `onTaskStep` first clears, as the carrier, what the attach
+  did not write of the task's run (`description`, `due`, `dueDate`, `deferredTo`, `followUpAt`,
+  `plannedAt`, `doneAt`, `waitingFor`, `origin`, `recurrence`, `advancedAt`, `escalatedAt`) and
+  opens a task brought back `done` or `cancelled` when the attach names no status. A role brought
+  back is cleared only when the module's own carrier attaches.
+
+**Where the carrier cannot read the object** (a room of another module that `tasks:system` holds
+no profile in, a hidden object) the marker is not kept: it stays as it is, the answer says
+`"marker": "not_readable"`, and a task closed there keeps holding its object open. Whether the
+task was open before is then told by an empty `doneAt`. Facets a detached task leaves behind there
+are detached in the identity of the step, which then needs `delete` on them; otherwise the kernel
+refuses the order (`tasks:Open` requires `tasks:Task`). `checkTasks` does not see such objects
+either. Give `tasks:system` a profile there, or keep tasks in rooms it reads.
+
+**Another module's type attached** to an object with a task makes the task that module's: the step
+refuses it when the task has no role and hangs under a parent (`tasks.part_not_allowed`), and when
+the task has subtasks (`tasks.subtask_not_allowed`).
 
 So setting `status` to `done` by form, view, `PATCH` or file has the same effect as `complete`, and
 setting it to `cancelled` closes the task the same way: a series goes on with its next occurrence.
@@ -171,7 +190,9 @@ the end state of a task in `changed`:
   one with a role: `tasks.open_marker` (`params`: `id`, `open`, `marker`). `onTaskStep` keeps it in
   step, so this only refuses an order that writes the marker by hand.
 
-Answer `{"ok": true, "checked", "page"}`. A deleted object is skipped.
+An order that only attached or detached types other than `tasks:Task` (the marker, another
+module's type) is held to the marker only. Answer `{"ok": true, "checked", "page"}`. A deleted
+object is skipped, and so is one the carrier cannot read (see above).
 
 ## Series
 
@@ -341,7 +362,8 @@ same parent" as another (planned):
 2. **Completing can fail:** someone who may create tasks only in single rooms and does not read the
    room of the occurrence (for example a room below the one they are assigned at) is told yes beside
    the occurrence, but may not create in `tasks`; the kernel refuses the order with `rights.denied`.
-   For the owner of the series this makes completing fail (also a status change through `onDone`);
+   For the owner of the series this makes completing fail (also a status change, through the hook
+   of that version);
    for others the next occurrence stays pending, and `advance` fails; after three failed runs in a
    row the generator rests until resumed.
 3. **One room instead of all:** an occurrence that lies in several rooms gets a successor in one.
@@ -439,6 +461,28 @@ of such a task. The hook removes these links:
 
 It answers `{unlinked: [{id, ends}], failed: [{id, error}]}` for its section, with `more: true`
 and `state: {after}` while tasks are left. Tasks without a role are not touched, series included.
+
+## `markOpenTasks` (lifecycle hook)
+
+Since 0.8.0-alpha.1. Runs when the module is activated or a new version of it arrives, as
+`tasks:system`, inside the order of the module sync. It attaches the marker `tasks:Open` to every
+task that is open or has a `role` and does not carry it yet (tasks of earlier versions). Until the
+hooks ran for the installed version the kernel runs no order of others that would run the module's
+hooks (`module.upgrade_pending`), so after it every open task the carrier can read carries the
+marker.
+
+- an `upgrade` from 0.8.0-alpha.1 or later ends at once (`{skipped: "current"}`);
+- otherwise it reads the tasks in sections (at most 500 tasks and 50 orders each; the kernel
+  commits each section and calls the hook again with `state`); a section that runs twice finds
+  nothing left;
+- a frozen task is left out and counted in `frozen`: it cannot change any more. A marker the kernel
+  refuses (such as `lock.held`) fails the whole section, although the hook catches it and names
+  the task in `failed`: the kernel fails the outer order with any refused inner one. The sync then
+  stays undone until the cause is gone and starts again at that task;
+- a task the carrier cannot read is not found and stays without the marker.
+
+It answers `{marked: [ids], frozen, failed: [{id, error}]}` for its section, with `more: true` and
+`state: {after}` while tasks are left.
 
 ## Errors
 

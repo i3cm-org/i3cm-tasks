@@ -131,8 +131,13 @@ Attaching, with an assignee in the same order, and taking the task off again:
 Before detaching a task with people in `assignees`, unlink all its ends (`assignees`,
 `escalateTo`, `concerns`, `editor`, and any other end the task holds) in the same order, before
 the `detach`: the kernel refuses to detach a type whose ends are still linked
-(`reference.type_lost`). Detaching `tasks:Task` also detaches the marker `tasks:Open` and, where
-the object carries it, `tasks:Escalation`; the module needs no rights on either.
+(`reference.type_lost`). Detaching `tasks:Task` also detaches the marker `tasks:Open` (as the
+account of `tasks`, so the module needs no rights on it), and an escalation facet once a later
+version brings that type.
+
+**Deleting an object that carries a task.** The kernel asks `delete` on every type of an object it
+deletes, the marker included. Either detach `tasks:Task` first (in the same order, before the
+`delete`; the marker goes with it), or give the module's account `delete` on `tasks:Open` too.
 
 ### Rights
 
@@ -144,9 +149,12 @@ The task part grants nothing; rights come only from profiles.
 - The profile that stands for the role gives `read` and `write` on `tasks:Task`, and what the module
   wants to show of its own types, in those rooms. The tenant decides who holds it. Writing only the
   task part needs `write` on `tasks:Task`, not on the module's type.
-- Neither needs rights on the marker `tasks:Open`: the module `tasks` attaches and detaches it
-  itself. A profile that should let its holder write the whole object (every type it carries) adds
-  `read` and `write` on `tasks:Open`.
+- Attaching, updating and detaching the task need no rights on the marker `tasks:Open`: the
+  module `tasks` attaches and detaches it itself. Deleting the whole object needs `delete` on it
+  (or detach the task first, above). A profile that should let its holder write the whole object
+  (every type it carries) adds `read` and `write` on `tasks:Open`.
+- Where the account of `tasks` cannot read the object (a room it holds no profile in, a hidden
+  object), the marker is not kept: see [operations](operations.md#ontaskstep-object-hook).
 - Assignees and escalation targets are only named: in the interim version they read the object only
   through a profile they hold (see [README](../../README.md)). Holders of `tasks:reader` and
   `tasks:worker`, which act from the root room, read or write the task part of attached tasks too.
@@ -225,10 +233,12 @@ kernel refuses to freeze it, or a whole it is part of, with `object.no_freeze` (
 `type`, `id`, `whole`) while an open task is in it. A closed task of one's own, with all its
 subtasks closed, freezes as before.
 
-Nobody else attaches or detaches it: profiles give `read` (`tasks:reader`) and `write`
-(`tasks:worker`, so that whoever may write a task may still write the whole object); only the
-module's account has `create` and `delete`. `checkTasks` refuses an order that leaves it out of
-step with the task (`tasks.open_marker`). Tasks of earlier versions get it with their next change.
+Nobody else attaches it: profiles give `read` (`tasks:reader`), `write` and `delete`
+(`tasks:worker`, so that whoever may write or delete a task may still write or delete the whole
+object: the kernel asks `delete` on every type of an object it deletes); only the module's account
+has `create`. `checkTasks` refuses an order that leaves it out of step with the task
+(`tasks.open_marker`). Tasks of earlier versions get it from the lifecycle hook `markOpenTasks`
+when the module is upgraded ([operations](operations.md#markopentasks-lifecycle-hook)).
 
 ## `tasks:Tray` (planned)
 
