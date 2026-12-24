@@ -28,18 +28,17 @@ kernel can group by either of two attributes.
 | `open` | `tasks:Task` | every task that is not closed (neither done nor cancelled) | status |
 | `roles` | `tasks:Task` | open tasks with a `role` (attached by other modules) | `role` |
 | `projects` | `tasks:Task` | top-level tasks with subtasks (any status) | status |
-| `escalated` | `tasks:Task` | open tasks with `tasks:Escalation` or (from an earlier version) `escalatedAt` | due day |
+| `escalated` | `tasks:Task` | open tasks with `tasks:Escalation` or (from an earlier version) `escalatedAt` | none (a group by due day would leave out tasks due on a day) |
 | `escalatedToMe` | `tasks:Task` | open tasks with `escalateTo = %me` (before and after escalation) | due day |
 
 Every view shows only what the caller may read; the filter narrows, it grants nothing.
 
 **Nodes.** Task views share one node definition (`taskNode`): attributes `subject`, `status`,
-`due`, `dueDate`, `deferredTo`, `followUpAt`, `plannedAt`, `waitingFor`, `escalatedAt`, `escalationAt` and
-`escalationReason` (of `tasks:Escalation`), `role` and `subtaskCount`
+`due`, `dueDate`, `deferredTo`, `followUpAt`, `plannedAt`, `waitingFor`, `escalatedAt`, `role` and `subtaskCount`
 (`subtasks.count()`); sub-nodes `subtasks` as a folder that accepts dropped tasks
 (`dropType: "tasks:Task"`); tabs `subtasks` (columns subject, status, due), `assignees`,
 `concerns` and `escalateTo`. The deadline views use `deadlineNode`: attributes `subject`, `due`, `dueDate`,
-`direction`, `reminderAt`, `status`, `basis`, `escalatedAt`, `escalationAt`, `escalationReason`; tabs `assignees`, `concerns`,
+`direction`, `reminderAt`, `status`, `basis`, `escalatedAt`; tabs `assignees`, `concerns`,
 `escalateTo`; no sub-nodes.
 
 ## Snippet templates
@@ -48,7 +47,9 @@ Every view shows only what the caller may read; the filter narrows, it grants no
 shown above the tabs of a node. They contain no code:
 
 - task views (`mine`, `due`, `upcoming`, `overdue`, `resubmissions`, `followUps`, `open`, `projects`):
-  status, due date, number of subtasks; `escalated` adds the escalation date (of either form) and its reason, `roles` the role;
+  status, due date, number of subtasks; `escalated` adds `escalatedAt` of an earlier version, `roles` the role. A node path names only
+  attributes of the node's type, its supertypes and its host: the attributes of `tasks:Escalation`,
+  an attachable facet, cannot be shown in a node, only filtered on;
 - deadline views (`deadlines`, `deadlineReminders`): due date, direction, reminder date;
 - every snippet ends with `<base-action op="tasks/complete" params='{"id": "{id}"}'>`, the "Done"
   button, which calls [`complete`](operations.md#complete).

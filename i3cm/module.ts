@@ -13,7 +13,9 @@ export const color = { start: 1 };
  * `tasks:Open` and the record `tasks:Escalation` are read and written (as part of writing the whole
  * object) by whoever works on tasks, and deleted by whoever may delete tasks (the kernel asks
  * `delete` on every type of an object it deletes; detaching the escalation arms it again); only the
- * module's account attaches them.
+ * module's account attaches them. `write` on the record is there for `may(id, "write")`, which
+ * asks every type of the object; `onTaskStep` refuses an update of the record by anyone but the
+ * module's account.
  */
 export const profiles: ProfileDef[] = [
   { name: "reader", rights: [

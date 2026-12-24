@@ -1112,8 +1112,8 @@ fn needs_create(template: &str) -> String {
 /// The marker facet a task carries while it is open or has a responsible role: `@noFreeze`, so
 /// the kernel does not freeze its object (or the whole it is part of) while work is left.
 pub const OPEN: &str = "tasks:Open";
-/// The escalation of a task as a facet of its own (`at`, `targets`, `reason`), attached by
-/// `escalate`; it is detached together with `tasks:Task`.
+/// The escalation of a task as a facet of its own (`escalationAt`, `escalationTargets`,
+/// `escalationReason`), attached by `escalate`; it is detached together with `tasks:Task`.
 pub const ESCALATION: &str = "tasks:Escalation";
 
 /// The values of `tasks:Task` the operation behind a hook call wrote: `op.types` of a create, an
@@ -1172,6 +1172,7 @@ pub fn on_task_step(host: &dyn Host, params: &Value) -> Result<Value, String> {
         _ => {}
     }
     let kind = params["op"]["op"].as_str().unwrap_or("");
+    check_escalation_writer(host, params, id, kind)?;
     // whether the task was open before the step, as the marker shows it: read before anything is
     // written; `None` when the module's account cannot read the object
     let was_open = match host.as_carrier("system").and_then(|c| c.get(id)) {
@@ -1235,6 +1236,47 @@ pub fn on_task_step(host: &dyn Host, params: &Value) -> Result<Value, String> {
         }
     }
     Ok(out)
+}
+
+/// Whether the handle's identity is the module's own account `tasks:system`.
+fn is_module_account(host: &dyn Host) -> bool {
+    host.as_carrier("system")
+        .is_ok_and(|carrier| carrier.me() == host.me())
+}
+
+/// The record of an escalation is the module's: only its account writes `tasks:Escalation`
+/// (`tasks.escalation_reserved`; detaching it, which arms the escalation again, stays open to
+/// whoever may), and nobody sets `escalatedAt` of an earlier version any more
+/// (`tasks.escalated_at_reserved`; clearing it, which arms the escalation again, stays open).
+fn check_escalation_writer(
+    host: &dyn Host,
+    params: &Value,
+    id: &str,
+    kind: &str,
+) -> Result<(), String> {
+    let sets_escalated_at = written(params)
+        .and_then(|w| w.get("escalatedAt"))
+        .is_some_and(|v| !v.is_null());
+    let writes_record = kind == "update" && params["op"]["types"].get(ESCALATION).is_some();
+    if !(sets_escalated_at || writes_record) || is_module_account(host) {
+        return Ok(());
+    }
+    if writes_record {
+        return Err(error_with(
+            "tasks.escalation_reserved",
+            422,
+            "the record of an escalation is written only by the module",
+            "Leave tasks:Escalation as it is, or detach it to escalate the task again.",
+            json!({ "id": id }),
+        ));
+    }
+    Err(error_with(
+        "tasks.escalated_at_reserved",
+        422,
+        "escalatedAt is no longer set; the module records an escalation in tasks:Escalation",
+        "Leave escalatedAt out, or clear it (null) to escalate the task again.",
+        json!({ "id": id }),
+    ))
 }
 
 /// `tasks:Task` was detached: the module's facets that need it go with it (the marker
@@ -2159,10 +2201,12 @@ fn latest_occurrence(host: &dyn Host, template: &str) -> Result<Option<String>, 
 }
 
 /// Deadlines against us whose reminder date has come (or, without one, whose due date passed),
-/// neither escalated by this version (`escalationAt` of `tasks:Escalation`) nor by an earlier one
-/// (`escalatedAt`).
-pub const ESCALATE_DEADLINES: &str = "direction = 'against_us' and status != 'done' and status != 'cancelled' and escalatedAt.empty() and escalationAt.empty() and (reminderAt <= now() or (reminderAt.empty() and (dueDate < today() or due < now()))) and _frozen = false";
-/// Overdue tasks; those with a deadline facet are left to `ESCALATE_DEADLINES`.
+/// not escalated by an earlier version (`escalatedAt`). The attributes of `tasks:Escalation` are
+/// not known on `tasks:Deadline` (it is attachable to the task, not to the deadline): `escalate`
+/// passes over the deadlines that carry it.
+pub const ESCALATE_DEADLINES: &str = "direction = 'against_us' and status != 'done' and status != 'cancelled' and escalatedAt.empty() and (reminderAt <= now() or (reminderAt.empty() and (dueDate < today() or due < now()))) and _frozen = false";
+/// Overdue tasks, escalated neither by this version (`escalationAt` of `tasks:Escalation`) nor by
+/// an earlier one (`escalatedAt`); those with a deadline facet are left to `ESCALATE_DEADLINES`.
 /// A task due on a day is overdue from the next day on, in the tenant's time zone.
 pub const ESCALATE_TASKS: &str = "(dueDate < today() or due < now()) and status != 'done' and status != 'cancelled' and escalatedAt.empty() and escalationAt.empty() and _frozen = false";
 /// Tasks an earlier version escalated (`escalatedAt`) that can still change: the stock the
@@ -2171,12 +2215,25 @@ pub const LEGACY_ESCALATED: &str = "escalatedAt.exists() and _frozen = false";
 
 /// Milliseconds into a call (module code has 10 s) after which `escalate` begins no further task:
 /// what is left follows in the next run. One task takes a transaction of its own (begin, one
-/// order, end), measured at well under a second.
-pub const ESCALATE_UNTIL_MS: u64 = 7_000;
+/// order, end), measured at well under a second. Escalation comes first; the migration has the
+/// rest of the call.
+pub const ESCALATE_UNTIL_MS: u64 = 4_000;
 /// Milliseconds into a call after which the migration writes no further order into its section
 /// and ends it. The end checks every task of the section (`checkTasks`), work of about the size
 /// of writing them, so it fits in the rest of the call.
-pub const MIGRATE_UNTIL_MS: u64 = 3_000;
+pub const MIGRATE_UNTIL_MS: u64 = 6_000;
+/// Milliseconds the migration gives the tasks of a refused section, one per transaction, before it
+/// leaves the rest to the next run; never past `CALL_UNTIL_MS`.
+pub const MIGRATE_ALONE_MS: u64 = 1_000;
+/// Milliseconds into a call after which `escalate` begins no transaction at all.
+pub const CALL_UNTIL_MS: u64 = 7_000;
+/// Seconds an open transaction of the module's must be old before a run takes it for a leftover
+/// and rolls it back: a younger one may belong to a call that still runs (a direct call beside the
+/// schedule).
+pub const LEFTOVER_AGE_S: i64 = 15;
+/// Most entries of `skipped` and `failed` in an answer; beyond it the answer counts them
+/// (`skippedCount`, `failedCount`).
+pub const REPORT_MAX: usize = 50;
 /// Most tasks one section of the migration (one transaction) takes.
 pub const MIGRATE_SECTION: usize = 300;
 /// Tasks per order within a section.
@@ -2328,9 +2385,14 @@ fn tx_id(answer: &Value) -> Result<String, String> {
 
 /// Opens a transaction of the module's own, as the handle's account.
 fn tx_begin(host: &dyn Host) -> Result<String, TxFailure> {
-    host.begin_transaction(&json!({ "ttl": TX_TTL }))
-        .and_then(|t| tx_id(&t))
-        .map_err(TxFailure::Begin)
+    let answer = match host.begin_transaction(&json!({ "ttl": TX_TTL })) {
+        // a tenant whose limit lies below our lifetime: the kernel's default then
+        Err(e) if error_id(&e).as_deref() == Some("tx.bad_ttl") => {
+            host.begin_transaction(&json!({}))
+        }
+        other => other,
+    };
+    answer.and_then(|t| tx_id(&t)).map_err(TxFailure::Begin)
 }
 
 /// One order in transaction `tx`. A refused order has aborted the transaction, unless the error is
@@ -2349,9 +2411,15 @@ fn tx_order(host: &dyn Host, tx: &str, ops: Vec<Value>) -> Result<(), TxFailure>
 /// Ends transaction `tx`: what it wrote becomes valid at once, or (on a failure, which aborts it)
 /// nothing of it.
 fn tx_end(host: &dyn Host, tx: &str) -> Result<(), TxFailure> {
-    host.end_transaction(tx, &json!({}))
-        .map(|_| ())
-        .map_err(TxFailure::Write)
+    match host.end_transaction(tx, &json!({})) {
+        Ok(_) => Ok(()),
+        Err(e) => {
+            // a refused end has aborted it (then `tx.not_open`); one that failed otherwise (a
+            // temporary conflict, a timeout) would stay open until its deadline
+            let _ = host.rollback_transaction(tx);
+            Err(TxFailure::Write(e))
+        }
+    }
 }
 
 /// Writes `ops` in a transaction of their own: begin, one order, end.
@@ -2363,16 +2431,20 @@ fn write_alone(host: &dyn Host, ops: Vec<Value>) -> Result<(), TxFailure> {
 
 /// Rolls back the module's transactions of this account left open: by a call that ran out of time
 /// between opening and ending one. The module keeps no transaction open across calls, so every
-/// open one is such a leftover. Answers how many it rolled back.
+/// open one older than `LEFTOVER_AGE_S` is such a leftover; a younger one may belong to a call
+/// that still runs, and one without a readable `created` is left alone. Answers how many it rolled
+/// back.
 fn roll_back_leftovers(host: &dyn Host) -> usize {
     let Ok(list) = host.transactions(&json!({ "state": "open" })) else {
         return 0;
     };
+    let before = host.now() - Duration::seconds(LEFTOVER_AGE_S);
     list["items"]
         .as_array()
         .into_iter()
         .flatten()
         .filter(|t| t["state"] == "open")
+        .filter(|t| time(t.get("created")).is_some_and(|c| c <= before))
         .filter_map(|t| t["id"].as_str())
         .filter(|id| host.rollback_transaction(id).is_ok())
         .count()
@@ -2381,11 +2453,16 @@ fn roll_back_leftovers(host: &dyn Host) -> usize {
 // ---------- escalation ----------
 
 /// Why a task is escalated: `overdue` once its due date (or day) lies before `at`, else
-/// `reminder` (the reminder date of a deadline came first).
-fn escalation_reason(task: &Map<String, Value>, at: DateTime<Utc>) -> &'static str {
+/// `reminder` (the reminder date of a deadline came first). Only a deadline has a reminder date:
+/// a task without the facet is always escalated as overdue.
+fn escalation_reason(task: &Map<String, Value>, at: DateTime<Utc>, deadline: bool) -> &'static str {
     let overdue = time(task.get("due")).is_some_and(|d| d < at)
         || day(task.get("dueDate")).is_some_and(|d| d < at.date_naive());
-    if overdue { "overdue" } else { "reminder" }
+    if overdue || !deadline {
+        "overdue"
+    } else {
+        "reminder"
+    }
 }
 
 /// The facet `tasks:Escalation` as attached: `escalationTargets` are the IDs of `escalateTo` as text, so
@@ -2432,11 +2509,7 @@ fn escalate_one(
     let assignees = read("assignees")?;
     let targets = read("escalateTo")?;
     // an overdue task is escalated as such; a deadline may come by its reminder date
-    let reason = if deadline {
-        escalation_reason(task, now)
-    } else {
-        "overdue"
-    };
+    let reason = escalation_reason(task, now, deadline && part(&view, DEADLINE).is_some());
     let mut ops = vec![escalation_op(id, &stamp(now), &targets, reason)];
     for target in targets.iter().filter(|t| !assignees.contains(t)) {
         ops.push(
@@ -2445,6 +2518,34 @@ fn escalate_one(
     }
     write_alone(host, ops)?;
     Ok(Outcome::Escalated)
+}
+
+/// A list of an answer that keeps at most `REPORT_MAX` entries and counts all of them.
+#[derive(Default)]
+struct Capped {
+    items: Vec<Value>,
+    count: usize,
+}
+
+impl Capped {
+    fn push(&mut self, v: Value) {
+        self.count += 1;
+        if self.items.len() < REPORT_MAX {
+            self.items.push(v);
+        }
+    }
+
+    fn is_empty(&self) -> bool {
+        self.count == 0
+    }
+
+    /// Puts the list into `out` under `key`, and `<key>Count` when entries were left out.
+    fn put(&self, out: &mut Value, key: &str) {
+        out[key] = json!(self.items);
+        if self.count > self.items.len() {
+            out[format!("{key}Count")] = json!(self.count);
+        }
+    }
 }
 
 /// Schedule `escalate` (hourly, as the module's account `tasks:system`): escalates overdue tasks and
@@ -2459,30 +2560,40 @@ fn escalate_one(
 /// one and one the module's account may not write. The run begins no task after
 /// `ESCALATE_UNTIL_MS` (`stopped: "deadline"`); the rest follows in the next run, which finds it by
 /// the same condition. A run whose transactions cannot be opened stops with that error id in
-/// `stopped`.
+/// `stopped`. A query the kernel refuses ends only its own pass (`queryFailed`, `stopped:
+/// "query"`); the other pass and the migration still run.
 ///
-/// Before it escalates, the run rolls back transactions an earlier run left open (`leftovers`) and
-/// turns tasks an earlier version escalated into the new form (`migrate_escalations`, `migration`).
+/// First the run rolls back transactions an earlier run left open (`leftovers`); after escalating
+/// it turns tasks an earlier version escalated into the new form with the rest of the call
+/// (`migrate_escalations`, `migration`).
 ///
 /// Answers `{escalated: [id, …], skipped: [{id, reason}, …], failed: [{id, error}, …], stopped}`
-/// with `reason` one of `gone`, `frozen`, `not_writable`; `migration` and `leftovers` only when
-/// there was something to report.
+/// with `reason` one of `gone`, `frozen`, `not_writable`; `skippedCount` and `failedCount` when
+/// more than `REPORT_MAX` entries were left out; `queryFailed`, `migration` and `leftovers` only
+/// when there was something to report.
 pub fn escalate(host: &dyn Host) -> Result<Value, String> {
     let leftovers = roll_back_leftovers(host);
-    let migration = migrate_escalations(host);
     let now = host.now();
     let mut done: Vec<String> = vec![];
-    let mut skipped = vec![];
-    let mut failed = vec![];
-    let mut seen: Vec<String> = vec![];
-    let mut stopped = migration.stopped.clone();
+    let mut skipped = Capped::default();
+    let mut failed = Capped::default();
+    let mut query_failed = vec![];
+    let mut stopped: Option<String> = None;
+    // no transaction can be opened: the migration would fail alike
+    let mut no_transactions = false;
     'scan: for (t, wh, deadline) in [
         (DEADLINE, ESCALATE_DEADLINES, true),
         (TASK, ESCALATE_TASKS, false),
     ] {
         let mut after = Value::Null;
-        while stopped.is_none() {
-            let page = host.query(t, &json!({ "where": wh, "after": after, "limit": 100 }))?;
+        loop {
+            let page = match host.query(t, &json!({ "where": wh, "after": after, "limit": 100 })) {
+                Ok(p) => p,
+                Err(e) => {
+                    query_failed.push(json!({ "type": t, "error": error_id_of(e) }));
+                    continue 'scan;
+                }
+            };
             for item in page["items"].as_array().into_iter().flatten() {
                 if !deadline && part(item, DEADLINE).is_some() {
                     continue;
@@ -2490,17 +2601,13 @@ pub fn escalate(host: &dyn Host) -> Result<Value, String> {
                 if part(item, ESCALATION).is_some() {
                     continue;
                 }
-                let Some(id) = item["id"]
-                    .as_str()
-                    .filter(|id| !seen.iter().any(|s| s == id))
-                else {
+                let Some(id) = item["id"].as_str() else {
                     continue;
                 };
                 if host.elapsed_ms() >= ESCALATE_UNTIL_MS {
                     stopped = Some("deadline".into());
                     break 'scan;
                 }
-                seen.push(id.to_string());
                 match escalate_one(host, id, now, deadline) {
                     Ok(Outcome::Nothing) => {}
                     Ok(Outcome::Skipped(reason)) => {
@@ -2512,6 +2619,7 @@ pub fn escalate(host: &dyn Host) -> Result<Value, String> {
                     }
                     Err(TxFailure::Begin(e)) => {
                         stopped = Some(error_id(&e).unwrap_or(e));
+                        no_transactions = true;
                         break 'scan;
                     }
                 }
@@ -2522,8 +2630,23 @@ pub fn escalate(host: &dyn Host) -> Result<Value, String> {
             }
         }
     }
-    let mut out =
-        json!({ "escalated": done, "skipped": skipped, "failed": failed, "stopped": stopped });
+    if stopped.is_none() && !query_failed.is_empty() {
+        stopped = Some("query".into());
+    }
+    let migration = if no_transactions {
+        Migration::default()
+    } else {
+        migrate_escalations(host)
+    };
+    if stopped.is_none() {
+        stopped = migration.stopped.clone();
+    }
+    let mut out = json!({ "escalated": done, "stopped": stopped });
+    skipped.put(&mut out, "skipped");
+    failed.put(&mut out, "failed");
+    if !query_failed.is_empty() {
+        out["queryFailed"] = json!(query_failed);
+    }
     if !migration.is_empty() {
         out["migration"] = migration.answer();
     }
@@ -2540,23 +2663,29 @@ pub fn escalate(host: &dyn Host) -> Result<Value, String> {
 struct Migration {
     migrated: usize,
     sections: usize,
-    skipped: Vec<Value>,
-    failed: Vec<Value>,
-    /// Set when no transaction could be opened: the run stops altogether.
+    /// Sections the kernel refused and that were rolled back.
+    discarded: usize,
+    skipped: Capped,
+    failed: Capped,
+    /// Set when no transaction could be opened.
     stopped: Option<String>,
 }
 
 impl Migration {
     fn is_empty(&self) -> bool {
         self.migrated == 0
+            && self.discarded == 0
             && self.skipped.is_empty()
             && self.failed.is_empty()
             && self.stopped.is_none()
     }
 
     fn answer(&self) -> Value {
-        json!({ "migrated": self.migrated, "sections": self.sections,
-            "skipped": self.skipped, "failed": self.failed })
+        let mut out = json!({ "migrated": self.migrated, "sections": self.sections,
+            "discarded": self.discarded });
+        self.skipped.put(&mut out, "skipped");
+        self.failed.put(&mut out, "failed");
+        out
     }
 
     fn stop(&mut self, e: String) {
@@ -2564,33 +2693,35 @@ impl Migration {
     }
 }
 
-/// The operations that turn one task of an earlier version into the new form: `tasks:Escalation`
-/// with `at = escalatedAt`, `targets` its `escalateTo` and `reason` by its due date, then
-/// `escalatedAt` cleared. A task that carries the facet already only gets `escalatedAt` cleared.
-/// `None` when the task is not to be migrated (frozen, or without `escalatedAt`).
-fn migration_ops(host: &dyn Host, item: &Value, id: &str) -> Result<Option<Vec<Value>>, String> {
-    let Some(task) = part(item, TASK) else {
-        return Ok(None);
-    };
-    let Some(at) = time(task.get("escalatedAt")) else {
-        return Ok(None);
-    };
-    if is_frozen(item) {
-        return Ok(None);
-    }
-    let clear = json!({ "op": "update", "id": id, "types": { TASK: { "escalatedAt": null } } });
-    if part(item, ESCALATION).is_some() {
-        return Ok(Some(vec![clear]));
-    }
-    let targets = end_of(host, item, id, "escalateTo")?;
-    let attach = escalation_op(id, &stamp(at), &targets, escalation_reason(task, at));
-    Ok(Some(vec![attach, clear]))
-}
-
 /// One task of the migration, ready to be written, or why it is left as it is.
 enum Step {
     Write(String, Vec<Value>),
     Skip(String, &'static str),
+}
+
+/// What turns one task of an earlier version into the new form: `tasks:Escalation` with
+/// `escalationAt = escalatedAt`, `escalationTargets` its `escalateTo` and `escalationReason` by its
+/// due date, then `escalatedAt` cleared. A task that carries the facet already only gets
+/// `escalatedAt` cleared. `None` when the task is not to be migrated (frozen, or without
+/// `escalatedAt`); a value of `escalatedAt` that is no time is skipped (`unreadable`).
+fn migration_step(host: &dyn Host, item: &Value, id: &str) -> Result<Option<Step>, String> {
+    let Some(task) = part(item, TASK) else {
+        return Ok(None);
+    };
+    if task.get("escalatedAt").is_none_or(Value::is_null) || is_frozen(item) {
+        return Ok(None);
+    }
+    let Some(at) = time(task.get("escalatedAt")) else {
+        return Ok(Some(Step::Skip(id.to_string(), "unreadable")));
+    };
+    let clear = json!({ "op": "update", "id": id, "types": { TASK: { "escalatedAt": null } } });
+    if part(item, ESCALATION).is_some() {
+        return Ok(Some(Step::Write(id.to_string(), vec![clear])));
+    }
+    let targets = end_of(host, item, id, "escalateTo")?;
+    let reason = escalation_reason(task, at, part(item, DEADLINE).is_some());
+    let attach = escalation_op(id, &stamp(at), &targets, reason);
+    Ok(Some(Step::Write(id.to_string(), vec![attach, clear])))
 }
 
 /// The next tasks to migrate after `after`, at most `limit`, with their operations. Tasks the
@@ -2605,31 +2736,34 @@ fn next_steps(host: &dyn Host, after: &Value, limit: usize) -> Result<(Vec<Step>
         let Some(id) = item["id"].as_str() else {
             continue;
         };
-        let Some(ops) = migration_ops(host, item, id)? else {
-            continue;
+        let step = match migration_step(host, item, id)? {
+            Some(Step::Write(id, ops)) => match host.may(&id, &format!("write@{TASK}")) {
+                Ok(true) => Step::Write(id, ops),
+                Ok(false) => Step::Skip(id, "not_writable"),
+                Err(e) if is_not_found(&e) => Step::Skip(id, "gone"),
+                Err(e) => return Err(e),
+            },
+            Some(skip) => skip,
+            None => continue,
         };
-        match host.may(id, &format!("write@{TASK}")) {
-            Ok(true) => steps.push(Step::Write(id.to_string(), ops)),
-            Ok(false) => steps.push(Step::Skip(id.to_string(), "not_writable")),
-            Err(e) if is_not_found(&e) => steps.push(Step::Skip(id.to_string(), "gone")),
-            Err(e) => return Err(e),
-        }
+        steps.push(step);
     }
     let next = page["next"].clone();
     Ok((steps, next))
 }
 
 /// Turns tasks an earlier version escalated (`escalatedAt`, not frozen) into the new form
-/// (`migration_ops`), in sections: each section is one transaction of up to `MIGRATE_SECTION`
+/// (`migration_step`), in sections: each section is one transaction of up to `MIGRATE_SECTION`
 /// tasks, written in orders of `MIGRATE_BATCH`, and complete or not at all. A section takes no
 /// further order once the call has run `MIGRATE_UNTIL_MS`; then it ends, and the rest follows in
 /// the next run, found by the same condition (a converted task no longer has `escalatedAt`).
 ///
-/// A section the kernel refuses is rolled back and stays in the old form; its tasks are then tried
-/// one per transaction (until `ESCALATE_UNTIL_MS`), so that one task the kernel refuses holds back
-/// no other. Such a task is named in `failed` and tried again by the next run; until then it counts
-/// as escalated by its `escalatedAt`, as a frozen task does for good. A task the module's account
-/// may not write is named in `skipped`.
+/// A section the kernel refuses is rolled back (`discarded`) and stays in the old form; its tasks
+/// are then tried one per transaction for at most `MIGRATE_ALONE_MS` (and not past
+/// `CALL_UNTIL_MS`), so that one task the kernel refuses holds back no other. Such a task is named
+/// in `failed` and tried again by the next run; until then it counts as escalated by its
+/// `escalatedAt`, as a frozen task does for good. A task the module's account may not write, or
+/// whose `escalatedAt` is no time, is named in `skipped`.
 ///
 /// It runs in the hourly schedule, not in the module's `upgrade` hook: while the hooks of an
 /// upgrade run, the kernel refuses orders of the module's transactions that would run the
@@ -2692,6 +2826,7 @@ fn migrate_escalations(host: &dyn Host) -> Migration {
         }
         let Some(tx) = tx else {
             if let Some(e) = refused {
+                // the query was refused before anything was written
                 m.failed.push(json!({ "error": error_id_of(e) }));
             }
             return m;
@@ -2704,12 +2839,14 @@ fn migrate_escalations(host: &dyn Host) -> Migration {
         if outcome.is_ok() {
             m.migrated += section.len();
         } else {
+            m.discarded += 1;
             // an aborted transaction answers `tx.not_open`, which changes nothing
             let _ = host.rollback_transaction(&tx);
             // the section stays in the old form: its tasks one per transaction, so that the one
             // the kernel refuses holds back no other
+            let until = (host.elapsed_ms() + MIGRATE_ALONE_MS).min(CALL_UNTIL_MS);
             for (id, ops) in section {
-                if host.elapsed_ms() >= ESCALATE_UNTIL_MS {
+                if host.elapsed_ms() >= until {
                     return m;
                 }
                 match write_alone(host, ops) {

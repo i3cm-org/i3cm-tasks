@@ -134,9 +134,9 @@ deadlines against us whose reminder date has come (or, without one, whose due da
 and overdue tasks without a deadline facet. Each is escalated in a transaction of its own: it gets
 the record `tasks:Escalation` (when, to whom, why), and its `escalateTo` carriers are added to
 `assignees`, so the task shows in their `mine` view. A task the kernel refuses stays as it is; the
-others go on. The run begins no task after 7 s of its 10 s; the rest follows in the next run.
-Before that, the run turns the `escalatedAt` of earlier versions into the record, in sections of
-one transaction each.
+others go on. The run begins no task after 4 s of its 10 s; the rest follows in the next run.
+After that, with the rest of the call, the run turns the `escalatedAt` of earlier versions into
+the record, in sections of one transaction each.
 
 **Deadlines.** A deadline is not an object of its own: `tasks:Deadline` is attached to a task
 (`@requires(Task)`). Its date is the task's `due`. The views `deadlines` and `deadlineReminders`
@@ -147,8 +147,8 @@ carries it over to the next occurrence.
 
 | Limit | Value | Source |
 |---|---|---|
-| Escalation per run | no task begun after 7 s of the call (the rest in the next run) | `ESCALATE_UNTIL_MS` in `ops/logic/src/lib.rs` |
-| Migration of `escalatedAt` per section | 300 tasks in one transaction, orders of 25, no order after 3 s of the call | `MIGRATE_SECTION`, `MIGRATE_BATCH`, `MIGRATE_UNTIL_MS` |
+| Escalation per run | no task begun after 4 s of the call (the rest in the next run) | `ESCALATE_UNTIL_MS` in `ops/logic/src/lib.rs` |
+| Migration of `escalatedAt` per section | 300 tasks in one transaction, orders of 25, no order after 6 s of the call; tasks of a refused section one by one for at most 1 s | `MIGRATE_SECTION`, `MIGRATE_BATCH`, `MIGRATE_UNTIL_MS`, `MIGRATE_ALONE_MS` |
 | Delay of a pending next occurrence | up to one hour (generator rule `FREQ=HOURLY`) | `GENERATOR_RULE` |
 | Search for the next date of a rule | 1,000 periods; none found ends the series | `Rule::next_after` |
 | Dates per attribute and range in the calendar | 5,000 (5 pages of 1,000) | `PAGE`, `MAX_PAGES` in `calendar-model.ts` |

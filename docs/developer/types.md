@@ -70,7 +70,7 @@ The views by due day (`due`, `upcoming`, `overdue`, `escalatedToMe`) and the dea
 | `role?` | `string`, `@indexed` | Responsible role of a task another module attaches to an object of its process: a profile name `<ns>:<name>` of that module (since 0.7.0-alpha.1; see [Tasks from other modules](#tasks-from-other-modules)) |
 | `recurrence?` | `Recurrence` | RFC 5545 rule of a series, only on its template; only the [supported subset](operations.md#supported-rules) is accepted |
 | `advancedAt?` | `DateTime`, `@indexed` | On an occurrence: when the next occurrence was created after it, or the series ended with it. Guards against creating the next one twice |
-| `escalatedAt?` | `DateTime`, `@indexed` | When a version before 0.8.0-alpha.2 escalated the task. Since then an escalation is recorded in [`tasks:Escalation`](#tasksescalation); the schedule `escalate` turns the value into that facet and clears it ([operations](operations.md#escalate)). A frozen task keeps it for good. Either form counts as escalated |
+| `escalatedAt?` | `DateTime`, `@indexed` | When a version before 0.8.0-alpha.2 escalated the task. Since then an escalation is recorded in [`tasks:Escalation`](#tasksescalation); the schedule `escalate` turns the value into that facet and clears it ([operations](operations.md#escalate)). A frozen task keeps it for good. Either form counts as escalated. It can only be cleared (`tasks.escalated_at_reserved`) |
 
 `doneAt` and `advancedAt` are written by the module's code; they are ordinary attributes and can be
 written by anyone with write on the task. `escalatedAt` is no longer written by the module.
@@ -259,14 +259,17 @@ adds the targets to `assignees` ([operations](operations.md#escalate)).
   frozen.
 - **Rights.** Profiles give `read` (`tasks:reader`, and the tray profiles), `write` and `delete`
   (`tasks:worker`, so that whoever may write or delete a task may still write or delete the whole
-  object, and may detach the record to arm the escalation again); only the module's account has
-  `create`.
+  object — `may(id, "write")` asks every type of the object, as `setParent` and `adoptSeries` do —
+  and may detach the record to arm the escalation again); only the module's account has `create`.
+  An update of the record by anyone else is refused (`tasks.escalation_reserved`).
 - **With the task.** It goes when `tasks:Task` is detached, and with the object when it is
   deleted. It does not hold its object open: a closed, escalated task freezes as any other.
 - **Copies.** A copy of a task should start without the record; the kernel has no marker for types
   a copy leaves out yet, so the type carries none.
-- **Filters.** Its attributes are filtered by name on `tasks:Task` (`escalationAt.exists()`); the
-  prefix `escalation` keeps them apart from attributes of other modules' facets on tasks.
+- **Filters, not nodes.** Its attributes are filtered by name on `tasks:Task`
+  (`escalationAt.exists()`); the prefix `escalation` keeps them apart from attributes of other
+  modules' facets on tasks. They are not known on `tasks:Deadline`, and a node path of a view
+  cannot name them (paths start with a name of the node's type, its supertypes or its host).
 
 ## `tasks:Tray` (planned)
 

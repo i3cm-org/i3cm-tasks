@@ -216,3 +216,46 @@ test("the view of escalated tasks reads both forms", () => {
   assert.ok(escalated, "the aspect escalated is declared");
   assert.match(escalated[0], /escalatedAt\.exists\(\) or escalationAt\.exists\(\)/);
 });
+
+/** The attribute and reference-end names of each class in i3cm/types/tasks.ts, with the classes
+ *  it extends and the host it requires. Reverse ends (`Ref<T, "name">`) count for the target. */
+function typeNames() {
+  const code = stripComments(readFileSync(root + "i3cm/types/tasks.ts", "utf8"));
+  const types = new Map();
+  for (const m of code.matchAll(/((?:@\w+(?:\([^)]*\))?\s*)*)export class (\w+)(?:\s+extends\s+(\w+))?\s*\{([^}]*)\}/g)) {
+    const names = new Set();
+    for (const a of m[4].matchAll(/^\s*(?:@\w+(?:\([^)]*\))?\s+)*(\w+)[!?]?\s*:/gm)) names.add(a[1]);
+    const requires = /@requires\((\w+)\)/.exec(m[1]);
+    types.set(m[2], { names, supertype: m[3], host: requires && requires[1] });
+  }
+  for (const m of code.matchAll(/Ref<(\w+),\s*"(\w+)"/g)) {
+    if (types.has(m[1])) types.get(m[1]).names.add(m[2]);
+  }
+  return types;
+}
+
+test("node attributes name only names of the node's type, its supertypes or its host", () => {
+  const types = typeNames();
+  const reachable = (t, seen = new Set()) => {
+    const d = types.get(t);
+    if (!d || seen.has(t)) return seen;
+    seen.add(t);
+    for (const next of [d.supertype, d.host]) if (next) reachable(next, seen);
+    return seen;
+  };
+  const known = (t) => new Set([...reachable(t)].flatMap((x) => [...types.get(x).names]));
+  const aspects = stripComments(readFileSync(root + "i3cm/aspects/tasks.ts", "utf8"));
+  const nodes = { taskNode: "Task", deadlineNode: "Deadline" };
+  for (const [node, type] of Object.entries(nodes)) {
+    const m = aspects.match(new RegExp(`const ${node} = \\{\\s*attributes:\\s*\\{([^}]*)\\}`));
+    assert.ok(m, `${node} declares attributes`);
+    const names = known(type);
+    for (const a of m[1].matchAll(/\w+:\s*"([^"]+)"/g)) {
+      const first = a[1].split(".")[0];
+      assert.ok(first.startsWith("_") || names.has(first), `${node}: ${a[1]} starts with a name tasks:${type} does not have`);
+    }
+  }
+  // an attachable facet's attributes are filters only, never node paths
+  assert.ok(!known("Task").has("escalationAt"));
+  assert.ok(known("Deadline").has("status"));
+});

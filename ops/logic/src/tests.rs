@@ -173,6 +173,82 @@ impl Changed {
 /// and its placements.
 type Committed = (String, Option<Value>, Option<Vec<(String, String)>>);
 
+/// Attributes and reference ends of the module's types, as `i3cm/types/tasks.ts` declares them.
+const TASK_NAMES: [&str; 25] = [
+    "subject",
+    "description",
+    "status",
+    "due",
+    "dueDate",
+    "deferredTo",
+    "followUpAt",
+    "plannedAt",
+    "doneAt",
+    "waitingFor",
+    "origin",
+    "role",
+    "recurrence",
+    "assignees",
+    "editor",
+    "parent",
+    "subtasks",
+    "series",
+    "occurrences",
+    "current",
+    "currentOf",
+    "advancedAt",
+    "concerns",
+    "escalatedAt",
+    "escalateTo",
+];
+const DEADLINE_NAMES: [&str; 4] = ["direction", "reminderAt", "effect", "basis"];
+const ESCALATION_NAMES: [&str; 3] = ["escalationAt", "escalationTargets", "escalationReason"];
+
+/// The first name in filter `wh` the kernel cannot resolve on type `t`, as it resolves names: the
+/// type's own, its host's (`@requires`) and those of the types attachable to it. `tasks:Task` has
+/// the facets `tasks:Deadline`, `tasks:Open` and `tasks:Escalation`; `tasks:Deadline` has its own
+/// names and its host's, but nothing is attachable to it. Other types are not checked.
+fn unknown_name(t: &str, wh: &str) -> Option<String> {
+    let known: Vec<&str> = match t {
+        TASK => [&TASK_NAMES[..], &DEADLINE_NAMES, &ESCALATION_NAMES].concat(),
+        DEADLINE => [&TASK_NAMES[..], &DEADLINE_NAMES].concat(),
+        _ => return None,
+    };
+    let chars: Vec<char> = wh.chars().collect();
+    let mut i = 0;
+    let mut quoted = false;
+    while i < chars.len() {
+        let c = chars[i];
+        if c == '\'' {
+            quoted = !quoted;
+            i += 1;
+            continue;
+        }
+        if quoted || !(c.is_ascii_alphabetic() || c == '_' || c == '@' || c == '%') {
+            i += 1;
+            continue;
+        }
+        let start = i;
+        while i < chars.len()
+            && (chars[i].is_ascii_alphanumeric() || matches!(chars[i], '_' | '@' | '%' | ':'))
+        {
+            i += 1;
+        }
+        let name: String = chars[start..i].iter().collect();
+        let method = start > 0 && chars[start - 1] == '.';
+        let call = chars.get(i) == Some(&'(');
+        let skip = method
+            || call
+            || name.starts_with(['@', '%', '_'])
+            || ["and", "or", "not", "true", "false", "null", "days"].contains(&name.as_str())
+            || name.chars().all(|c| c.is_ascii_digit());
+        if !skip && !known.contains(&name.as_str()) {
+            return Some(name);
+        }
+    }
+    None
+}
+
 /// An explicit transaction of module code, as the kernel keeps it: the state it sees (the valid
 /// state at its begin with what it wrote), what it wrote, and what its orders changed for the
 /// transaction hook at its end. Everyone else sees the valid state; an object it wrote is locked
@@ -181,6 +257,8 @@ type Committed = (String, Option<Value>, Option<Vec<(String, String)>>);
 struct Tx {
     owner: &'static str,
     state: &'static str,
+    /// When it was opened (`created` in the kernel's list).
+    created: String,
     objects: BTreeMap<String, Value>,
     placements: BTreeMap<String, Vec<(String, String)>>,
     written: BTreeSet<String>,
@@ -299,6 +377,11 @@ struct Kernel {
     refs_block_delete: bool,
     /// Opening a transaction is refused (`server.busy`).
     refuse_begin: bool,
+    /// The tenant's limit of a transaction's lifetime in seconds (`tx.bad_ttl` above it); 0: an
+    /// hour.
+    tx_ttl_max: u64,
+    /// Queries on this type are refused (`query.bad_filter`).
+    refuse_query: Option<&'static str>,
 }
 
 struct As<'a> {
@@ -2070,6 +2153,16 @@ impl Host for As<'_> {
                     .to_string(),
             );
         }
+        if self.k.refuse_query == Some(t) {
+            return Err(json!({ "error_id": "query.bad_filter", "status": 400,
+                "params": { "where": wh } })
+            .to_string());
+        }
+        if let Some(name) = unknown_name(t, &wh) {
+            return Err(json!({ "error_id": "path.unknown_step", "status": 400,
+                "params": { "type": t, "name": name } })
+            .to_string());
+        }
         if wh == HELD_FILTER && self.k.no_named_filters {
             // laid out with spaces, as a kernel may answer
             return Err(serde_json::to_string_pretty(
@@ -2382,6 +2475,19 @@ impl Host for As<'_> {
         if k.refuse_begin {
             return Err(json!({ "error_id": "server.busy", "status": 409 }).to_string());
         }
+        let ttl_max = if k.tx_ttl_max == 0 {
+            3600
+        } else {
+            k.tx_ttl_max
+        };
+        if request["ttl"]
+            .as_u64()
+            .is_some_and(|t| t == 0 || t > ttl_max)
+        {
+            return Err(json!({ "error_id": "tx.bad_ttl", "status": 400,
+                "params": { "min": 1, "max": ttl_max } })
+            .to_string());
+        }
         let max = if k.tx_open_max == 0 {
             16
         } else {
@@ -2406,6 +2512,7 @@ impl Host for As<'_> {
             Tx {
                 owner: self.who,
                 state: "open",
+                created: stamp(self.now()),
                 objects: k.objects.borrow().clone(),
                 placements: k.placements.borrow().clone(),
                 written: BTreeSet::new(),
@@ -2474,7 +2581,9 @@ impl Host for As<'_> {
             .rev()
             .filter(|(_, t)| t.owner == self.who)
             .filter(|(_, t)| request["state"].as_str().is_none_or(|s| s == t.state))
-            .map(|(id, t)| json!({ "id": id, "state": t.state, "owner": t.owner }))
+            .map(|(id, t)| {
+                json!({ "id": id, "state": t.state, "owner": t.owner, "created": t.created })
+            })
             .collect();
         Ok(json!({ "items": items }))
     }
@@ -4208,7 +4317,9 @@ fn skipped_tasks_do_not_use_up_the_budget() {
     k.unwritable = (0..201).map(|i| format!("a{i:03}")).collect();
     let r = k.atomic(|| escalate(&k.who(SYSTEM))).unwrap();
     assert_eq!(r["escalated"], json!(["z"]));
-    assert_eq!(r["skipped"].as_array().unwrap().len(), 201);
+    // the answer names the first REPORT_MAX and counts them all
+    assert_eq!(r["skipped"].as_array().unwrap().len(), REPORT_MAX);
+    assert_eq!(r["skippedCount"], 201);
     assert_eq!(r["stopped"], Value::Null);
 }
 
@@ -7840,18 +7951,23 @@ fn a_run_stops_before_the_deadline_and_the_next_goes_on() {
         })
         .collect();
     let mut k = Kernel::with(tasks);
-    // a task takes half a second: 14 begin before 7 s
+    // a task takes half a second: 8 begin before 4 s
     k.tx_order_ms = 300;
     k.tx_end_ms = 200;
     let r = run_escalate(&k);
-    assert_eq!(r["escalated"].as_array().unwrap().len(), 14);
+    assert_eq!(r["escalated"].as_array().unwrap().len(), 8);
     assert_eq!(r["stopped"], "deadline");
-    assert_eq!(r["escalated"][13], "t13");
+    assert_eq!(r["escalated"][7], "t07");
+    for first in ["t08", "t16"] {
+        let r = run_escalate(&k);
+        assert_eq!(r["escalated"][0], first);
+        assert_eq!(r["escalated"].as_array().unwrap().len(), 8);
+    }
     let r = run_escalate(&k);
-    assert_eq!(r["escalated"][0], "t14");
-    assert_eq!(r["escalated"].as_array().unwrap().len(), 14);
-    let r = run_escalate(&k);
-    assert_eq!(r["escalated"], json!(["t28", "t29"]));
+    assert_eq!(
+        r["escalated"],
+        json!(["t24", "t25", "t26", "t27", "t28", "t29"])
+    );
     assert_eq!(r["stopped"], Value::Null);
 }
 
@@ -7898,10 +8014,17 @@ fn leftover_transactions_are_rolled_back_first() {
     system
         .order(&json!({ "ops": rename_op("a", "half done"), "transaction": tx }))
         .unwrap();
-    // `a` is locked by the leftover until it is rolled back
+    // a young one may belong to a call that still runs: it stays, and `a` stays locked
+    let r = run_escalate(&k);
+    assert!(r.get("leftovers").is_none());
+    assert_eq!(r["failed"], json!([{ "id": "a", "error": "lock.held" }]));
+    assert_eq!(k.txs_in("open"), 1);
+    // older than LEFTOVER_AGE_S it is a leftover
+    let later = system.now() + Duration::seconds(LEFTOVER_AGE_S + 1);
+    *k.today.borrow_mut() = Some(later);
     let r = run_escalate(&k);
     assert_eq!(r["leftovers"], 1);
-    assert_eq!(r["escalated"], json!(["a", "b", "c"]));
+    assert_eq!(r["escalated"], json!(["a"]));
     assert_eq!(k.attr("a", "subject"), Value::Null);
 }
 
@@ -8028,7 +8151,7 @@ fn the_migration_turns_escalated_at_into_the_record() {
     let r = run_escalate(&k);
     assert_eq!(
         r["migration"],
-        json!({ "migrated": 3, "sections": 1, "skipped": [], "failed": [] })
+        json!({ "migrated": 3, "sections": 1, "discarded": 0, "skipped": [], "failed": [] })
     );
     assert_eq!(r["escalated"], json!([]));
     assert_eq!(
@@ -8121,8 +8244,8 @@ fn the_migration_goes_in_sections_and_loses_no_task_at_their_borders() {
 #[test]
 fn the_migration_ends_its_section_in_time_and_the_next_run_goes_on() {
     let mut k = escalated_stock(320);
-    // an order of 25 tasks takes half a second: six fit before the migration's time is up
-    k.tx_order_ms = 500;
+    // an order of 25 tasks takes a second: six fit before the migration's time is up
+    k.tx_order_ms = 1000;
     let mut runs = vec![];
     loop {
         let r = run_escalate(&k);
@@ -8155,7 +8278,7 @@ fn a_refused_section_stays_old_and_its_tasks_go_one_by_one() {
         let r = run_escalate(&k);
         assert_eq!(
             r["migration"],
-            json!({ "migrated": 4, "sections": 1, "skipped": [], "failed": [{ "id": "e002", "error": refusal }] }),
+            json!({ "migrated": 4, "sections": 1, "discarded": 1, "skipped": [], "failed": [{ "id": "e002", "error": refusal }] }),
             "{how}"
         );
         assert_eq!(escalation(&k, "e002"), Value::Null);
@@ -8178,7 +8301,7 @@ fn the_migration_skips_a_task_the_module_may_not_write() {
     let r = run_escalate(&k);
     assert_eq!(
         r["migration"],
-        json!({ "migrated": 2, "sections": 1, "skipped": [{ "id": "e001", "reason": "not_writable" }], "failed": [] })
+        json!({ "migrated": 2, "sections": 1, "discarded": 0, "skipped": [{ "id": "e001", "reason": "not_writable" }], "failed": [] })
     );
     assert_eq!(k.attr("e001", "escalatedAt"), "2026-11-20T08:00:00Z");
 }
@@ -8213,4 +8336,181 @@ fn an_upgrade_or_a_run_on_an_empty_stock_does_nothing() {
     );
     assert_eq!(k.writes(), 0);
     assert!(k.txs.borrow().is_empty());
+}
+
+// ---------- review: queries, rights on the record, limits ----------
+
+#[test]
+fn the_filters_name_only_what_the_kernel_resolves_on_their_type() {
+    assert_eq!(unknown_name(DEADLINE, ESCALATE_DEADLINES), None);
+    assert_eq!(unknown_name(TASK, ESCALATE_TASKS), None);
+    assert_eq!(unknown_name(TASK, LEGACY_ESCALATED), None);
+    assert_eq!(unknown_name(TASK, MARK_FILTER), None);
+    // the record is attachable to the task, not to the deadline
+    assert_eq!(
+        unknown_name(DEADLINE, "escalationAt.empty()"),
+        Some("escalationAt".to_string())
+    );
+    assert_eq!(unknown_name(TASK, "status = 'unknownName'"), None);
+}
+
+#[test]
+fn a_refused_query_ends_only_its_own_pass() {
+    let mut objects = vec![deadline_task(
+        "d",
+        "against_us",
+        true,
+        json!({ "escalateTo": ["boss"] }),
+    )];
+    let mut t = task_view("t", json!({ "status": "open", "eligible": true }));
+    t["references"] = json!({ "escalateTo": ["boss"] });
+    objects.push(t);
+    objects.push(escalated_before(
+        "old",
+        "2026-11-20T08:00:00Z",
+        "2026-11-19T09:00:00Z",
+        json!([]),
+    ));
+    objects.push(other("boss"));
+    let mut k = Kernel::with(objects);
+    k.refuse_query = Some(DEADLINE);
+    let r = run_escalate(&k);
+    assert_eq!(r["escalated"], json!(["t"]));
+    assert_eq!(r["stopped"], "query");
+    assert_eq!(
+        r["queryFailed"],
+        json!([{ "type": DEADLINE, "error": "query.bad_filter" }])
+    );
+    // the migration still runs
+    assert_eq!(r["migration"]["migrated"], 1);
+    k.refuse_query = None;
+    let r = run_escalate(&k);
+    assert_eq!(r["escalated"], json!(["d"]));
+    assert_eq!(escalation(&k, "d")["escalationReason"], "reminder");
+    assert_eq!(r["stopped"], Value::Null);
+}
+
+#[test]
+fn only_the_module_writes_the_record_and_escalated_at_is_only_cleared() {
+    let k = world();
+    k.give_tray("h");
+    k.add_task(
+        "t",
+        "r1",
+        json!({ "status": "open", "escalatedAt": null }),
+        json!({ "assignees": ["h"] }),
+    );
+    // setting escalatedAt is refused, also to a worker; clearing it is not
+    let set = json!([{ "op": "update", "id": "t", "types": { TASK: { "escalatedAt": "2026-11-20T08:00:00Z" } } }]);
+    let e = k.who("worker").order(&set).unwrap_err();
+    assert!(e.contains("tasks.escalated_at_reserved"), "{e}");
+    let clear = json!([{ "op": "update", "id": "t", "types": { TASK: { "escalatedAt": null } } }]);
+    assert!(k.who("worker").order(&clear).is_ok());
+    // the module's account attaches the record; nobody else updates it
+    let attach = json!([{ "op": "attach", "id": "t", "type": ESCALATION, "values": {
+        "escalationAt": "2026-11-20T08:00:00Z", "escalationTargets": [], "escalationReason": "overdue" } }]);
+    k.who(SYSTEM).order(&attach).unwrap();
+    let update = json!([{ "op": "update", "id": "t", "types": { ESCALATION: { "escalationReason": "reminder" } } }]);
+    let e = k.who("worker").order(&update).unwrap_err();
+    assert!(e.contains("tasks.escalation_reserved"), "{e}");
+    assert_eq!(escalation(&k, "t")["escalationReason"], "overdue");
+    // detaching it arms the escalation again, for whoever may
+    let detach = json!([{ "op": "detach", "id": "t", "type": ESCALATION }]);
+    assert!(k.who("worker").order(&detach).is_ok());
+    assert_eq!(escalation(&k, "t"), Value::Null);
+}
+
+#[test]
+fn a_tenant_with_a_short_lifetime_gets_the_kernels_default() {
+    let mut k = three_overdue();
+    k.tx_ttl_max = 30;
+    let r = run_escalate(&k);
+    assert_eq!(r["escalated"], json!(["a", "b", "c"]));
+    assert_eq!(r["stopped"], Value::Null);
+}
+
+#[test]
+fn a_long_list_of_refusals_is_cut_and_counted() {
+    let mut objects: Vec<Value> = (0..60)
+        .map(|i| {
+            task_view(
+                &format!("t{i:02}"),
+                json!({ "status": "open", "eligible": true }),
+            )
+        })
+        .collect();
+    objects.push(other("boss"));
+    let mut k = Kernel::with(objects);
+    k.refuse = (0..60).map(|i| (format!("t{i:02}"), "lock.held")).collect();
+    let r = run_escalate(&k);
+    assert_eq!(r["failed"].as_array().unwrap().len(), REPORT_MAX);
+    assert_eq!(r["failedCount"], 60);
+    assert!(r.get("skippedCount").is_none());
+}
+
+#[test]
+fn a_task_without_a_deadline_is_migrated_as_overdue_and_an_unreadable_time_is_skipped() {
+    let mut odd = escalated_before(
+        "b",
+        "2026-11-20T08:00:00Z",
+        "2026-11-19T09:00:00Z",
+        json!([]),
+    );
+    odd["parts"][0]["attributes"]["escalatedAt"] = json!("yesterday");
+    let k = Kernel::with(vec![
+        // due after it was escalated, but no deadline: no reminder date to come by
+        escalated_before(
+            "a",
+            "2026-11-20T08:00:00Z",
+            "2026-11-30T09:00:00Z",
+            json!([]),
+        ),
+        odd,
+    ]);
+    let r = run_escalate(&k);
+    assert_eq!(
+        r["migration"],
+        json!({ "migrated": 1, "sections": 1, "discarded": 0,
+            "skipped": [{ "id": "b", "reason": "unreadable" }], "failed": [] })
+    );
+    assert_eq!(escalation(&k, "a")["escalationReason"], "overdue");
+    assert_eq!(k.attr("b", "escalatedAt"), "yesterday");
+}
+
+#[test]
+fn a_discarded_section_is_reported_even_when_nothing_was_migrated() {
+    let mut k = escalated_stock(3);
+    *k.refuse_end.borrow_mut() = Some(("e001".into(), "integrity.violated"));
+    // the tasks one by one would take longer than their window
+    k.tx_end_ms = 2 * MIGRATE_ALONE_MS;
+    let r = run_escalate(&k);
+    assert_eq!(r["migration"]["discarded"], 1);
+    assert_eq!(r["migration"]["migrated"], 1);
+    assert_eq!(k.txs_in("open"), 0);
+    assert_eq!(migrated(&k), 1);
+}
+
+#[test]
+fn escalation_comes_before_the_migration() {
+    let mut objects: Vec<Value> = (0..2)
+        .map(|i| {
+            task_view(
+                &format!("t{i}"),
+                json!({ "status": "open", "eligible": true }),
+            )
+        })
+        .collect();
+    objects.push(escalated_before(
+        "old",
+        "2026-11-20T08:00:00Z",
+        "2026-11-19T09:00:00Z",
+        json!([]),
+    ));
+    let mut k = Kernel::with(objects);
+    // escalating takes the whole migration window: the old form waits for the next run
+    k.tx_order_ms = MIGRATE_UNTIL_MS / 2;
+    let r = run_escalate(&k);
+    assert_eq!(r["escalated"], json!(["t0", "t1"]));
+    assert!(r.get("migration").is_none());
+    assert_eq!(k.attr("old", "escalatedAt"), "2026-11-20T08:00:00Z");
 }
