@@ -10,27 +10,36 @@ code is in the kernel's
 | `complete` | callers (REST, "Done" button) | `complete` |
 | `adoptSeries` | callers | `adopt_series` |
 | `advance` | the generator of each series, hourly | `advance` |
-| `escalate` | the schedule, hourly, as `tasks:system` | `escalate` |
+| `escalate` | the schedule, hourly, as `tasks:system` only (`impersonates: ["system"]`, to tell that identity) | `escalate` |
 | `onTaskStep` | object hook only (`hookOnly`, `impersonates: ["system"]`): `tasks:Task`, phase `after`, on `create`, `update`, `attach`, `detach`, and `link` at the ends `parent` and `subtasks`; phase `before` on `update` and `detach` (only reads) | `on_task_step` |
 | `checkTasks` | transaction hook only (`hookOnly`): `tasks:Task`, phase `transaction`, on `create`, `update`, `attach`, `detach`, `link` and `part` | `check_tasks` |
-| `onSeriesStart` | filter hook: `@seriesRoot`, `enter` | `on_series_start` |
-| `onSeriesEnd` | filter hook: `@seriesRoot`, `leave` | `on_series_end` |
+| `onSeriesStart` | filter hook only (`hookOnly`): `@seriesRoot`, `enter` | `on_series_start` |
+| `onSeriesEnd` | filter hook only (`hookOnly`): `@seriesRoot`, `leave` | `on_series_end` |
 | `unlinkRoleSeries` | lifecycle hook only (`hookOnly`): `activate` and `upgrade`, as `tasks:system` | `unlink_role_series` |
 | `markOpenTasks` | lifecycle hook only (`hookOnly`): `activate` and `upgrade`, as `tasks:system` | `mark_open_tasks` |
 
 Every operation runs as one order in the identity of whoever runs it (caller, order of the hook,
 generator owner, or the carrier for the schedule and the lifecycle hooks). Calling an operation needs no right of its own;
-each read and write inside is checked against that identity. Only `onTaskStep` is marked
-`impersonates` (for the carrier `tasks:system`); `checkTasks` runs as that carrier anyway, as the
-kernel runs every transaction hook. None is a data source (`dataSource`).
+each read and write inside is checked against that identity. Only `onTaskStep` and `escalate`
+are marked `impersonates` (for the carrier `tasks:system`): `onTaskStep` writes the module's own
+derived values as the carrier, `escalate` only tells whether it runs as the carrier;
+`checkTasks` runs as that carrier anyway, as the kernel runs every transaction hook. None is a
+data source (`dataSource`).
 
-- `onTaskStep`, `checkTasks`, `unlinkRoleSeries` and `markOpenTasks` are marked `hookOnly`: only their hooks run them. A request, a schedule or a call from module
-  code is refused by the kernel with `module.hook_only` (400) before it runs, and `GET /v1/modules`
-  leaves it out. To complete a task from outside, call `complete` or set
+- `onTaskStep`, `checkTasks`, `onSeriesStart`, `onSeriesEnd`, `unlinkRoleSeries` and
+  `markOpenTasks` are marked `hookOnly`: only their hooks run them. A request, a schedule or a call
+  from module code is refused by the kernel with `module.hook_only` (400) before it runs, and
+  `GET /v1/modules` leaves it out. To complete a task from outside, call `complete` or set
   `status` to `done`; to cancel it, set `status` to `cancelled`.
-- The other hook and schedule handlers (`onSeriesStart`, `onSeriesEnd`, `escalate`) can
-  still be called directly (`POST /v1/modules/tasks/ops/{op}`); they then do in the caller's identity
-  what the hook or schedule would do.
+- `escalate` is the schedule's operation; the kernel lets a schedule run no `hookOnly` operation,
+  so it is not marked. Any identity but the module's account `tasks:system` is refused with
+  `tasks.module_account_only` (403) before anything is read.
+
+**Rights.** Whoever acts, acts with their own rights. Hook handlers are `hookOnly`. The module's
+account writes only derived values of the module's own types (`doneAt`, `waitingFor`, the marker
+`tasks:Open`, the record `tasks:Escalation`). Where a right is missing, the module does not make up
+for it: the step is refused or the value is left as it is. Errors tell the caller only what it
+reads itself; what the module's account reads besides serves the decision, not the answer.
 - No operation moves a task under another parent or into another room. A subtask is hung under its
   parent in the order that creates it (a `link` of `parent`, which needs write on the parent).
 
@@ -138,19 +147,22 @@ order:
   a drone of one): `tasks.part_reserved` (`params`: `id`, `modules`). The carrier of any module
   whose type the object carries counts, e.g. `tpl` on a `dms:Document` or `dms` on a `mail:Mail`.
   An object whose types the identity sees are each writable for it, but not the whole object,
-  carries a type it cannot see and counts as another module's (`modules` then empty). Deleting
+  carries a type it cannot see and counts as another module's. `modules` names only the modules
+  whose types the identity reads (empty when it reads none; also when the identity reads nothing of
+  the object after the detach). Deleting
   the whole object is not checked; it needs the rights on every type it carries anyway. A task of
   one's own about such an object is a `tasks:Task` object of its own that refers to it with
   `concerns`;
 - a task without a `role` at an object that carries a type of another module (also one the
   identity cannot see) is created, attached or linked under a parent: `tasks.part_not_allowed`
-  (`params`: `id`, `type`, `parent`; `type` is `null` for a type the identity cannot see). Through
+  (`params`: `id`, `type`, `parent`; `type` is a type of another module the identity reads, else
+  the role of another module, else `null`). Through
   `parent` the object would become a part of the parent's whole and be read and deleted with it.
   Orders that only update such an object are not held to it;
 - a subtask is linked under a task at an object that carries a type of another module (also one
   the identity cannot see), with or without a `role`, or under a task with a role of another
-  module: `tasks.subtask_not_allowed` (`params`: `id`, `type`, `subtask`; `type` is the role
-  for a task known by its role, `null` for a type the identity cannot see). The task
+  module: `tasks.subtask_not_allowed` (`params`: `id`, `type`, `subtask`; `type` is a type of
+  another module the identity reads, else the role for a task known by its role, else `null`). The task
   belongs to that module, which detaches it once its cause is gone; subtasks would hold it.
 
 **It writes the step's consequences**, one operation per order and only what is missing; each of
@@ -177,7 +189,8 @@ the carrier:
   update of `tasks:Deadline` or of another module's type included;
 - `tasks:Task` detached: detaches `tasks:Open` and `tasks:Escalation` in the same order;
 - **attaching again:** a `tasks:Task` that is attached again may bring back its old values on
-  kernels up to 0.12.8. After an attach `onTaskStep` first clears, as the carrier, what the attach
+  kernels up to 0.12.8. After an attach `onTaskStep` first clears, in the identity of the step,
+  what the attach
   did not write of the task's run (`description`, `due`, `dueDate`, `deferredTo`, `followUpAt`,
   `plannedAt`, `doneAt`, `waitingFor`, `origin`, `recurrence`, `advancedAt`, `escalatedAt`) and
   opens a task brought back `done` or `cancelled` when the attach names no status. A role brought
@@ -515,8 +528,9 @@ transactions.
 
 The carrier needs read and write on tasks (from `worker`), `create` on `tasks:Escalation`, read on
 `base:Carrier` (to link assignees) and read on `base:Registered` (to tell a module's carrier in
-`onTaskStep`). Called directly, `escalate` runs in the caller's identity and escalates only what
-the caller may read and write; its transactions are then the caller's.
+`onTaskStep`). Run by any other identity (a request `POST /v1/modules/tasks/ops/escalate`, a call
+from module code), `escalate` is refused with `tasks.module_account_only` (403) before it reads or
+writes anything.
 
 ## `unlinkRoleSeries` (lifecycle hook)
 
@@ -587,6 +601,7 @@ It answers `{marked: [ids], frozen, failed: [{id, error}]}` for its section, wit
 | `tasks.role_invalid` | 422 | `role` is not a profile name of a module whose type the object carries (`params`: `id`, `role`) |
 | `tasks.role_not_allowed` | 422 | a task with a `role` has a rule, a parent, subtasks or a link of a series, or a subtask is hung under it (`params`: `id`, `with`; `parent` in the second case) |
 | `tasks.part_reserved` | 422 | `tasks:Task` attached to or detached from an object carrying another module's type by someone who may neither write the whole object nor runs as the carrier of one of those modules (`params`: `id`, `modules`); also `tasks:Task` detached from a task with a role of another module by anyone but that module's carrier (checked before the detach) |
+| `tasks.module_account_only` | 403 | `escalate` run by any identity but the module's account `tasks:system` |
 | `tasks.part_not_allowed` | 422 | the task part of another module's object was hung under a task (`params`: `id`, `type`, `parent`) |
 | `tasks.subtask_not_allowed` | 422 | a subtask was hung under the task of another module's object (`params`: `id`, `type`, `subtask`) |
 | `tasks.escalation_reserved` | 422 | `tasks:Escalation` updated by someone other than the module's account; detaching it stays open (`params`: `id`) |

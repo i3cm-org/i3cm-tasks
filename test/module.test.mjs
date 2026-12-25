@@ -107,16 +107,32 @@ test("assignee and escalation act only at tasks-trays", () => {
   }
 });
 
-test("onTaskStep and checkTasks are for hooks only, only onTaskStep impersonates, none is a data source, setParent, trayRooms and hasParent are not declared", () => {
+test("every operation a hook runs is for hooks only, only onTaskStep and escalate impersonate, none is a data source, setParent, trayRooms and hasParent are not declared", () => {
   const ops = entries(moduleTs, "operations");
-  for (const name of ["onTaskStep", "checkTasks", "unlinkRoleSeries", "markOpenTasks"]) {
+  // whatever a hook or a lifecycle hook names, and nothing a schedule names
+  const hooked = new Set([...stripComments(moduleTs).matchAll(/\bop:\s*"([^"]+)"/g)].map((m) => m[1]));
+  const schedules = /^export\s+const\s+schedules\b.*$/m.exec(stripComments(moduleTs));
+  assert.ok(schedules, "module.ts declares schedules");
+  const scheduled = new Set([...schedules[0].matchAll(/\bop:\s*"([^"]+)"/g)].map((m) => m[1]));
+  assert.ok(scheduled.has("escalate"), "the schedule runs escalate");
+  for (const name of scheduled) hooked.delete(name);
+  for (const name of ["onTaskStep", "checkTasks", "onSeriesStart", "onSeriesEnd", "unlinkRoleSeries", "markOpenTasks"]) {
+    assert.ok(hooked.has(name), `${name} is run by a hook`);
+  }
+  for (const name of hooked) {
     assert.ok(ops.has(name), `${name} is declared`);
     assert.match(ops.get(name), /hookOnly:\s*true/, name);
   }
-  // onTaskStep settles a task's state as the module's carrier; checkTasks only reads
-  assert.match(ops.get("onTaskStep"), /impersonates:\s*\["system"\]/);
   for (const [name, def] of ops) {
-    if (name !== "onTaskStep") assert.doesNotMatch(def, /\bimpersonates\b/, name);
+    if (/hookOnly:\s*true/.test(def)) assert.ok(hooked.has(name), `${name} is run by a hook`);
+  }
+  // onTaskStep settles a task's state as the module's carrier; escalate only tells whether it
+  // runs as the module's account; checkTasks only reads
+  assert.match(ops.get("onTaskStep"), /impersonates:\s*\["system"\]/);
+  assert.match(ops.get("escalate"), /impersonates:\s*\["system"\]/);
+  assert.doesNotMatch(ops.get("escalate"), /\bhookOnly\b/);
+  for (const [name, def] of ops) {
+    if (name !== "onTaskStep" && name !== "escalate") assert.doesNotMatch(def, /\bimpersonates\b/, name);
   }
   for (const name of ["onDone", "checkRule"]) assert.equal(ops.has(name), false, `${name} is gone`);
   assert.doesNotMatch(block(moduleTs, "operations"), /\bdataSource\b/);

@@ -259,7 +259,7 @@ adds the targets to `assignees` ([operations](operations.md#escalate)).
   frozen.
 - **Rights.** Profiles give `read` (`tasks:reader`, and the tray profiles), `write` and `delete`
   (`tasks:worker`, so that whoever may write or delete a task may still write or delete the whole
-  object — `may(id, "write")` asks every type of the object, as `setParent` and `adoptSeries` do —
+  object — `may(id, "write")` asks every type of the object, as `adoptSeries` does —
   and may detach the record to arm the escalation again); only the module's account has `create`.
   An update of the record by anyone else is refused (`tasks.escalation_reserved`).
 - **With the task.** It goes when `tasks:Task` is detached, and with the object when it is

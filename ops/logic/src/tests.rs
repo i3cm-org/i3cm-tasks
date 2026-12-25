@@ -54,7 +54,7 @@ struct Ctx {
     read_only: bool,
 }
 
-const OPS: [Ctx; 14] = [
+const OPS: [Ctx; 13] = [
     Ctx {
         op: "unlinkRoleSeries",
         hook_only: true,
@@ -87,13 +87,13 @@ const OPS: [Ctx; 14] = [
     },
     Ctx {
         op: "onSeriesStart",
-        hook_only: false,
+        hook_only: true,
         impersonates: false,
         read_only: false,
     },
     Ctx {
         op: "onSeriesEnd",
-        hook_only: false,
+        hook_only: true,
         impersonates: false,
         read_only: false,
     },
@@ -112,7 +112,7 @@ const OPS: [Ctx; 14] = [
     Ctx {
         op: "escalate",
         hook_only: false,
-        impersonates: false,
+        impersonates: true,
         read_only: false,
     },
     Ctx {
@@ -131,12 +131,6 @@ const OPS: [Ctx; 14] = [
         op: "repairTrays",
         hook_only: false,
         impersonates: false,
-        read_only: false,
-    },
-    Ctx {
-        op: "setParent",
-        hook_only: false,
-        impersonates: true,
         read_only: false,
     },
 ];
@@ -335,9 +329,6 @@ struct Kernel {
     today: RefCell<Option<DateTime<Utc>>>,
     /// Views a query still returns for objects deleted since.
     ghosts: Vec<Value>,
-    /// Rooms are read as the earlier test kernel read them: by whoever holds an assignment at or
-    /// above them. Only for the tests of the dormant `setParent`, which was written for that.
-    rooms_from_above: std::cell::Cell<bool>,
     /// An object frozen by someone else right after a query found it, before the module reads it.
     freeze_after_query: RefCell<Option<String>>,
     /// An object frozen by someone else right after the module first reads it.
@@ -871,9 +862,6 @@ impl Kernel {
     /// holders has an assignment at the room itself, or a right to read `base:Room` in a room above
     /// it. A right at a room covers what lies in it and below it, not the room itself.
     fn sees_room(&self, who: &str, room: &str) -> bool {
-        if self.rooms_from_above.get() {
-            return self.reads_room(who, room);
-        }
         let mut holders = self.holders(who);
         holders.remove(EVERYONE);
         if self
@@ -1284,7 +1272,6 @@ fn dispatch(h: &As, op: &str, params: &Value) -> Result<Value, String> {
         "ensureTray" => ensure_tray_hook(h, params),
         "migrate" => migrate(h, params),
         "repairTrays" => repair_trays(h),
-        "setParent" => set_parent(h, params),
         other => panic!("no dispatch for {other}"),
     }
 }
@@ -3515,7 +3502,7 @@ fn escalation_marks_and_assigns_once() {
         other("p1"),
         other("boss"),
     ]);
-    let system = k.who(SYSTEM);
+    let system = k.handle(SYSTEM, declared("escalate"));
     let r = escalate(&system).unwrap();
     assert_eq!(
         r,
@@ -3574,7 +3561,9 @@ fn escalation_skips_a_frozen_or_unwritable_task() {
     // the middle one frozen: no candidate, not named
     let k = three_overdue();
     k.freeze("b");
-    let r = k.atomic(|| escalate(&k.who(SYSTEM))).unwrap();
+    let r = k
+        .atomic(|| escalate(&k.handle(SYSTEM, declared("escalate"))))
+        .unwrap();
     assert_eq!(
         r,
         json!({ "escalated": ["a", "c"], "skipped": [], "failed": [], "stopped": null })
@@ -3590,7 +3579,9 @@ fn escalation_skips_a_frozen_or_unwritable_task() {
     // frozen between the query and the order: skipped with the reason
     let k = three_overdue();
     *k.freeze_after_query.borrow_mut() = Some("b".into());
-    let r = k.atomic(|| escalate(&k.who(SYSTEM))).unwrap();
+    let r = k
+        .atomic(|| escalate(&k.handle(SYSTEM, declared("escalate"))))
+        .unwrap();
     assert_eq!(
         r,
         json!({ "escalated": ["a", "c"], "skipped": [{ "id": "b", "reason": "frozen" }], "failed": [], "stopped": null })
@@ -3602,7 +3593,9 @@ fn escalation_skips_a_frozen_or_unwritable_task() {
     // the middle one not writable for the carrier
     let mut k = three_overdue();
     k.unwritable = ["b".to_string()].into();
-    let r = k.atomic(|| escalate(&k.who(SYSTEM))).unwrap();
+    let r = k
+        .atomic(|| escalate(&k.handle(SYSTEM, declared("escalate"))))
+        .unwrap();
     assert_eq!(
         r,
         json!({ "escalated": ["a", "c"], "skipped": [{ "id": "b", "reason": "not_writable" }], "failed": [], "stopped": null })
@@ -3618,7 +3611,9 @@ fn a_frozen_overdue_deadline_is_no_candidate() {
         other("boss"),
     ]);
     k.freeze("d1");
-    let r = k.atomic(|| escalate(&k.who(SYSTEM))).unwrap();
+    let r = k
+        .atomic(|| escalate(&k.handle(SYSTEM, declared("escalate"))))
+        .unwrap();
     assert_eq!(
         r,
         json!({ "escalated": [], "skipped": [], "failed": [], "stopped": null })
@@ -3828,26 +3823,6 @@ fn a_task_with_a_facet_of_another_module_is_escalated() {
         json!({ "escalated": ["t"], "skipped": [], "failed": [], "stopped": null })
     );
     assert_eq!(k.refs("t", "assignees"), json!(["e"]));
-
-    // with the facet still there, a task part the identity may not write is skipped
-    let k = world();
-    k.give_tray("e");
-    k.add_task(
-        "t",
-        "r1",
-        json!({ "status": "open", "eligible": true }),
-        json!({ "escalateTo": ["e"] }),
-    );
-    k.objects.borrow_mut().get_mut("t").unwrap()["parts"]
-        .as_array_mut()
-        .unwrap()
-        .push(json!({ "type": "projects:Step", "attributes": {} }));
-    // an account that reads tasks but writes none
-    let r = k.request("reader", "escalate", &json!({})).unwrap();
-    assert_eq!(
-        r,
-        json!({ "escalated": [], "skipped": [{ "id": "t", "reason": "not_writable" }], "failed": [], "stopped": null })
-    );
 }
 
 #[test]
@@ -3899,10 +3874,40 @@ fn a_task_left_in_no_room_goes_to_the_fallback_room() {
 }
 
 #[test]
+fn only_the_modules_account_runs_the_escalation() {
+    let k = world();
+    k.give_tray("e");
+    k.add_task(
+        "t",
+        "r1",
+        json!({ "status": "open", "eligible": true }),
+        json!({ "escalateTo": ["e"] }),
+    );
+    for who in ["worker", "reader", "caller"] {
+        let e = err(k.request(who, "escalate", &json!({})));
+        assert_eq!(
+            (e["error_id"].clone(), e["status"].clone()),
+            (json!("tasks.module_account_only"), json!(403)),
+            "{who}"
+        );
+    }
+    // also when the caller's own handle may not impersonate
+    assert_eq!(
+        err_id(escalate(&k.who(SYSTEM))),
+        "tasks.module_account_only"
+    );
+    assert_eq!(k.writes(), 0);
+    assert_eq!(
+        k.request(SYSTEM, "escalate", &json!({})).unwrap()["escalated"],
+        json!(["t"])
+    );
+}
+
+#[test]
 fn only_operations_that_name_the_carrier_may_impersonate_it() {
     let k = world();
     let e = err(k
-        .handle(SYSTEM, declared("escalate"))
+        .handle(SYSTEM, declared("complete"))
         .carrier("system")
         .map(|_| json!({})));
     assert_eq!(e["error_id"], "module.impersonate_denied");
@@ -3925,7 +3930,7 @@ fn a_hook_only_operation_runs_only_as_a_hook() {
     k.objects.borrow_mut().get_mut("t").unwrap()["parts"][0]["attributes"]["status"] =
         json!("done");
     let params = update_with("t", json!({ "status": "done" }));
-    for op in ["onTaskStep", "checkTasks"] {
+    for op in ["onTaskStep", "checkTasks", "onSeriesStart", "onSeriesEnd"] {
         let e = err(k.request("worker", op, &params));
         assert_eq!(e["error_id"], "module.hook_only");
         assert_eq!(e["status"], 400);
@@ -4000,7 +4005,7 @@ fn frozen_objects_and_locks_stop_writing() {
 fn series_in_rooms() -> Kernel {
     let k = world();
     k.add_task("t1", "r1", json!({ "subject": "Monthly report", "status": "open", "recurrence": "FREQ=MONTHLY;BYDAY=1MO", "due": "2026-11-02T09:00:00Z" }), json!({ "assignees": ["h"] }));
-    k.request("worker", "onSeriesStart", &json!({ "id": "t1" }))
+    k.hook("worker", "onSeriesStart", &json!({ "id": "t1" }))
         .unwrap();
     k.write_attempts.borrow_mut().clear();
     k.reads.borrow_mut().clear();
@@ -4186,7 +4191,7 @@ fn a_generator_that_fails_three_times_rests_until_someone_adopts_the_series() {
     k.add_room("r1a", "r1a", Some("r1"));
     k.add_task("t1", "r1a", json!({ "subject": "Daily", "status": "done", "recurrence": "FREQ=DAILY", "due": "2026-11-02T09:00:00Z" }), json!({}));
     k.assign("w7", "worker", "r1");
-    k.request("w7", "onSeriesStart", &json!({ "id": "t1" }))
+    k.hook("w7", "onSeriesStart", &json!({ "id": "t1" }))
         .unwrap();
     for _ in 0..3 {
         assert_eq!(err_id(k.run_generator("t1").unwrap()), "rights.denied");
@@ -4209,7 +4214,7 @@ fn tasks_trays_is_never_chosen() {
     // a task created directly in tasks-trays; a holder of tasks:assignee there reaches it
     let k = world();
     k.add_task("t1", ROOM_TRAYS, json!({ "subject": "Weekly", "status": "open", "recurrence": "FREQ=WEEKLY", "due": "2026-11-02T09:00:00Z" }), json!({}));
-    k.request("worker", "onSeriesStart", &json!({ "id": "t1" }))
+    k.hook("worker", "onSeriesStart", &json!({ "id": "t1" }))
         .unwrap();
     k.assign("z", "assignee", ROOM_TRAYS);
     assert!(k.who("z").get("t1").is_ok());
@@ -4237,7 +4242,7 @@ fn a_creator_in_one_room_fails_to_complete_in_a_room_below_it() {
     k.add_room("r1a", "r1a", Some("r1"));
     k.add_task("t1", "r1a", json!({ "subject": "Daily", "status": "open", "recurrence": "FREQ=DAILY", "due": "2026-11-02T09:00:00Z" }), json!({}));
     k.assign("w7", "worker", "r1");
-    k.request("w7", "onSeriesStart", &json!({ "id": "t1" }))
+    k.hook("w7", "onSeriesStart", &json!({ "id": "t1" }))
         .unwrap();
     assert_eq!(k.who("w7").get("t1").unwrap()["rooms"], json!([]));
     assert_eq!(
@@ -4260,7 +4265,7 @@ fn a_parent_the_actor_may_not_write_leaves_the_successor_pending() {
     k.add_task("t1", "r2", json!({ "subject": "Weekly", "status": "open", "recurrence": "FREQ=WEEKLY", "due": "2026-11-02T09:00:00Z" }), json!({ "parent": ["p"] }));
     k.assign("w8", "reader", ROOT);
     k.assign("w8", "worker", "r2");
-    k.request("w8", "onSeriesStart", &json!({ "id": "t1" }))
+    k.hook("w8", "onSeriesStart", &json!({ "id": "t1" }))
         .unwrap();
     let r = k.request("w8", "complete", &json!({ "id": "t1" })).unwrap();
     assert_eq!(
@@ -4303,7 +4308,7 @@ fn a_parent_with_a_type_the_actor_cannot_see_is_left_by_the_successor() {
     let h = k.who("w9");
     assert!(!h.may("p", "write").unwrap());
     assert!(h.may("p", "write@tasks:Task").unwrap());
-    k.request("w9", "onSeriesStart", &json!({ "id": "t1" }))
+    k.hook("w9", "onSeriesStart", &json!({ "id": "t1" }))
         .unwrap();
     let r = k.request("w9", "complete", &json!({ "id": "t1" })).unwrap();
     let next = r["next"].as_str().unwrap();
@@ -4323,7 +4328,7 @@ fn a_parent_the_actor_cannot_read_is_left_out() {
     );
     k.add_task("t1", "r2", json!({ "subject": "Weekly", "status": "open", "recurrence": "FREQ=WEEKLY", "due": "2026-11-02T09:00:00Z" }), json!({ "parent": ["p"] }));
     k.assign("w10", "worker", "r2");
-    k.request("w10", "onSeriesStart", &json!({ "id": "t1" }))
+    k.hook("w10", "onSeriesStart", &json!({ "id": "t1" }))
         .unwrap();
     let r = k
         .request("w10", "complete", &json!({ "id": "t1" }))
@@ -4358,7 +4363,9 @@ fn skipped_tasks_do_not_use_up_the_budget() {
     ));
     let mut k = Kernel::with(tasks);
     k.unwritable = (0..201).map(|i| format!("a{i:03}")).collect();
-    let r = k.atomic(|| escalate(&k.who(SYSTEM))).unwrap();
+    let r = k
+        .atomic(|| escalate(&k.handle(SYSTEM, declared("escalate"))))
+        .unwrap();
     assert_eq!(r["escalated"], json!(["z"]));
     // the answer names the first REPORT_MAX and counts them all
     assert_eq!(r["skipped"].as_array().unwrap().len(), REPORT_MAX);
@@ -4371,7 +4378,9 @@ fn a_task_gone_since_the_query_is_skipped() {
     let mut k = three_overdue();
     let b = k.objects.borrow_mut().remove("b").unwrap();
     k.ghosts.push(b);
-    let r = k.atomic(|| escalate(&k.who(SYSTEM))).unwrap();
+    let r = k
+        .atomic(|| escalate(&k.handle(SYSTEM, declared("escalate"))))
+        .unwrap();
     assert_eq!(
         r,
         json!({ "escalated": ["a", "c"], "skipped": [{ "id": "b", "reason": "gone" }], "failed": [], "stopped": null })
@@ -4743,30 +4752,6 @@ fn a_failed_order_fails_the_operation_even_when_swallowed() {
     });
     assert_eq!(err_id(out), "rights.denied");
     assert_eq!(k.attr("t", "subject"), Value::Null);
-}
-
-#[test]
-fn room_views_name_their_parent_in_either_shape() {
-    // from kernel 0.12 a room view names its parent in `rooms`; older kernels show the end
-    assert_eq!(
-        room_parent(&json!({ "rooms": ["r1"] })).unwrap(),
-        Some("r1".to_string())
-    );
-    assert_eq!(
-        room_parent(&json!({ "references": { "parent": ["r1"] } })).unwrap(),
-        Some("r1".to_string())
-    );
-    // a room view with two parents is no shape this code knows
-    let two = json!({ "id": "x", "rooms": ["r1", "r2"] });
-    assert_eq!(
-        err(room_parent(&two).map(|p| json!(p)))["error_id"],
-        "tasks.internal"
-    );
-    assert_eq!(room_parent(&json!({ "rooms": [] })).unwrap(), None);
-    assert_eq!(
-        err(room_parent(&json!({ "references": {} })).map(|p| json!(p)))["error_id"],
-        "tasks.internal"
-    );
 }
 
 #[test]
@@ -5601,280 +5586,6 @@ fn teardown_passes_over_an_oversized_holder() {
     assert!(part(&k.obj("h"), TRAY).is_none() && part(&k.obj("e"), TRAY).is_some());
 }
 
-// ---------- setParent ----------
-
-fn set_parent_as(k: &Kernel, who: &'static str, id: &str, parent: Value) -> Result<Value, String> {
-    k.rooms_from_above.set(true);
-    k.request(who, "setParent", &json!({ "id": id, "parent": parent }))
-}
-
-#[test]
-fn a_worker_hangs_a_task_under_another() {
-    let k = world();
-    put_task(&k, "p", "r1", json!({}));
-    put_task(&k, "t", "r2", json!({}));
-    k.apply_rules();
-    let r = set_parent_as(&k, "worker", "t", json!("p")).unwrap();
-    assert_eq!(
-        r,
-        json!({ "id": "t", "parent": "p", "level": 1, "deepest": 1, "rightsInherited": true })
-    );
-    assert_eq!(k.refs("t", "parent"), json!(["p"]));
-    // the placement with origin `whole` is the test kernel's model, to be confirmed on the server
-    assert!(
-        k.placements_of("t")
-            .contains(&("r1".to_string(), "whole".to_string()))
-    );
-    // written by the carrier
-    assert_eq!(carrier_orders(&k).len(), 1);
-    // and out again
-    let r = set_parent_as(&k, "worker", "t", Value::Null).unwrap();
-    assert_eq!(
-        (r["parent"].clone(), r["level"].clone()),
-        (Value::Null, json!(0))
-    );
-    assert_eq!(k.refs("t", "parent"), json!([]));
-    assert_eq!(
-        err_id(set_parent_as(&k, "worker", "t", json!(1))),
-        "tasks.bad_params"
-    );
-}
-
-#[test]
-fn set_parent_needs_the_task_readable() {
-    // h writes p (assigned) but cannot read t
-    let k = world();
-    k.give_tray("h");
-    put_task(&k, "p", "r1", json!({ "assignees": ["h"] }));
-    put_task(&k, "t", "r2", json!({}));
-    k.apply_rules();
-    let e = err(set_parent_as(&k, "h", "t", json!("p")));
-    assert_eq!(
-        (e["error_id"].clone(), e["status"].clone()),
-        (json!("tasks.not_permitted"), json!(404))
-    );
-    assert!(carrier_orders(&k).is_empty());
-    // the same answer as for an ID that does not exist: nothing is revealed
-    assert_eq!(e, err(set_parent_as(&k, "h", "no-such-task", json!("p"))));
-}
-
-#[test]
-fn set_parent_needs_every_room_of_the_parent() {
-    let k = world();
-    put_task(&k, "p", "r1", json!({}));
-    k.placements
-        .borrow_mut()
-        .get_mut("p")
-        .unwrap()
-        .push(("r2".to_string(), String::new()));
-    put_task(&k, "t", "r1", json!({}));
-    k.apply_rules();
-    // w3 works in r1 only and does not read r2
-    k.assign("w3", "worker", "r1");
-    assert_eq!(
-        err_id(set_parent_as(&k, "w3", "t", json!("p"))),
-        "tasks.not_permitted"
-    );
-    // w4 reads r2 but may not create tasks there
-    k.assign("w4", "worker", "r1");
-    k.assign("w4", "reader", "r2");
-    assert_eq!(
-        err_id(set_parent_as(&k, "w4", "t", json!("p"))),
-        "tasks.not_permitted"
-    );
-    assert_eq!(k.refs("t", "parent"), json!([]));
-    // a worker over both succeeds
-    set_parent_as(&k, "worker", "t", json!("p")).unwrap();
-}
-
-#[test]
-fn set_parent_refuses_cycles() {
-    let k = world();
-    put_task(&k, "p", "r1", json!({}));
-    put_task(&k, "u", "r1", json!({ "parent": ["p"] }));
-    k.apply_rules();
-    let e = err(set_parent_as(&k, "worker", "p", json!("u")));
-    assert_eq!(
-        (e["error_id"].clone(), e["status"].clone()),
-        (json!("tasks.parent_cycle"), json!(422))
-    );
-    assert_eq!(
-        err_id(set_parent_as(&k, "worker", "p", json!("p"))),
-        "tasks.parent_cycle"
-    );
-}
-
-#[test]
-fn set_parent_needs_write_on_the_old_whole() {
-    let k = world();
-    put_task(&k, "a", "r2", json!({}));
-    put_task(&k, "t", "r1", json!({ "parent": ["a"] }));
-    put_task(&k, "p", "r1", json!({}));
-    k.apply_rules();
-    k.assign("w3", "worker", "r1");
-    assert_eq!(
-        err_id(set_parent_as(&k, "w3", "t", json!("p"))),
-        "tasks.not_permitted"
-    );
-    assert_eq!(
-        err_id(set_parent_as(&k, "w3", "t", Value::Null)),
-        "tasks.not_permitted"
-    );
-    assert_eq!(k.refs("t", "parent"), json!(["a"]));
-}
-
-#[test]
-fn set_parent_leaves_frozen_tasks_alone() {
-    for frozen in ["t", "a", "p"] {
-        let k = world();
-        put_task(&k, "a", "r1", json!({}));
-        put_task(&k, "t", "r1", json!({ "parent": ["a"] }));
-        put_task(&k, "p", "r1", json!({}));
-        k.apply_rules();
-        k.freeze(frozen);
-        // freezing the old whole `a` freezes its part `t` with it, which is found first
-        let found = if frozen == "a" { "t" } else { frozen };
-        let e = err(set_parent_as(&k, "worker", "t", json!("p")));
-        assert_eq!(
-            (
-                e["error_id"].clone(),
-                e["status"].clone(),
-                e["params"]["id"].clone()
-            ),
-            (json!("tasks.frozen"), json!(409), json!(found))
-        );
-        assert_eq!(k.refs("t", "parent"), json!(["a"]));
-    }
-}
-
-#[test]
-fn a_tray_room_of_the_parent_does_not_count() {
-    for shape in [false, true] {
-        let mut k = world();
-        k.rooms_shape = shape;
-        k.give_tray("h");
-        put_task(&k, "p", "r1", json!({ "assignees": ["h"] }));
-        put_task(&k, "t", "r1", json!({}));
-        k.apply_rules();
-        assert!(k.rooms_of("p").contains(&"h-tasks".to_string()));
-        // w3 works in r1 only: it neither reads h's task room nor may create there
-        k.assign("w3", "worker", "r1");
-        set_parent_as(&k, "w3", "t", json!("p")).unwrap();
-        assert_eq!(k.refs("t", "parent"), json!(["p"]), "rooms shape {shape}");
-    }
-}
-
-#[test]
-fn set_parent_tells_how_deep_the_moved_tasks_reach() {
-    let k = world();
-    k.give_tray("h");
-    put_task(&k, "p", "r1", json!({ "assignees": ["h"] }));
-    put_task(&k, "u1", "r1", json!({ "parent": ["p"] }));
-    put_task(&k, "u2", "r1", json!({ "parent": ["u1"] }));
-    put_task(&k, "u3", "r1", json!({ "parent": ["u2"] }));
-    put_task(&k, "u4", "r2", json!({}));
-    put_task(&k, "u5", "r2", json!({ "parent": ["u4"] }));
-    k.apply_rules();
-    let r = set_parent_as(&k, "worker", "u4", json!("u3")).unwrap();
-    assert_eq!(
-        r,
-        json!({ "id": "u4", "parent": "u3", "level": 4, "deepest": 5, "rightsInherited": false })
-    );
-    // h, assigned only to p, reads the fourth level, not the fifth (the test kernel's limit of four
-    // levels, to be confirmed on the server)
-    assert!(k.who("h").get("u4").is_ok());
-    assert!(k.who("h").get("u5").is_err());
-
-    // beyond the read limit the depth is unknown
-    let k = world();
-    put_task(&k, "p", "r1", json!({}));
-    put_task(&k, "t", "r1", json!({}));
-    put_subtasks(&k, "t", DEEPEST_READ_MAX + 1);
-    k.apply_rules();
-    let r = set_parent_as(&k, "worker", "t", json!("p")).unwrap();
-    assert_eq!(
-        (r["deepest"].clone(), r["rightsInherited"].clone()),
-        (Value::Null, json!(false))
-    );
-}
-
-#[test]
-fn only_who_may_delete_the_task_passes_that_on() {
-    let k = world();
-    k.give_tray("h");
-    put_task(&k, "t", "r1", json!({ "assignees": ["h"] }));
-    put_task(&k, "p", "r2", json!({ "assignees": ["h"] }));
-    k.apply_rules();
-    // h writes t and p but may not delete t
-    assert_eq!(
-        err_id(set_parent_as(&k, "h", "t", json!("p"))),
-        "tasks.not_permitted"
-    );
-    assert_eq!(k.refs("t", "parent"), json!([]));
-    // a worker may; afterwards whoever may delete p may delete t (rights over the whole as the test
-    // kernel models them, to be confirmed on the server)
-    k.assign("w5", "worker", "r2");
-    assert!(!k.who("w5").may("t", "delete").unwrap());
-    set_parent_as(&k, "worker", "t", json!("p")).unwrap();
-    assert!(k.who("w5").may("t", "delete").unwrap());
-}
-
-#[test]
-fn a_room_of_the_parent_whose_place_is_unknown_refuses() {
-    let k = world();
-    let mut parent = "r1".to_string();
-    for i in 1..=33 {
-        let id = format!("d{i:02}");
-        k.add_room(&id, "deep", Some(&parent));
-        parent = id;
-    }
-    put_task(&k, "p", "d33", json!({}));
-    put_task(&k, "t", "r1", json!({}));
-    k.apply_rules();
-    assert_eq!(
-        err_id(set_parent_as(&k, "worker", "t", json!("p"))),
-        "tasks.not_permitted"
-    );
-    assert_eq!(k.refs("t", "parent"), json!([]));
-}
-
-#[test]
-fn a_parent_too_deep_to_check_is_refused() {
-    let k = world();
-    put_task(&k, "c00", "r1", json!({}));
-    for i in 1..70 {
-        put_task(
-            &k,
-            &format!("c{i:02}"),
-            "r1",
-            json!({ "parent": [format!("c{:02}", i - 1)] }),
-        );
-    }
-    put_task(&k, "t", "r1", json!({}));
-    k.apply_rules();
-    let e = err(set_parent_as(&k, "worker", "t", json!("c69")));
-    assert_eq!(
-        (e["error_id"].clone(), e["status"].clone()),
-        (json!("tasks.parent_too_deep"), json!(422))
-    );
-    assert_eq!(k.refs("t", "parent"), json!([]));
-}
-
-#[test]
-fn a_refused_carrier_order_keeps_only_the_kernels_error_id() {
-    let mut k = world();
-    put_task(&k, "p", "r1", json!({}));
-    put_task(&k, "t", "r1", json!({}));
-    k.apply_rules();
-    k.refuse = [("t".to_string(), "placement.denied")].into();
-    let e = err(set_parent_as(&k, "worker", "t", json!("p")));
-    assert_eq!(e["error_id"], "tasks.parent_failed");
-    assert_eq!(
-        e["params"],
-        json!({ "id": "t", "parent": "p", "error": "placement.denied" })
-    );
-}
-
 /// An object of another module with `tasks:Task` attached: `foreign` is the module's type. An open
 /// task, and one with a role, carry the marker `tasks:Open` as the module leaves them.
 fn attached(id: &str, foreign: &str, task: Value, refs: Value) -> Value {
@@ -6206,7 +5917,9 @@ fn without_trays_escalating_costs_one_link_per_target() {
     for i in 0..100 {
         with_subtasks(&k, &format!("t{i:03}"), 0);
     }
-    let r = k.atomic(|| escalate(&k.who(SYSTEM))).unwrap();
+    let r = k
+        .atomic(|| escalate(&k.handle(SYSTEM, declared("escalate"))))
+        .unwrap();
     assert_eq!(r["escalated"].as_array().unwrap().len(), 100);
     assert_eq!(r["skipped"], json!([]));
 }
@@ -6263,7 +5976,7 @@ fn a_cancelled_task_is_not_escalated() {
     let mut open = task_view("b-task", json!({ "status": "open", "eligible": true }));
     open["references"] = json!({ "escalateTo": ["boss"] });
     let k = Kernel::with(vec![cancelled, open, other("boss")]);
-    let r = escalate(&k.who(SYSTEM)).unwrap();
+    let r = escalate(&k.handle(SYSTEM, declared("escalate"))).unwrap();
     assert_eq!(r["escalated"], json!(["b-task"]));
     assert_eq!(escalation(&k, "a-task"), Value::Null);
     for f in [ESCALATE_TASKS, ESCALATE_DEADLINES] {
@@ -8756,4 +8469,39 @@ fn a_role_of_another_module_makes_the_object_its_own_for_subtasks() {
         "{e}"
     );
     assert_eq!(k.refs("plain", "parent"), json!([]));
+}
+
+#[test]
+fn errors_name_only_what_the_caller_reads_itself() {
+    let mut k = foreign_request();
+    // the module's account reads the other module's type, the worker does not
+    k.profiles
+        .insert("peek", vec![(vec!["read"], vec!["ext:Request"])]);
+    k.assign(SYSTEM, "peek", ROOT);
+    assert!(part(&k.who(SYSTEM).get("req").unwrap(), "ext:Request").is_some());
+    assert!(part(&k.who("worker").get("req").unwrap(), "ext:Request").is_none());
+    let clear = json!([{ "op": "update", "id": "req", "types": { TASK: { "role": null } } }]);
+    k.who("ext-carrier").order(&clear).unwrap();
+    k.add_task(
+        "plain",
+        "r1",
+        json!({ "subject": "p", "status": "open" }),
+        json!({}),
+    );
+    // refused on what the module's account reads, the type left out of the answer
+    let op =
+        json!([{ "op": "link", "reference": "tasks:Task.parent", "from": "plain", "to": "req" }]);
+    let e = err(k.who("worker").order(&op));
+    assert_eq!(e["error_id"], "tasks.subtask_not_allowed");
+    assert_eq!(e["params"]["type"], Value::Null, "{e}");
+    let op = json!([{ "op": "detach", "id": "req", "type": TASK }]);
+    let e = err(k.who("worker").order(&op));
+    assert_eq!(e["error_id"], "tasks.part_reserved");
+    assert_eq!(e["params"]["modules"], json!([]), "{e}");
+    assert!(part(&k.obj("req"), TASK).is_some());
+    // whoever reads the type is told it
+    let e = err(k.who("ext-carrier").order(&json!([{ "op": "link",
+        "reference": "tasks:Task.parent", "from": "plain", "to": "req" }])));
+    assert_eq!(e["error_id"], "tasks.subtask_not_allowed");
+    assert_eq!(e["params"]["type"], "ext:Request", "{e}");
 }

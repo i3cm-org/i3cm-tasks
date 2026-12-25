@@ -65,7 +65,10 @@ export const filters: Record<string, FilterDef> = {
 export const operations: OperationDef[] = [
   { name: "complete" }, { name: "advance" }, { name: "adoptSeries" },
   { name: "onTaskStep", hookOnly: true, impersonates: ["system"] }, { name: "checkTasks", hookOnly: true },
-  { name: "onSeriesStart" }, { name: "onSeriesEnd" }, { name: "escalate" },
+  { name: "onSeriesStart", hookOnly: true }, { name: "onSeriesEnd", hookOnly: true },
+  /** The schedule's operation: it refuses any identity but the module's account. It impersonates
+   *  the account only to tell whether it already runs as it. */
+  { name: "escalate", impersonates: ["system"] },
   { name: "unlinkRoleSeries", hookOnly: true },
   { name: "markOpenTasks", hookOnly: true },
 ];

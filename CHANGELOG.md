@@ -29,6 +29,20 @@ Needs kernel 0.13.0-alpha.2 or later with explicit transactions for module code 
   parent is such a task gets its next occurrence without it (`parentLeft`). A role or an
   `escalatedAt` sent back with the value it has passes, so clients may send whole parts. A writer
   whose account cannot be read as the module's account counts as no carrier.
+- **Security fix:** `onSeriesStart` and `onSeriesEnd` are marked `hookOnly`. Before, anyone who
+  may call the module could run them with parameters of their own, for example to remove the
+  generator of a series whose rule is still set. Requests, schedules and calls from module code now get
+  `module.hook_only` (400).
+- `escalate` runs only as the module's account: a request or a call by any other identity is
+  refused with `tasks.module_account_only` (403) before anything is read. Before, it escalated what
+  the caller could read and write. It is marked `impersonates: ["system"]` to tell that identity.
+- Errors name only what the caller reads itself: `type` of `tasks.part_not_allowed` and
+  `tasks.subtask_not_allowed` and `modules` of `tasks.part_reserved` leave out types only the
+  module's account reads. Detaching `tasks:Task` so that the caller reads nothing of the object
+  any more is refused with `tasks.part_reserved` (before: `object.not_found`), unless the caller
+  may write the whole object.
+- After `tasks:Task` is attached again, the run attributes it brought back are cleared in the
+  identity of the step, no longer as the module's account.
 - Only the module's account writes the record: an update of `tasks:Escalation` by anyone else is
   refused (`tasks.escalation_reserved`, 422), and so is setting `escalatedAt` to a value
   (`tasks.escalated_at_reserved`, 422; the value it has passes, checked before the update);
@@ -61,12 +75,15 @@ Needs kernel 0.13.0-alpha.2 or later with explicit transactions for module code 
   the object's own rooms and under its whole would succeed.
 - **Upgrade notes:**
   - Kernel: 0.13.0-alpha.2 or later; on 0.13.0-alpha.1 every run of `escalate` fails.
+  - Callers of `onSeriesStart`, `onSeriesEnd` or `escalate` through
+    `POST /v1/modules/tasks/ops/{op}` are refused now; set or clear the rule of a task instead, and
+    leave escalating to the schedule.
   - Hooks: `onTaskStep` also runs in phase `before` on `update` and `detach` of `tasks:Task`; it
     only reads. Changing `role` of another module's task, or detaching it, now needs that module's
     carrier even where the writer does not see the module's type.
   - Profiles: `tasks:reader` reads `tasks:Escalation`; `tasks:worker` writes and deletes it (the
     kernel asks `delete` on every type of an object it deletes, and `may(id, "write")` asks write
-    on every type, as `setParent` and `adoptSeries` do; detaching the record arms the escalation
+    on every type, as `adoptSeries` does; detaching the record arms the escalation
     again); `tasks:assignee` reads and writes it and `tasks:escalation` reads it; the module's
     account also creates it.
   - Other modules: to delete an object that carries an escalated task, detach `tasks:Task` first in

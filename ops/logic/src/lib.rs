@@ -492,23 +492,6 @@ fn view_rooms(view: &Value) -> Option<Vec<String>> {
     )
 }
 
-/// The parent room of a room's view: from 0.12 of the kernel a room lies in its parent, so its
-/// `rooms` names exactly that one (none for the top of the tree); older kernels show the end
-/// `parent`. Any other shape is `tasks.internal`.
-fn room_parent(view: &Value) -> Result<Option<String>, String> {
-    if let Some(rooms) = view_rooms(view) {
-        return match rooms.as_slice() {
-            [] if view["rooms"].as_array().is_some_and(|a| a.is_empty()) => Ok(None),
-            [parent] => Ok(Some(parent.clone())),
-            _ => Err(internal("a room shows more than one parent room")),
-        };
-    }
-    match view["references"]["parent"].as_array().map(Vec::as_slice) {
-        Some([p]) if p.is_string() => Ok(p.as_str().map(String::from)),
-        _ => Err(internal("a room shows no parent room")),
-    }
-}
-
 fn internal(description: &str) -> String {
     error_with(
         "tasks.internal",
@@ -751,292 +734,6 @@ pub fn ensure_tray_hook(host: &dyn Host, params: &Value) -> Result<Value, String
         }
     })?;
     Ok(json!({ "tray": outcome.as_str() }))
-}
-
-// Dormant: `setParent` and its helpers below are not declared in `module.ts` and not dispatched by
-// the component, so nothing runs them. A subtask is hung under its parent when it is created; moving
-// a task under another parent later waits for a use case. The code and its tests stay until then;
-// if none comes, they are removed.
-
-/// Levels of parent rooms `setParent` follows to find `tasks-trays`; a room deeper than that is
-/// counted as a tray room.
-const TRAY_DEPTH: usize = 32;
-
-/// What kind of room `TrayTree::room_kind` found.
-#[derive(Clone, Copy, PartialEq, Debug)]
-enum RoomKind {
-    /// In `tasks-trays` or below it.
-    Tray,
-    /// Elsewhere below the top of the tree.
-    Ordinary,
-    /// Not decided within `TRAY_DEPTH` parent rooms.
-    Unknown,
-}
-
-/// Where tray rooms lie, read as the carrier: the module's room `tasks-trays` and the top of the
-/// room tree it hangs below. Errors on the carrier's side are `tasks.internal` without details.
-struct TrayTree {
-    trays: String,
-    root: String,
-}
-
-impl TrayTree {
-    fn read(carrier: &dyn Host) -> Result<TrayTree, String> {
-        let failed = |_| internal("the tray rooms could not be determined");
-        let trays = carrier.module_rooms().map_err(failed)?[TRAYS_ROOM]
-            .as_str()
-            .map(String::from)
-            .ok_or_else(|| internal("the module has no room tasks-trays"))?;
-        // the module's room hangs directly below root; that tells which room is the top of the tree
-        let root = room_parent(&carrier.get(&trays).map_err(failed)?)?
-            .ok_or_else(|| internal("the module's room shows no parent room"))?;
-        Ok(TrayTree { trays, root })
-    }
-
-    /// Whether a room lies in `tasks-trays` or below it, following at most `TRAY_DEPTH` parent
-    /// rooms; a room not decided by then is `Unknown`.
-    fn room_kind(&self, carrier: &dyn Host, id: &str) -> Result<RoomKind, String> {
-        if id == self.root || id == self.trays {
-            return Ok(RoomKind::Ordinary);
-        }
-        let failed = |_| internal("the tray rooms could not be determined");
-        let mut view = carrier.get(id).map_err(failed)?;
-        for _ in 0..TRAY_DEPTH {
-            match room_parent(&view)? {
-                Some(p) if p == self.trays => return Ok(RoomKind::Tray),
-                Some(p) if p == self.root => return Ok(RoomKind::Ordinary),
-                Some(p) => view = carrier.get(&p).map_err(failed)?,
-                None => {
-                    return Err(internal(
-                        "a room other than the top of the tree shows no parent room",
-                    ));
-                }
-            }
-        }
-        Ok(RoomKind::Unknown)
-    }
-}
-
-/// Most levels of wholes `setParent` follows to find a cycle.
-pub const PARENT_CHAIN_MAX: usize = 64;
-/// Most subtasks `setParent` reads to tell how deep the moved tasks reach.
-pub const DEEPEST_READ_MAX: usize = 300;
-
-fn not_permitted() -> String {
-    error_with(
-        "tasks.not_permitted",
-        404,
-        "the task cannot be placed under that parent",
-        "You need write and delete on the task, write on its old and new parent, and the right to create tasks in every room of the new parent.",
-        json!({}),
-    )
-}
-
-/// The wholes above a task, nearest first, read as the carrier; at most `PARENT_CHAIN_MAX`, and
-/// whether the chain was cut there before reaching its top.
-fn parent_chain(carrier: &dyn Host, id: &str) -> Result<(Vec<String>, bool), String> {
-    let mut chain = vec![];
-    let mut cur = first_end(&carrier.get(id)?, "parent");
-    while let Some(p) = cur {
-        if chain.contains(&p) {
-            break;
-        }
-        if chain.len() >= PARENT_CHAIN_MAX {
-            return Ok((chain, true));
-        }
-        cur = first_end(&carrier.get(&p)?, "parent");
-        chain.push(p);
-    }
-    Ok((chain, false))
-}
-
-/// How many levels of subtasks lie below a task, read as the carrier; `None` beyond
-/// `DEEPEST_READ_MAX` subtasks.
-fn levels_below(carrier: &dyn Host, id: &str) -> Result<Option<usize>, String> {
-    let mut read = 0;
-    let mut levels = 0;
-    let mut level = vec![id.to_string()];
-    loop {
-        let mut next = vec![];
-        for t in &level {
-            let mut over = false;
-            each_end(carrier, t, END_SUBTASKS, |sub| {
-                read += 1;
-                over = read > DEEPEST_READ_MAX;
-                next.push(sub);
-                Ok(!over)
-            })?;
-            if over {
-                return Ok(None);
-            }
-        }
-        if next.is_empty() {
-            return Ok(Some(levels));
-        }
-        levels += 1;
-        level = next;
-    }
-}
-
-/// A kernel error met by the carrier in `setParent`, as the caller gets it: only the kernel's
-/// error ID, the task and the parent.
-fn parent_failed(e: &str, id: &str, parent: Option<&str>) -> String {
-    error_with(
-        "tasks.parent_failed",
-        409,
-        "the task could not be placed under that parent",
-        "If the error names placement.denied, the task carries a part of another module that the tasks module may not place there.",
-        json!({ "id": id, "parent": parent, "error": error_id(e) }),
-    )
-}
-
-/// `setParent {id, parent}` (acting as the carrier after checking the caller): hangs the task `id`
-/// under the task `parent`, or out of its whole with `parent: null`. The caller needs, in this
-/// order, write and delete on `id`, write on its present whole, write on the new whole and, in
-/// every room of the new whole that is no tray room, read and the right to create a task; each
-/// refusal is `tasks.not_permitted` (404), so nothing is revealed; a room whose place cannot be
-/// told counts as a refusal. Then a cycle is `tasks.parent_cycle` (422), a chain too long to check
-/// `tasks.parent_too_deep` (422) and a frozen task among the three `tasks.frozen` (409). What fails
-/// on the carrier's side comes back as `tasks.parent_failed` with only the kernel's error ID. Answers
-/// `{id, parent, level, deepest, rightsInherited}`: `level` of `id` below the topmost task of its
-/// chain, `deepest` the level of the deepest subtask moved along (`null` beyond
-/// `DEEPEST_READ_MAX`), and `rightsInherited` false when that is deeper than `SUBTASK_DEPTH` or
-/// unknown: rights held only on the topmost task then miss the deepest subtasks.
-pub fn set_parent(host: &dyn Host, params: &Value) -> Result<Value, String> {
-    let bad = |reason: &str| {
-        error(
-            "tasks.bad_params",
-            reason,
-            "Call setParent with {\"id\": \"<task>\", \"parent\": \"<task>\" | null}.",
-            json!({}),
-        )
-    };
-    let id = params["id"]
-        .as_str()
-        .ok_or_else(|| bad("parameter id (the task) is required"))?;
-    let parent = match params.get("parent") {
-        Some(Value::Null) => None,
-        Some(Value::String(p)) => Some(p.as_str()),
-        _ => return Err(bad("parameter parent (a task or null) is required")),
-    };
-    // 1. the task itself; until decided otherwise, only who may delete it passes that right on
-    if !host.may(id, "write")? || !host.may(id, "delete")? {
-        return Err(not_permitted());
-    }
-    let carrier = host.as_carrier("system")?;
-    let carrier = &*carrier;
-    let failed = |e: String| parent_failed(&e, id, parent);
-    let view = carrier.get(id).map_err(failed)?;
-    task_of(&view, id)?;
-    let old = first_end(&view, "parent");
-    // 2. the present whole
-    if let Some(a) = &old
-        && !host.may(a, "write")?
-    {
-        return Err(not_permitted());
-    }
-    // 3. the new whole and each of its rooms that is no tray room
-    let mut chain = vec![];
-    let mut pview = Value::Null;
-    if let Some(p) = parent {
-        if !host.may(p, "write")? {
-            return Err(not_permitted());
-        }
-        pview = carrier.get(p).map_err(failed)?;
-        task_of(&pview, p)?;
-        let mine = host.get(p)?;
-        match view_rooms(&pview) {
-            Some(rooms) => {
-                let seen = view_rooms(&mine).unwrap_or_default();
-                let tree = TrayTree::read(carrier)?;
-                for room in rooms {
-                    match tree.room_kind(carrier, &room)? {
-                        RoomKind::Tray => continue,
-                        // a room whose place cannot be told is not taken on trust
-                        RoomKind::Unknown => return Err(not_permitted()),
-                        RoomKind::Ordinary => {}
-                    }
-                    if !seen.contains(&room) || !host.may_create(&room, TASK) {
-                        return Err(not_permitted());
-                    }
-                }
-            }
-            // an older kernel names one room
-            None => {
-                if let Some(room) = pview["room"].as_str()
-                    && (mine["room"].as_str() != Some(room) || !host.may_create(room, TASK))
-                {
-                    return Err(not_permitted());
-                }
-            }
-        }
-        // 4. no cycle, and a chain whose top can be found
-        let (wholes, cut) = parent_chain(carrier, p).map_err(failed)?;
-        chain = wholes;
-        if p == id || chain.iter().any(|c| c == id) {
-            return Err(error_with(
-                "tasks.parent_cycle",
-                422,
-                "a task cannot be placed below itself",
-                "Choose a parent that is not the task or one of its subtasks.",
-                json!({ "id": id, "parent": p }),
-            ));
-        }
-        if cut {
-            return Err(error_with(
-                "tasks.parent_too_deep",
-                422,
-                "the new parent lies too deep below other tasks to check the chain",
-                "Choose a parent nearer the top of its chain.",
-                json!({ "id": id, "parent": p, "max": PARENT_CHAIN_MAX }),
-            ));
-        }
-    }
-    // 5. frozen tasks take no change of their ends
-    let old_view = match &old {
-        Some(a) => carrier.get(a).map_err(failed)?,
-        None => Value::Null,
-    };
-    for (x, v) in [
-        (Some(id), &view),
-        (old.as_deref(), &old_view),
-        (parent, &pview),
-    ] {
-        if let Some(x) = x
-            && is_frozen(v)
-        {
-            // the caller writes all three, so it reads them; the check is only a safeguard
-            let shown = if host.may(x, "read")? {
-                json!({ "id": x })
-            } else {
-                json!({})
-            };
-            return Err(error_with(
-                "tasks.frozen",
-                409,
-                "a frozen task cannot be moved, nor can a frozen whole take or give up parts",
-                "Choose tasks that are not frozen.",
-                shown,
-            ));
-        }
-    }
-    let mut ops = vec![];
-    if old.is_some() {
-        ops.push(json!({ "op": "unlink", "id": id, "end": "parent" }));
-    }
-    if let Some(p) = parent {
-        ops.push(json!({ "op": "link", "reference": "tasks:Task.parent", "from": id, "to": p }));
-    }
-    if !ops.is_empty() {
-        carrier.order(&Value::Array(ops)).map_err(failed)?;
-    }
-    let level = if parent.is_some() { chain.len() + 1 } else { 0 };
-    let deepest = levels_below(carrier, id)
-        .map_err(failed)?
-        .map(|below| level + below);
-    Ok(
-        json!({ "id": id, "parent": parent, "level": level, "deepest": deepest, "rightsInherited": deepest.is_some_and(|d| d <= SUBTASK_DEPTH) }),
-    )
 }
 
 /// May the identity create the next occurrence of the series at once? A deadline facet is created
@@ -1323,7 +1020,17 @@ fn check_escalated_at_before(host: &dyn Host, params: &Value, id: &str) -> Resul
 /// object as it stays.
 fn task_detached(host: &dyn Host, id: &str) -> Result<Value, String> {
     let out = marked(host, id)?;
-    let view = host.get(id)?;
+    let view = match host.get(id) {
+        Ok(v) => v,
+        // the identity reads nothing of what stays: types it cannot see, another module's object
+        Err(e) if is_not_found(&e) => {
+            if host.may(id, "write").unwrap_or(false) {
+                return Ok(out);
+            }
+            return Err(part_reserved(id, json!([])));
+        }
+        Err(e) => return Err(e),
+    };
     if part(&view, TASK).is_none() {
         check_part_writer(host, &view, id)?;
     }
@@ -1520,11 +1227,13 @@ fn check_not_under_parent(host: &dyn Host, view: &Value, id: &str) -> Result<(),
     Ok(())
 }
 
-/// Whether the object is another module's, and by what: a type of another module (as the identity
-/// or the module's account reads it), else the role of the task when it is another module's
-/// (`<ns>:` and the role), else `null` for a type the identity cannot see (`has_hidden_type`).
+/// Whether the object is another module's, and what the error may tell of it. Decided on what the
+/// identity or the module's account reads (a type of another module, a role of another module, a
+/// type the identity cannot see); told only from the identity's own view: a type of another module
+/// it reads, else the role of the task when it is another module's, else `null`. A type only the
+/// module's account reads is not named to the caller.
 fn foreign_mark(host: &dyn Host, id: &str, view: &Value) -> Option<Value> {
-    if let Some(t) = foreign_type(&carried_view(host, id, view)) {
+    if let Some(t) = foreign_type(view) {
         return Some(json!(t));
     }
     if let Some(role) = part(view, TASK)
@@ -1533,7 +1242,8 @@ fn foreign_mark(host: &dyn Host, id: &str, view: &Value) -> Option<Value> {
     {
         return Some(json!(role));
     }
-    has_hidden_type(host, id, view).then_some(Value::Null)
+    (foreign_type(&carried_view(host, id, view)).is_some() || has_hidden_type(host, id, view))
+        .then_some(Value::Null)
 }
 
 /// A task at an object that carries another module's type takes no subtasks, with or without a
@@ -1562,7 +1272,7 @@ fn check_takes_subtasks(
 
 /// Attributes of a task's run that an attach does not carry on: kernels up to 0.12.8 brought back
 /// the values a detached `tasks:Task` had when it was attached again, and attaching again must start
-/// a fresh run on any kernel. Not here: `subject` (the attach
+/// a fresh run whatever the kernel keeps. Not here: `subject` (the attach
 /// writes it), `status` and `role` (below).
 const RUN_STATE: [&str; 12] = [
     "description",
@@ -1580,9 +1290,10 @@ const RUN_STATE: [&str; 12] = [
 ];
 
 /// After `tasks:Task` is attached: clears what the attach did not write of the task's run, and opens
-/// a task brought back closed when the attach names no status. Written as the carrier of `tasks`, so
-/// that whoever may attach is not stopped by it. A role brought back is cleared only when the
-/// module's own carrier attaches, because only it writes the role (`tasks.role_reserved`).
+/// a task brought back closed when the attach names no status. Written in the identity of the step,
+/// with its own rights, like the attach itself: where the kernel brings nothing back, nothing is
+/// written. A role brought back is cleared only when the module's own carrier attaches,
+/// because only it writes the role (`tasks.role_reserved`).
 fn reset_on_attach(host: &dyn Host, id: &str, op: &Value) -> Result<(), String> {
     let view = host.get(id)?;
     let Some(task) = part(&view, TASK) else {
@@ -1598,15 +1309,14 @@ fn reset_on_attach(host: &dyn Host, id: &str, op: &Value) -> Result<(), String> 
     if written.get("status").is_none() && is_closed(task) {
         reset.insert("status".into(), json!("open"));
     }
-    if !reset.is_empty() {
-        let carrier = host.as_carrier("system")?;
-        carrier.order(&json!([{ "op": "update", "id": id, "types": { TASK: reset } }]))?;
-    }
     if written.get("role").is_none()
         && let Some(role) = text(task, "role")
         && carrier_module(host).is_some_and(|m| role_namespace(role) == Some(m.as_str()))
     {
-        host.order(&json!([{ "op": "update", "id": id, "types": { TASK: { "role": null } } }]))?;
+        reset.insert("role".into(), Value::Null);
+    }
+    if !reset.is_empty() {
+        host.order(&json!([{ "op": "update", "id": id, "types": { TASK: reset } }]))?;
     }
     Ok(())
 }
@@ -1901,13 +1611,19 @@ fn check_part_writer(host: &dyn Host, view: &Value, id: &str) -> Result<(), Stri
     } else if carrier_module(host).is_some_and(|w| owners.contains(&w.as_str())) {
         return Ok(());
     }
-    Err(error_with(
+    // decided on what the module's account reads too; told only what the identity reads itself
+    Err(part_reserved(id, json!(foreign_namespaces(view))))
+}
+
+/// `tasks.part_reserved` (422) with the modules the caller may be told of.
+fn part_reserved(id: &str, modules: Value) -> String {
+    error_with(
         "tasks.part_reserved",
         422,
         "the task of another module's object is attached and detached only by that module",
         "Create a task of your own and refer to the object with concerns.",
-        json!({ "id": id, "modules": owners }),
-    ))
+        json!({ "id": id, "modules": modules }),
+    )
 }
 
 /// Whether the object carries a type the identity cannot see: it may write every type it sees, but
@@ -1989,13 +1705,7 @@ fn check_detach_before(host: &dyn Host, id: &str) -> Result<(), String> {
     if carrier_module(host).as_deref() == Some(ns) {
         return Ok(());
     }
-    Err(error_with(
-        "tasks.part_reserved",
-        422,
-        "the task of another module's object is attached and detached only by that module",
-        "Create a task of your own and refer to the object with concerns.",
-        json!({ "id": id, "modules": [ns] }),
-    ))
+    Err(part_reserved(id, json!([ns])))
 }
 
 /// The types of the object as the identity sees them, `tasks:Task` included.
@@ -2714,7 +2424,8 @@ impl Capped {
     }
 }
 
-/// Schedule `escalate` (hourly, as the module's account `tasks:system`): escalates overdue tasks and
+/// Schedule `escalate` (hourly, as the module's account `tasks:system`; any other identity is
+/// refused with `tasks.module_account_only`, 403, before anything is read): escalates overdue tasks and
 /// deadlines against us whose reminder date has come (`ESCALATE_TASKS`, `ESCALATE_DEADLINES`):
 /// attaches `tasks:Escalation` (when, to whom, why) and adds the targets of `escalateTo` to
 /// `assignees`. Each task is escalated once; detaching `tasks:Escalation` arms it again. A
@@ -2738,6 +2449,15 @@ impl Capped {
 /// more than `REPORT_MAX` entries were left out; `queryFailed`, `migration` and `leftovers` only
 /// when there was something to report.
 pub fn escalate(host: &dyn Host) -> Result<Value, String> {
+    if !is_module_account(host) {
+        return Err(error_with(
+            "tasks.module_account_only",
+            403,
+            "only the module's own account runs the escalation",
+            "The schedule runs it every hour; it cannot be called with the rights of another account.",
+            json!({}),
+        ));
+    }
     let leftovers = roll_back_leftovers(host);
     let now = host.now();
     let mut done: Vec<String> = vec![];
