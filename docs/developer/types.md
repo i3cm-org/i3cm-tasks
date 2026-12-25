@@ -70,10 +70,10 @@ The views by due day (`due`, `upcoming`, `overdue`, `escalatedToMe`) and the dea
 | `role?` | `string`, `@indexed` | Responsible role of a task another module attaches to an object of its process: a profile name `<ns>:<name>` of that module (since 0.7.0-alpha.1; see [Tasks from other modules](#tasks-from-other-modules)) |
 | `recurrence?` | `Recurrence` | RFC 5545 rule of a series, only on its template; only the [supported subset](operations.md#supported-rules) is accepted |
 | `advancedAt?` | `DateTime`, `@indexed` | On an occurrence: when the next occurrence was created after it, or the series ended with it. Guards against creating the next one twice |
-| `escalatedAt?` | `DateTime`, `@indexed` | When the task was escalated; empty means not escalated. Emptying it arms escalation again |
+| `escalatedAt?` | `DateTime`, `@indexed` | When a version before 0.8.0-alpha.2 escalated the task. Since then an escalation is recorded in [`tasks:Escalation`](#tasksescalation); the schedule `escalate` turns the value into that facet and clears it ([operations](operations.md#escalate)). A frozen task keeps it for good. Either form counts as escalated. It can only be cleared (`tasks.escalated_at_reserved`) |
 
-`doneAt`, `advancedAt` and `escalatedAt` are written by the module's code; they are ordinary
-attributes and can be written by anyone with write on the task.
+`doneAt` and `advancedAt` are written by the module's code; they are ordinary attributes and can be
+written by anyone with write on the task. `escalatedAt` is no longer written by the module.
 
 ### Reference ends
 
@@ -131,9 +131,8 @@ Attaching, with an assignee in the same order, and taking the task off again:
 Before detaching a task with people in `assignees`, unlink all its ends (`assignees`,
 `escalateTo`, `concerns`, `editor`, and any other end the task holds) in the same order, before
 the `detach`: the kernel refuses to detach a type whose ends are still linked
-(`reference.type_lost`). Detaching `tasks:Task` also detaches the marker `tasks:Open` (as the
-account of `tasks`, so the module needs no rights on it), and an escalation facet once a later
-version brings that type.
+(`reference.type_lost`). Detaching `tasks:Task` also detaches the marker `tasks:Open` and the
+record `tasks:Escalation` (as the account of `tasks`, so the module needs no rights on them).
 
 **Deleting an object that carries a task.** The kernel asks `delete` on every type of an object it
 deletes, the marker included. Either detach `tasks:Task` first (in the same order, before the
@@ -240,6 +239,39 @@ has `create`. `checkTasks` refuses an order that leaves it out of step with the 
 (`tasks.open_marker`). Tasks of earlier versions get it from the lifecycle hook `markOpenTasks`
 when the module is upgraded ([operations](operations.md#markopentasks-lifecycle-hook)).
 
+## `tasks:Escalation`
+
+Since 0.8.0-alpha.2. A facet (`@requires(Task)`, `@movesWithHost`) that records the escalation of a
+task. The schedule `escalate` attaches it, as the module's account, when it escalates the task and
+adds the targets to `assignees` ([operations](operations.md#escalate)).
+
+| Attribute | Type | Meaning |
+|---|---|---|
+| `escalationAt` | `DateTime`, required, `@indexed` | When the task was escalated |
+| `escalationTargets?` | `string[]` | The IDs of the task's `escalateTo` targets at that time, as text |
+| `escalationReason` | `Enum<"overdue" \| "reminder">`, required | `overdue`: the task was past its due date or day; `reminder`: the reminder date of a deadline against us came first |
+
+- **Escalated once.** A task that carries it (or an `escalatedAt` of an earlier version) is no
+  candidate of `escalate`. Detaching it arms the escalation again: the next run escalates the task
+  anew if it is still overdue.
+- **No references.** `escalationTargets` names the targets by ID as text, so the record holds nobody back
+  from being deleted; the reference `escalateTo` of the task still does while the task is not
+  frozen.
+- **Rights.** Profiles give `read` (`tasks:reader`, and the tray profiles), `write` and `delete`
+  (`tasks:worker`, so that whoever may write or delete a task may still write or delete the whole
+  object — `may(id, "write")` asks every type of the object, as `adoptSeries` does —
+  and may detach the record to arm the escalation again); only the module's account has `create`.
+  An update of the record by anyone else is refused (`tasks.escalation_reserved`), even one that
+  sends it back unchanged: a client that writes whole objects back leaves `tasks:Escalation` out.
+- **With the task.** It goes when `tasks:Task` is detached, and with the object when it is
+  deleted. It does not hold its object open: a closed, escalated task freezes as any other.
+- **Copies.** A copy of a task should start without the record; the kernel has no marker for types
+  a copy leaves out yet, so the type carries none.
+- **Filters, not nodes.** Its attributes are filtered by name on `tasks:Task`
+  (`escalationAt.exists()`); the prefix `escalation` keeps them apart from attributes of other
+  modules' facets on tasks. They are not known on `tasks:Deadline`, and a node path of a view
+  cannot name them (paths start with a name of the node's type, its supertypes or its host).
+
 ## `tasks:Tray` (planned)
 
 Declared for the planned adaptation to kernel 0.12 (see
@@ -276,6 +308,7 @@ escalated ([operations](operations.md#escalate)).
 |---|---|
 | `tasks:Task.status` | `open` (Open), `in_progress` (In progress), `waiting` (Waiting), `done` (Done), `cancelled` (Cancelled) |
 | `tasks:Deadline.direction` | `against_us` (Against us), `for_us` (For us) |
+| `tasks:Escalation.escalationReason` | `overdue` (Overdue), `reminder` (Reminder date) |
 
 ## Named filters
 

@@ -107,16 +107,32 @@ test("assignee and escalation act only at tasks-trays", () => {
   }
 });
 
-test("onTaskStep and checkTasks are for hooks only, only onTaskStep impersonates, none is a data source, setParent, trayRooms and hasParent are not declared", () => {
+test("every operation a hook runs is for hooks only, only onTaskStep and escalate impersonate, none is a data source, setParent, trayRooms and hasParent are not declared", () => {
   const ops = entries(moduleTs, "operations");
-  for (const name of ["onTaskStep", "checkTasks", "unlinkRoleSeries", "markOpenTasks"]) {
+  // whatever a hook or a lifecycle hook names, and nothing a schedule names
+  const hooked = new Set([...stripComments(moduleTs).matchAll(/\bop:\s*"([^"]+)"/g)].map((m) => m[1]));
+  const schedules = /^export\s+const\s+schedules\b.*$/m.exec(stripComments(moduleTs));
+  assert.ok(schedules, "module.ts declares schedules");
+  const scheduled = new Set([...schedules[0].matchAll(/\bop:\s*"([^"]+)"/g)].map((m) => m[1]));
+  assert.ok(scheduled.has("escalate"), "the schedule runs escalate");
+  for (const name of scheduled) hooked.delete(name);
+  for (const name of ["onTaskStep", "checkTasks", "onSeriesStart", "onSeriesEnd", "unlinkRoleSeries", "markOpenTasks"]) {
+    assert.ok(hooked.has(name), `${name} is run by a hook`);
+  }
+  for (const name of hooked) {
     assert.ok(ops.has(name), `${name} is declared`);
     assert.match(ops.get(name), /hookOnly:\s*true/, name);
   }
-  // onTaskStep settles a task's state as the module's carrier; checkTasks only reads
-  assert.match(ops.get("onTaskStep"), /impersonates:\s*\["system"\]/);
   for (const [name, def] of ops) {
-    if (name !== "onTaskStep") assert.doesNotMatch(def, /\bimpersonates\b/, name);
+    if (/hookOnly:\s*true/.test(def)) assert.ok(hooked.has(name), `${name} is run by a hook`);
+  }
+  // onTaskStep settles a task's state as the module's carrier; escalate only tells whether it
+  // runs as the module's account; checkTasks only reads
+  assert.match(ops.get("onTaskStep"), /impersonates:\s*\["system"\]/);
+  assert.match(ops.get("escalate"), /impersonates:\s*\["system"\]/);
+  assert.doesNotMatch(ops.get("escalate"), /\bhookOnly\b/);
+  for (const [name, def] of ops) {
+    if (name !== "onTaskStep" && name !== "escalate") assert.doesNotMatch(def, /\bimpersonates\b/, name);
   }
   for (const name of ["onDone", "checkRule"]) assert.equal(ops.has(name), false, `${name} is gone`);
   assert.doesNotMatch(block(moduleTs, "operations"), /\bdataSource\b/);
@@ -145,7 +161,7 @@ test("rooms, colour and version", () => {
   assert.equal(version[1], cargo[1], "module.ts and ops/Cargo.toml name the same version");
 });
 
-test("one hook runs after every step of a task, one at the end of the order, none at commit", () => {
+test("one hook runs after every step of a task, before an update and a detach, at the end of the order, none at commit", () => {
   const hooks = block(moduleTs, "hooks");
   for (const on of ["create", "update", "attach", "detach"]) {
     assert.match(
@@ -165,7 +181,13 @@ test("one hook runs after every step of a task, one at the end of the order, non
     hooks,
     /\{\s*type:\s*"tasks:Task",\s*phase:\s*"transaction",\s*on:\s*\[[^\]]*"part"[^\]]*\],\s*op:\s*"checkTasks"\s*\}/,
   );
-  assert.doesNotMatch(hooks, /phase:\s*"(commit|before)"/);
+  assert.doesNotMatch(hooks, /phase:\s*"commit"/);
+  // the only `before` hooks: the checks on the state before an update and a detach
+  const before = [...hooks.matchAll(/\{[^{}]*phase:\s*"before"[^{}]*\}/g)].map((m) => m[0]);
+  assert.equal(before.length, 2);
+  for (const [i, on] of ["update", "detach"].entries()) {
+    assert.match(before[i], new RegExp(`type:\\s*"tasks:Task",\\s*on:\\s*"${on}",\\s*phase:\\s*"before",\\s*op:\\s*"onTaskStep"`));
+  }
 });
 
 test("the marker tasks:Open is a facet that holds its object open and moves with it", () => {
@@ -186,6 +208,76 @@ test("the marker tasks:Open is a facet that holds its object open and moves with
   }
 });
 
-test("the module needs kernel 0.13.0", () => {
-  assert.match(stripComments(moduleTs), /minKernel:\s*"0\.13\.0"/);
+test("the module needs kernel 0.13.0-alpha.2", () => {
+  assert.match(stripComments(moduleTs), /minKernel:\s*"0\.13\.0-alpha\.2"/);
+});
+
+test("tasks:Escalation records an escalation without references and goes with its task", () => {
+  const types = stripComments(readFileSync(root + "i3cm/types/tasks.ts", "utf8"));
+  const m = types.match(/@ns\("tasks"\)\s*@requires\(Task\)\s*@movesWithHost\s*export class Escalation \{([^}]*)\}/);
+  assert.ok(m, "tasks:Escalation is a facet of tasks:Task that moves with it");
+  assert.match(m[1], /\bescalationAt!: DateTime;/);
+  assert.match(m[1], /\bescalationTargets\?: string\[\];/);
+  assert.match(m[1], /\bescalationReason!: Enum<"overdue" \| "reminder">;/);
+  // the targets are text: a record of an escalation holds nobody back from being deleted
+  assert.doesNotMatch(m[1], /Ref</);
+  assert.doesNotMatch(types, /@noFreeze\s*(@\w+\s*)*export class Escalation/);
+  // only the module's account attaches it; workers delete it with the task, readers read it
+  const profiles = block(moduleTs, "profiles");
+  const rights = (name) => profiles.match(new RegExp(`name:\\s*"${name}"[\\s\\S]*?\\] \\},`))[0];
+  const withType = (p) => [...rights(p).matchAll(/\{[^{}]*"tasks:Escalation"[^{}]*\}/g)].map((x) => x[0]).join(" ");
+  assert.match(withType("system"), /"create"/);
+  assert.match(withType("reader"), /"read"/);
+  assert.doesNotMatch(withType("worker"), /"create"/);
+  assert.match(withType("worker"), /"delete"/);
+});
+
+test("the view of escalated tasks reads both forms", () => {
+  const aspects = stripComments(readFileSync(root + "i3cm/aspects/tasks.ts", "utf8"));
+  const escalated = aspects.match(/export const escalated = aspect\("escalated", \{[\s\S]*?\}\);/);
+  assert.ok(escalated, "the aspect escalated is declared");
+  assert.match(escalated[0], /escalatedAt\.exists\(\) or escalationAt\.exists\(\)/);
+});
+
+/** The attribute and reference-end names of each class in i3cm/types/tasks.ts, with the classes
+ *  it extends and the host it requires. Reverse ends (`Ref<T, "name">`) count for the target. */
+function typeNames() {
+  const code = stripComments(readFileSync(root + "i3cm/types/tasks.ts", "utf8"));
+  const types = new Map();
+  for (const m of code.matchAll(/((?:@\w+(?:\([^)]*\))?\s*)*)export class (\w+)(?:\s+extends\s+(\w+))?\s*\{([^}]*)\}/g)) {
+    const names = new Set();
+    for (const a of m[4].matchAll(/^\s*(?:@\w+(?:\([^)]*\))?\s+)*(\w+)[!?]?\s*:/gm)) names.add(a[1]);
+    const requires = /@requires\((\w+)\)/.exec(m[1]);
+    types.set(m[2], { names, supertype: m[3], host: requires && requires[1] });
+  }
+  for (const m of code.matchAll(/Ref<(\w+),\s*"(\w+)"/g)) {
+    if (types.has(m[1])) types.get(m[1]).names.add(m[2]);
+  }
+  return types;
+}
+
+test("node attributes name only names of the node's type, its supertypes or its host", () => {
+  const types = typeNames();
+  const reachable = (t, seen = new Set()) => {
+    const d = types.get(t);
+    if (!d || seen.has(t)) return seen;
+    seen.add(t);
+    for (const next of [d.supertype, d.host]) if (next) reachable(next, seen);
+    return seen;
+  };
+  const known = (t) => new Set([...reachable(t)].flatMap((x) => [...types.get(x).names]));
+  const aspects = stripComments(readFileSync(root + "i3cm/aspects/tasks.ts", "utf8"));
+  const nodes = { taskNode: "Task", deadlineNode: "Deadline" };
+  for (const [node, type] of Object.entries(nodes)) {
+    const m = aspects.match(new RegExp(`const ${node} = \\{\\s*attributes:\\s*\\{([^}]*)\\}`));
+    assert.ok(m, `${node} declares attributes`);
+    const names = known(type);
+    for (const a of m[1].matchAll(/\w+:\s*"([^"]+)"/g)) {
+      const first = a[1].split(".")[0];
+      assert.ok(first.startsWith("_") || names.has(first), `${node}: ${a[1]} starts with a name tasks:${type} does not have`);
+    }
+  }
+  // an attachable facet's attributes are filters only, never node paths
+  assert.ok(!known("Task").has("escalationAt"));
+  assert.ok(known("Deadline").has("status"));
 });

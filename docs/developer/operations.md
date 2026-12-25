@@ -10,27 +10,36 @@ code is in the kernel's
 | `complete` | callers (REST, "Done" button) | `complete` |
 | `adoptSeries` | callers | `adopt_series` |
 | `advance` | the generator of each series, hourly | `advance` |
-| `escalate` | the schedule, hourly, as `tasks:system` | `escalate` |
-| `onTaskStep` | object hook only (`hookOnly`, `impersonates: ["system"]`): `tasks:Task`, phase `after`, on `create`, `update`, `attach`, `detach`, and `link` at the ends `parent` and `subtasks` | `on_task_step` |
+| `escalate` | the schedule, hourly, as `tasks:system` only (`impersonates: ["system"]`, to tell that identity) | `escalate` |
+| `onTaskStep` | object hook only (`hookOnly`, `impersonates: ["system"]`): `tasks:Task`, phase `after`, on `create`, `update`, `attach`, `detach`, and `link` at the ends `parent` and `subtasks`; phase `before` on `update` and `detach` (only reads) | `on_task_step` |
 | `checkTasks` | transaction hook only (`hookOnly`): `tasks:Task`, phase `transaction`, on `create`, `update`, `attach`, `detach`, `link` and `part` | `check_tasks` |
-| `onSeriesStart` | filter hook: `@seriesRoot`, `enter` | `on_series_start` |
-| `onSeriesEnd` | filter hook: `@seriesRoot`, `leave` | `on_series_end` |
+| `onSeriesStart` | filter hook only (`hookOnly`): `@seriesRoot`, `enter` | `on_series_start` |
+| `onSeriesEnd` | filter hook only (`hookOnly`): `@seriesRoot`, `leave` | `on_series_end` |
 | `unlinkRoleSeries` | lifecycle hook only (`hookOnly`): `activate` and `upgrade`, as `tasks:system` | `unlink_role_series` |
 | `markOpenTasks` | lifecycle hook only (`hookOnly`): `activate` and `upgrade`, as `tasks:system` | `mark_open_tasks` |
 
 Every operation runs as one order in the identity of whoever runs it (caller, order of the hook,
 generator owner, or the carrier for the schedule and the lifecycle hooks). Calling an operation needs no right of its own;
-each read and write inside is checked against that identity. Only `onTaskStep` is marked
-`impersonates` (for the carrier `tasks:system`); `checkTasks` runs as that carrier anyway, as the
-kernel runs every transaction hook. None is a data source (`dataSource`).
+each read and write inside is checked against that identity. Only `onTaskStep` and `escalate`
+are marked `impersonates` (for the carrier `tasks:system`): `onTaskStep` writes the module's own
+derived values as the carrier, `escalate` only tells whether it runs as the carrier;
+`checkTasks` runs as that carrier anyway, as the kernel runs every transaction hook. None is a
+data source (`dataSource`).
 
-- `onTaskStep`, `checkTasks`, `unlinkRoleSeries` and `markOpenTasks` are marked `hookOnly`: only their hooks run them. A request, a schedule or a call from module
-  code is refused by the kernel with `module.hook_only` (400) before it runs, and `GET /v1/modules`
-  leaves it out. To complete a task from outside, call `complete` or set
+- `onTaskStep`, `checkTasks`, `onSeriesStart`, `onSeriesEnd`, `unlinkRoleSeries` and
+  `markOpenTasks` are marked `hookOnly`: only their hooks run them. A request, a schedule or a call
+  from module code is refused by the kernel with `module.hook_only` (400) before it runs, and
+  `GET /v1/modules` leaves it out. To complete a task from outside, call `complete` or set
   `status` to `done`; to cancel it, set `status` to `cancelled`.
-- The other hook and schedule handlers (`onSeriesStart`, `onSeriesEnd`, `escalate`) can
-  still be called directly (`POST /v1/modules/tasks/ops/{op}`); they then do in the caller's identity
-  what the hook or schedule would do.
+- `escalate` is the schedule's operation; the kernel lets a schedule run no `hookOnly` operation,
+  so it is not marked. Any identity but the module's account `tasks:system` is refused with
+  `tasks.module_account_only` (422) before anything is read.
+
+**Rights.** Whoever acts, acts with their own rights. Hook handlers are `hookOnly`. The module's
+account writes only derived values of the module's own types (`doneAt`, `waitingFor`, the marker
+`tasks:Open`, the record `tasks:Escalation`). Where a right is missing, the module does not make up
+for it: the step is refused or the value is left as it is. Errors tell the caller only what it
+reads itself; what the module's account reads besides serves the decision, not the answer.
 - No operation moves a task under another parent or into another room. A subtask is hung under its
   parent in the order that creates it (a `link` of `parent`, which needs write on the parent).
 
@@ -55,7 +64,7 @@ Answers and errors are JSON. Errors of the module carry `error_id`, `status`, `d
 |---|---|
 | `"next": null` | no series, or the task is not the current occurrence, or it was advanced already |
 | `"next": "<id>", "due": "<date>"` | the next occurrence was created at once; for a task due on a day `"dueDate": "<day>"` instead of `due` |
-| `"next": "<id>", …, "parentLeft": ["<task>"]` | as above, but created without the parent named: that parent is the task of another module's object, which takes no subtasks (an occurrence an earlier version hung there) |
+| `"next": "<id>", …, "parentLeft": ["<task>"]` | as above, but created without the parent named: that parent is the task of another module's object (by a type of that module, also one the identity cannot see, or by its role), which takes no subtasks (an occurrence an earlier version hung there) |
 | `"next": null, "pending": true` | the generator creates it at its next hourly run, or once the rights fit |
 | `"next": null, "seriesEnded": true` | `COUNT` or `UNTIL` is used up; the generator was removed |
 | `"next": null, "seriesEnded": true, "frozen": true` | the template or the parent of the occurrence is frozen; the generator was removed ([frozen series](#frozen-series)) |
@@ -78,21 +87,53 @@ attach, with `op.op` = `"attach"`, and the attach and detach hooks for every typ
 with `typeName`), and linking it under a parent or a subtask under it. Marked `hookOnly`: it cannot
 be called directly. It does two things.
 
+**Before an update and before detaching `tasks:Task`** (phase `before`, on the state before the
+step, only reading):
+
+- a step that changes `role` (to another value or `null`) of a task whose role is of another
+  module is refused with `tasks.role_reserved` (422, `params`: `id`) unless the order runs as that
+  module's carrier; a role written with the value it has passes, so clients may send whole parts
+  back. This holds whatever types of the object the identity of the step may read;
+- a step that sets `escalatedAt` to a value other than the one it has is refused with
+  `tasks.escalated_at_reserved` (422) to anyone but the module's account; the value it has
+  passes, also written as another RFC 3339 text of the same instant (`Z` for `+00:00`);
+- detaching `tasks:Task` from a task whose role is of another module is refused with
+  `tasks.part_reserved` (422, `params`: `id`, `modules`) unless the order runs as that module's
+  carrier.
+
+The carrier is told by `base:Registered` on the order's account, read as the module's account:
+when that fails (`as_carrier` refused, the account not readable), the writer counts as no
+carrier and is not allowed.
+
+**Whose object it is** is told by the object as the identity of the step reads it together with
+what the module's account reads of it. Where neither sees another module's type, a type the
+identity cannot see still counts: it may write every type it sees but not the whole object
+(`may(id, "write")`). Then `role` is written only by a module's carrier, with a role of its own
+module, and `tasks:Task` is attached or detached only by a module's carrier. A role of another
+module on the task makes the object that module's as well: only its carrier changes the role,
+and for subtasks and parents the object counts as another module's.
+
 **It checks what depends on the step**, on the state right after it; a refusal aborts the whole
 order:
 
-- the step writes `role` (also `null`) on an object that carries a type of another module, and
-  the order does not run as the carrier of that module, or sets a role of another module:
+- the step updates `tasks:Escalation` and does not run as the module's account `tasks:system`:
+  `tasks.escalation_reserved` (422, `params`: `id`); detaching the record (to escalate the task
+  again) stays open to whoever may. A create or attach that sets `escalatedAt` to a value (any
+  account but the module's): `tasks.escalated_at_reserved` (422, `params`: `id`); an update is
+  checked before it (above);
+- a create or attach writes `role` (also `null`) on an object that carries a type of another
+  module, and the order does not run as the carrier of that module, or sets a role of another
+  module (an update is checked before it, above, with the same rule):
   `tasks.role_reserved` (422, `params`: `id`). Whoever holds the role works on the task (status,
   notes) but does not hand it on; the module does. The carrier is recognised by `base:Registered`
   on the order's account (`<module>:<name>`; a drone account of the module's form,
   `<module>:drone:<form>`, counts like the carrier), which `onTaskStep` reads as the carrier of
   `tasks` (a carrier does not see that part on its own account); an account that cannot be read
-  counts as no carrier. Any write of `role` counts, also of the value it has: clients that send
-  whole parts leave `role` out unless they change it. A tenant administrator cannot change the role
-  either; the module's own operations do;
+  counts as no carrier. An update that writes the value the role has changes nothing and passes. A
+  tenant administrator cannot change the role either; the module's own operations do;
 - the step writes a `role` that is not a profile name `<ns>:<name>` or one of a module whose type
-  the object carries as the identity sees it (`tasks` itself does not count): `tasks.role_invalid`
+  the object carries as the identity or the module's account sees it (for an update: a role it
+  changes, checked before the update) (`tasks` itself does not count): `tasks.role_invalid`
   (`params`: `id`, `role`). The module's type must be on the object when the role is written:
   attach it before or together with the role;
 - the step sets `status` of a task with a `role` to `done` or `cancelled`: `tasks.status_reserved`
@@ -106,16 +147,22 @@ order:
   a drone of one): `tasks.part_reserved` (`params`: `id`, `modules`). The carrier of any module
   whose type the object carries counts, e.g. `tpl` on a `dms:Document` or `dms` on a `mail:Mail`.
   An object whose types the identity sees are each writable for it, but not the whole object,
-  carries a type it cannot see and counts as another module's (`modules` then empty). Deleting
+  carries a type it cannot see and counts as another module's. `modules` names only the modules
+  whose types the identity reads (empty when it reads none; also when the identity reads nothing of
+  the object after the detach). Deleting
   the whole object is not checked; it needs the rights on every type it carries anyway. A task of
   one's own about such an object is a `tasks:Task` object of its own that refers to it with
   `concerns`;
-- a task without a `role` at an object that carries a type of another module is created, attached
-  or linked under a parent: `tasks.part_not_allowed` (`params`: `id`, `type`, `parent`). Through
+- a task without a `role` at an object that carries a type of another module (also one the
+  identity cannot see) is created, attached or linked under a parent: `tasks.part_not_allowed`
+  (`params`: `id`, `type`, `parent`; `type` is a type of another module the identity reads, else
+  the role of another module, else `null`). Through
   `parent` the object would become a part of the parent's whole and be read and deleted with it.
   Orders that only update such an object are not held to it;
-- a subtask is linked under a task at an object that carries a type of another module, with or
-  without a `role`: `tasks.subtask_not_allowed` (`params`: `id`, `type`, `subtask`). The task
+- a subtask is linked under a task at an object that carries a type of another module (also one
+  the identity cannot see), with or without a `role`, or under a task with a role of another
+  module: `tasks.subtask_not_allowed` (`params`: `id`, `type`, `subtask`; `type` is a type of
+  another module the identity reads, else the role for a task known by its role, else `null`). The task
   belongs to that module, which detaches it once its cause is gone; subtasks would hold it.
 
 **It writes the step's consequences**, one operation per order and only what is missing; each of
@@ -140,10 +187,10 @@ the carrier:
 - open or with a `role` but without the marker `tasks:Open`: attaches it; closed without a role but
   with the marker: detaches it ([types](types.md#tasksopen)). Any step on the object counts, an
   update of `tasks:Deadline` or of another module's type included;
-- `tasks:Task` detached: detaches `tasks:Open` in the same order (and an escalation facet, once a
-  later version brings that type);
+- `tasks:Task` detached: detaches `tasks:Open` and `tasks:Escalation` in the same order;
 - **attaching again:** a `tasks:Task` that is attached again may bring back its old values on
-  kernels up to 0.12.8. After an attach `onTaskStep` first clears, as the carrier, what the attach
+  kernels up to 0.12.8. After an attach `onTaskStep` first clears, in the identity of the step,
+  what the attach
   did not write of the task's run (`description`, `due`, `dueDate`, `deferredTo`, `followUpAt`,
   `plannedAt`, `doneAt`, `waitingFor`, `origin`, `recurrence`, `advancedAt`, `escalatedAt`) and
   opens a task brought back `done` or `cancelled` when the attach names no status. A role brought
@@ -402,44 +449,96 @@ this order:
 
 1. `tasks:Deadline` where `direction = 'against_us' and status != 'done' and status != 'cancelled'
    and escalatedAt.empty() and (reminderAt <= now() or (reminderAt.empty() and (dueDate < today()
-   or due < now()))) and _frozen = false`;
+   or due < now()))) and _frozen = false`, passing over deadlines that carry `tasks:Escalation`
+   (its attributes are not known on `tasks:Deadline`: the facet is attachable to the task, not to
+   the deadline);
 2. `tasks:Task` where `(dueDate < today() or due < now()) and status != 'done' and status !=
-   'cancelled' and escalatedAt.empty() and _frozen = false`, skipping tasks with a deadline facet (deadlines for us are therefore never escalated).
+   'cancelled' and escalatedAt.empty() and escalationAt.empty() and _frozen = false`, skipping
+   tasks with a deadline facet (deadlines for us are therefore never escalated).
 
-A task due on a day (`dueDate`) is escalated from the first run of the next day in the tenant's
-time zone (`today()`).
+`escalationAt.empty()` leaves out tasks that carry [`tasks:Escalation`](types.md#tasksescalation),
+`escalatedAt.empty()` those an earlier version escalated. A task due on a day (`dueDate`) is
+escalated from the first run of the next day in the tenant's time zone (`today()`). A query the
+kernel refuses ends only its own pass: it is named in `queryFailed` (`type`, `error`), the run
+answers `stopped: "query"`, and the other pass and the migration still run.
 
-For each candidate, the run sets `escalatedAt` and links every `escalateTo` carrier that is not yet
-an assignee to `assignees`. A task without targets is only marked. Emptying `escalatedAt` arms a
-task again. A run is one order and writes up to a cost budget of 400; it looks at no more than 2,000 candidates.
-A task costs 1, plus 1 for each target it links. This version places nothing in trays, so neither
-the task's subtasks nor the other tasks of a target count; the version that places tasks in trays
-will add those placements to the cost. The rest follows in the next
-runs.
+**One transaction per task.** For each candidate the run opens a transaction of its own
+(`begin-transaction`, kernel 0.13), writes one order into it and ends it: the order attaches
+`tasks:Escalation` (`escalationAt` now, `escalationTargets` the IDs of `escalateTo`,
+`escalationReason` `overdue` for an overdue task and for a deadline past its date, `reminder` for
+a deadline whose reminder date came first) and links every `escalateTo` carrier that is not yet an
+assignee to `assignees`. A task without targets only gets the record. Detaching the record arms a
+task again.
 
-**Frozen tasks are no candidates:** a frozen overdue task or deadline is neither escalated nor named
-in the answer, in any run. What can be told before writing is skipped and named instead: a task gone
-since the query (`gone`), one frozen between the query and the order (`frozen`), one the identity
-may not write (`not_writable`; only `write@tasks:Task` is asked, so a type of another module
-on the same task needs no right of the module's account), one too large for any run (`oversized`). Any other refusal ends the
-run with the kernel's error and `params.task`; nothing is escalated then. Such a failed run counts
-for the kernel: after three in a row `schedule:escalate` rests until a tenant administrator resumes
-it. A lock another account holds on an overdue task is such a refusal (module code cannot see locks), but
-the kernel counts it as no failure from 0.12.1 and from 0.12.5 runs the occurrence again while it
-is still due (otherwise the next hourly run takes the task); on kernel
-0.12.0 it counted.
+- **A refusal holds back no other task.** When the kernel refuses the order or the end of a task
+  (a lock another account holds, a right, a rule), that transaction is rolled back, the task is
+  named in `failed` with the kernel's `error_id` and stays as it was, and the run goes on with the
+  next one. The next run finds it again by the same condition. The run itself succeeds.
+- **What can be told before writing is skipped and named:** a task gone since the query (`gone`),
+  one frozen between the query and its transaction (`frozen`), one the identity may not write
+  (`not_writable`; only `write@tasks:Task` is asked, so a type of another module on the same task
+  needs no right of the module's account). Frozen tasks are no candidates at all: a frozen overdue
+  task or deadline is neither escalated nor named, in any run.
+- **No budget, a deadline instead.** The run begins no task once 4 s of the call's 10 s have passed
+  (`ESCALATE_UNTIL_MS`) and answers `stopped: "deadline"`; the next run goes on with what is left,
+  found by the same condition. A run whose transactions cannot be opened at all (the account's
+  open transactions used up, a busy server) stops with that error id in `stopped` and writes
+  nothing, the migration included. A tenant whose limit of a transaction's lifetime lies below the
+  module's 60 s (`tx.bad_ttl`) gets transactions with the kernel's default lifetime.
+- **Leftovers.** A call that ends between opening and ending a transaction (its deadline, a trap)
+  leaves the transaction open until its own deadline (60 s). The next run first rolls back the
+  module's open transactions of its account opened more than 15 s ago (`LEFTOVER_AGE_S`; a younger
+  one may belong to a call that still runs) and reports their number as `leftovers`.
 
-Answer `{"escalated": [ids], "skipped": [{"id", "reason"}], "truncated": true | false}`;
-`truncated` is true when the run stopped at the candidate limit.
+**The old form.** After escalating, with the rest of the call, the run turns tasks a version before
+0.8.0-alpha.2 escalated (`escalatedAt.exists() and _frozen = false`) into the new form: it attaches
+`tasks:Escalation` with `escalationAt = escalatedAt`, `escalationTargets` the task's `escalateTo`
+and `escalationReason` `overdue` where the due date (or day) lies before `escalatedAt` or the task
+has no deadline facet, else `reminder`, and clears `escalatedAt`. A task that carries the facet
+already only loses `escalatedAt`.
 
-The carrier needs read and write on tasks (from `worker`), read on `base:Carrier` (to link
-assignees) and read on `base:Registered` (to tell a module's carrier in `onTaskStep`). Called directly, `escalate` runs in the caller's identity and escalates only what the
-caller may read and write.
+- It works in sections: one transaction of up to 300 tasks (`MIGRATE_SECTION`), written in orders
+  of 25, so a section is converted completely or not at all, and nobody waits on a large
+  transaction. The migration writes orders for half of the time left when it begins until 9 s of
+  the call (`MIGRATE_DONE_MS`, `migrate_until`): beginning at 0 s, until 4.5 s; at 4 s, until
+  6.5 s. Then a section ends; the end checks each task (`checkTasks`) in the other half.
+  The next run goes on: a converted task no longer matches the condition.
+- A section the kernel refuses is rolled back (counted in `discarded`) and stays in the old form.
+  Its tasks are then tried one per transaction for at most 1 s (`MIGRATE_ALONE_MS`, and never past
+  7 s of the call), so one task the kernel refuses holds back no other; that task is named in
+  `migration.failed` and tried again by the next run. A task the module's account may not write
+  (`not_writable`), or whose `escalatedAt` is no time (`unreadable`), is named in
+  `migration.skipped`.
+- Frozen tasks keep `escalatedAt` for good. Until a task is converted, its `escalatedAt` counts as
+  escalated: it is no candidate, and the view `escalated` shows both forms.
+- Each converted task runs `onTaskStep` as an update by the module's account, with its usual
+  consequences: a `doneAt` left on an open task and a `waitingFor` left on a task that waits no
+  more are cleared, by the module's account.
+- This runs in the schedule, not in the `upgrade` hook: while the lifecycle hooks of a new version
+  run, the kernel refuses requests of the module's own transactions that would run the module's
+  hooks (`module.upgrade_pending`), and every write of a task runs them.
+
+Answer `{"escalated": [ids], "skipped": [{"id", "reason"}], "failed": [{"id", "error"}],
+"stopped": null | "deadline" | "query" | "<error_id>"}`. `skipped` and `failed` hold at most 50
+entries (`REPORT_MAX`); `skippedCount` and `failedCount` give the number when there were more.
+`"queryFailed": [{"type", "error"}]` names refused queries, `"migration": {"migrated", "sections",
+"discarded", "skipped", "failed"}` (with counts alike) is there when the run converted, tried to
+convert or skipped tasks of the old form, and `"leftovers": n` when it rolled back open
+transactions.
+
+The carrier needs read and write on tasks (from `worker`), `create` on `tasks:Escalation`, read on
+`base:Carrier` (to link assignees) and read on `base:Registered` (to tell a module's carrier in
+`onTaskStep`). Run by any other identity (a request `POST /v1/modules/tasks/ops/escalate`, a call
+from module code), `escalate` is refused with `tasks.module_account_only` (422) before it reads or
+writes anything.
 
 ## `unlinkRoleSeries` (lifecycle hook)
 
 Since 0.7.0-alpha.11. Runs once per tenant when the module is activated or a new version of it
-arrives, as `tasks:system`, inside the order of the module sync. Up to 0.7.0-alpha.9 a task with a
+arrives, as `tasks:system`, inside the order of the module sync. Like `markOpenTasks` it works in
+the kernel's sections of a lifecycle hook, not in transactions of its own: while the lifecycle
+hooks run, the kernel refuses requests of the module's transactions that would run the module's
+hooks (see [`escalate`](#escalate)). Up to 0.7.0-alpha.9 a task with a
 `role` could be linked with a series by hand; from 0.7.0-alpha.10 the module refuses every change
 of such a task. The hook removes these links:
 
@@ -498,12 +597,15 @@ It answers `{marked: [ids], frozen, failed: [{id, error}]}` for its section, wit
 | `tasks.no_room` | 422 | there is no room the next occurrence of a series may be created in (internal: `complete`, `onTaskStep` and `adoptSeries` turn it into `"pending": true` without a reason, `advance` into `pending` with `reason: "no_room"`) |
 | `tasks.due_and_due_date` | 422 | the task carries both `due` and `dueDate` at the end of an order; clear one in the same order (`params`: `id`) |
 | `tasks.status_reserved` | 422 | a task with a `role` set to `done` or `cancelled` (`params`: `id`, `status`) |
-| `tasks.role_reserved` | 422 | `role` of another module's object written by someone other than that module's carrier (`params`: `id`) |
+| `tasks.role_reserved` | 422 | `role` of another module's object written by someone other than that module's carrier, or a role of another module changed or cleared by anyone else (checked before the update; the value it has passes) (`params`: `id`) |
 | `tasks.role_invalid` | 422 | `role` is not a profile name of a module whose type the object carries (`params`: `id`, `role`) |
 | `tasks.role_not_allowed` | 422 | a task with a `role` has a rule, a parent, subtasks or a link of a series, or a subtask is hung under it (`params`: `id`, `with`; `parent` in the second case) |
-| `tasks.part_reserved` | 422 | `tasks:Task` attached to or detached from an object carrying another module's type by someone who may neither write the whole object nor runs as the carrier of one of those modules (`params`: `id`, `modules`) |
+| `tasks.part_reserved` | 422 | `tasks:Task` attached to or detached from an object carrying another module's type by someone who may neither write the whole object nor runs as the carrier of one of those modules (`params`: `id`, `modules`); also `tasks:Task` detached from a task with a role of another module by anyone but that module's carrier (checked before the detach) |
+| `tasks.module_account_only` | 422 | `escalate` run by any identity but the module's account `tasks:system` |
 | `tasks.part_not_allowed` | 422 | the task part of another module's object was hung under a task (`params`: `id`, `type`, `parent`) |
 | `tasks.subtask_not_allowed` | 422 | a subtask was hung under the task of another module's object (`params`: `id`, `type`, `subtask`) |
+| `tasks.escalation_reserved` | 422 | `tasks:Escalation` updated by someone other than the module's account; detaching it stays open (`params`: `id`) |
+| `tasks.escalated_at_reserved` | 422 | `escalatedAt` set to a value; only clearing it (`null`) is allowed (`params`: `id`) |
 | `tasks.open_marker` | 422 | the marker `tasks:Open` does not match the task at the end of an order (`params`: `id`, `open`, `marker`) |
 | `tasks.no_responsible` | 422 | `tasks:Task` attached to an existing object without `role` and without assignees (`params`: `id`) |
 | `tasks.parent_not_writable` | 422 | the next occurrence cannot be hung under the parent task, which the identity may read but not write (internal: `complete`, `onTaskStep`, `adoptSeries` and `advance` turn it into `pending` with `reason: "parent_not_writable"`; `params`: `parent`) |

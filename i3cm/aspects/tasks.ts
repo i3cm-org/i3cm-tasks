@@ -86,9 +86,11 @@ export const projects = aspect("projects", {
   nodes: { "tasks:Task": taskNode },
 });
 
-/** Escalated: open tasks that were escalated, by day of escalation. */
+/** Escalated: open tasks that were escalated, without groups (a group by due day would leave out
+ *  tasks due on a day). Both forms count: `tasks:Escalation`, and `escalatedAt` of an earlier
+ *  version on a task not yet turned into the new form. */
 export const escalated = aspect("escalated", {
-  entry: { type: "tasks:Task", groupBy: ["escalatedAt.toString().substring(0, 10)"], where: "escalatedAt.exists() and status != 'done' and status != 'cancelled'" },
+  entry: { type: "tasks:Task", where: "(escalatedAt.exists() or escalationAt.exists()) and status != 'done' and status != 'cancelled'" },
   nodes: { "tasks:Task": taskNode },
 });
 

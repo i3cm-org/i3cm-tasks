@@ -3,6 +3,108 @@
 Notable changes per version of the `tasks` module, newest first. i3cm is not stable before 1.0;
 read the entry of every version you skip.
 
+## 0.8.0-alpha.2 — escalation as a record, one transaction per task (2026-12-25)
+
+Needs kernel 0.13.0-alpha.2 or later with explicit transactions for module code (WIT
+`i3cm:module@0.13.0`, feature `module-transactions`); 0.13.0-alpha.1 is not enough. `minKernel` is
+now `"0.13.0-alpha.2"`, so that a kernel that compares pre-releases refuses 0.13.0-alpha.1. The component is built against the WIT of kernel
+tag v0.13.0-alpha.3.
+
+- The calendar page is titled "Task calendar" (German "Aufgabenkalender") through a translated title, so it is told apart from a calendar of appointments.
+- New facet `tasks:Escalation` (`@requires(Task)`, `@movesWithHost`): `escalationAt` (when),
+  `escalationTargets` (the IDs of `escalateTo` at that time, as text) and `escalationReason`
+  (`overdue` or `reminder`; `reminder` only for a task with a deadline facet). The prefix keeps the
+  names apart from other modules' facets on tasks. It replaces the attribute `escalatedAt`, which
+  the module no longer writes. The targets are no references, so a record of an escalation never
+  holds a person or a group back from being deleted. It goes with `tasks:Task`; detaching it arms
+  the escalation again (before: emptying `escalatedAt`).
+- **Security fix:** whether a task belongs to another module's object no longer depends on what
+  the writer may read. An account that could not read the other module's type on the object saw
+  no owner and could clear or change the task's `role` (`role: null` passed). Now new `before`
+  hooks of `onTaskStep` on `update` and `detach`, on the state before the step, refuse a change
+  of a role of another module (`tasks.role_reserved`) and detaching such a task
+  (`tasks.part_reserved`) by anyone but that module's carrier. The checks of the role, of
+  attaching and detaching the task and of subtasks and parents read the object's types also as
+  the module's account, count a type the writer cannot see as another module's, and count a
+  task with a role of another module as that module's: no subtasks under it, and a series whose
+  parent is such a task gets its next occurrence without it (`parentLeft`). A role or an
+  `escalatedAt` sent back with the value it has passes, so clients may send whole parts. A writer
+  whose account cannot be read as the module's account counts as no carrier.
+- **Security fix:** `onSeriesStart` and `onSeriesEnd` are marked `hookOnly`. Before, anyone who
+  may call the module could run them with parameters of their own, for example to remove the
+  generator of a series whose rule is still set. Requests, schedules and calls from module code now get
+  `module.hook_only` (400).
+- `escalate` runs only as the module's account: a request or a call by any other identity is
+  refused with `tasks.module_account_only` (422) before anything is read. Before, it escalated what
+  the caller could read and write. It is marked `impersonates: ["system"]` to tell that identity.
+- Errors name only what the caller reads itself: `type` of `tasks.part_not_allowed` and
+  `tasks.subtask_not_allowed` and `modules` of `tasks.part_reserved` leave out types only the
+  module's account reads. Detaching `tasks:Task` so that the caller reads nothing of the object
+  any more is refused with `tasks.part_reserved` (before: `object.not_found`), unless the caller
+  may write the whole object.
+- After `tasks:Task` is attached again, the run attributes it brought back are cleared in the
+  identity of the step, no longer as the module's account.
+- Only the module's account writes the record: an update of `tasks:Escalation` by anyone else is
+  refused (`tasks.escalation_reserved`, 422), and so is setting `escalatedAt` to a value
+  (`tasks.escalated_at_reserved`, 422; the value it has passes, also as another RFC 3339 text of
+  the same instant, checked before the update); sending `tasks:Escalation` back unchanged is
+  refused too, so clients that write whole objects back leave it out;
+  detaching the record and clearing `escalatedAt` stay open.
+- `escalate` escalates each task in a transaction of its own (begin, one order, end): a task the
+  kernel refuses (a lock, a right, a rule) is named in `failed` and stays as it was; the others go
+  on, and the run succeeds. The cost budget and the limit of 2,000 candidates are gone: the run
+  begins no task after 4 s of its call (`stopped: "deadline"`), and the next run goes on with the
+  rest. A run whose transactions cannot be opened stops with that error id in `stopped`. A query
+  the kernel refuses ends only its own pass (`queryFailed`, `stopped: "query"`). Open
+  transactions of the module's account older than 15 s are rolled back first (`leftovers`).
+- The answer of `escalate` changes: `{escalated, skipped, failed, stopped}`, `skipped` and `failed`
+  at most 50 entries each (`skippedCount`, `failedCount` beyond), with `queryFailed`, `migration`
+  and `leftovers` when there is something to report; `truncated` and the reason `oversized` are
+  gone.
+- Migration of `escalatedAt`: after escalating, with the rest of the call, the schedule turns tasks
+  escalated by earlier versions (not frozen) into the record, `escalationAt = escalatedAt`,
+  `escalationTargets` their `escalateTo`, `escalationReason` `overdue` where the due date lies
+  before `escalatedAt` or the task has no deadline, else `reminder`, and clears `escalatedAt`. It
+  works in sections of one transaction each (up to 300 tasks, orders of 25, written for half of the
+  time left until 9 s of the call, the other half for its end); a section the kernel refuses stays in the old form (`discarded`) and its tasks are
+  tried one by one for at most 1 s, so one refused task holds back no other. Frozen tasks keep
+  `escalatedAt` for good; an `escalatedAt` that is no time is skipped (`unreadable`).
+- German labels: `plannedAt` reads "Geplant für" instead of "Termin" in every view.
+- The view `escalated` shows both forms (`escalatedAt` or `tasks:Escalation`), without groups: a
+  group by due day would leave out tasks due on a day. Nodes show `escalatedAt` only: a node path
+  cannot name an attribute of an attachable facet.
+- The component moves from WIT 0.7.0 to 0.13.0. `may` now passes no fallback room; on an object that
+  is not a room, `may(…, "create@tasks:Task")` has the meaning of WIT 0.10.0: whether a create in
+  the object's own rooms and under its whole would succeed.
+- **Upgrade notes:**
+  - Kernel: 0.13.0-alpha.2 or later; on 0.13.0-alpha.1 every run of `escalate` fails.
+  - Callers of `onSeriesStart`, `onSeriesEnd` or `escalate` through
+    `POST /v1/modules/tasks/ops/{op}` are refused now; set or clear the rule of a task instead, and
+    leave escalating to the schedule.
+  - Hooks: `onTaskStep` also runs in phase `before` on `update` and `detach` of `tasks:Task`; it
+    only reads. Changing `role` of another module's task, or detaching it, now needs that module's
+    carrier even where the writer does not see the module's type.
+  - Profiles: `tasks:reader` reads `tasks:Escalation`; `tasks:worker` writes and deletes it (the
+    kernel asks `delete` on every type of an object it deletes, and `may(id, "write")` asks write
+    on every type, as `adoptSeries` does; detaching the record arms the escalation
+    again); `tasks:assignee` reads and writes it and `tasks:escalation` reads it; the module's
+    account also creates it.
+  - Other modules: to delete an object that carries an escalated task, detach `tasks:Task` first in
+    the same order (the record goes with it), or give the deleting account `delete` on
+    `tasks:Escalation`.
+  - Readers of `escalatedAt`: read `tasks:Escalation` (`escalationAt`) as well. Until the hourly
+    schedule has converted a task, and for good on frozen tasks, the old attribute is the only
+    record; filters on `tasks:Task` that mean "escalated" read `escalatedAt.exists() or
+    escalationAt.exists()`.
+  - Side effect of the migration: each converted task runs `onTaskStep` as an update by the
+    module's account. A `doneAt` left on an open task and a `waitingFor` left on a task that waits
+    no more are cleared then, by the module's account; the audit trail names it.
+  - The migration runs in the schedule, not in the `upgrade` hook: while the lifecycle hooks of a
+    new version run, the kernel refuses requests of the module's own transactions that run the
+    module's hooks. The upgrade itself therefore writes nothing new; the lifecycle hooks
+    `unlinkRoleSeries` and `markOpenTasks` keep working in the kernel's sections and end at once
+    for an upgrade from 0.8.0-alpha.1.
+
 ## 0.8.0-alpha.1 — hooks for kernel 0.13: one step hook, one check at the end of the order (2026-12-24)
 
 Needs kernel 0.13.0 or later (`minKernel: "0.13.0"`; the alpha 0.13.0-alpha.1 loads it).

@@ -28,7 +28,7 @@ kernel can group by either of two attributes.
 | `open` | `tasks:Task` | every task that is not closed (neither done nor cancelled) | status |
 | `roles` | `tasks:Task` | open tasks with a `role` (attached by other modules) | `role` |
 | `projects` | `tasks:Task` | top-level tasks with subtasks (any status) | status |
-| `escalated` | `tasks:Task` | open tasks with `escalatedAt` | escalation day |
+| `escalated` | `tasks:Task` | open tasks with `tasks:Escalation` or (from an earlier version) `escalatedAt` | none (a group by due day would leave out tasks due on a day) |
 | `escalatedToMe` | `tasks:Task` | open tasks with `escalateTo = %me` (before and after escalation) | due day |
 
 Every view shows only what the caller may read; the filter narrows, it grants nothing.
@@ -47,7 +47,9 @@ Every view shows only what the caller may read; the filter narrows, it grants no
 shown above the tabs of a node. They contain no code:
 
 - task views (`mine`, `due`, `upcoming`, `overdue`, `resubmissions`, `followUps`, `open`, `projects`):
-  status, due date, number of subtasks; `escalated` adds the escalation date, `roles` the role;
+  status, due date, number of subtasks; `escalated` adds `escalatedAt` of an earlier version, `roles` the role. A node path names only
+  attributes of the node's type, its supertypes and its host: the attributes of `tasks:Escalation`,
+  an attachable facet, cannot be shown in a node, only filtered on;
 - deadline views (`deadlines`, `deadlineReminders`): due date, direction, reminder date;
 - every snippet ends with `<base-action op="tasks/complete" params='{"id": "{id}"}'>`, the "Done"
   button, which calls [`complete`](operations.md#complete).

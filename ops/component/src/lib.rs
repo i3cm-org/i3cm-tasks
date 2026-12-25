@@ -5,7 +5,14 @@ wit_bindgen::generate!({ path: "../wit", world: "module" });
 
 use chrono::{DateTime, Utc};
 use serde_json::{Value, json};
+use std::cell::Cell;
+use std::time::Instant;
 use tasks_logic::Host;
+
+thread_local! {
+    /// When the kernel started the running call: module code has 10 s per call.
+    static STARTED: Cell<Option<Instant>> = const { Cell::new(None) };
+}
 
 struct Tasks;
 
@@ -57,13 +64,13 @@ impl Host for Kernel<'_> {
     }
 
     fn may(&self, id: &str, art: &str) -> Result<bool, String> {
-        self.conn().may(id, art)
+        self.conn().may(id, art, None)
     }
 
     /// An error counts as no: the series generator follows.
     fn may_create(&self, target: &str, t: &str) -> bool {
         self.conn()
-            .may(target, &format!("create@{t}"))
+            .may(target, &format!("create@{t}"), None)
             .unwrap_or(false)
     }
 
@@ -75,7 +82,7 @@ impl Host for Kernel<'_> {
         let since = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .unwrap_or_default();
-        DateTime::from_timestamp(since.as_secs() as i64, 0).unwrap_or_default()
+        DateTime::from_timestamp(since.as_secs() as i64, since.subsec_nanos()).unwrap_or_default()
     }
 
     fn as_carrier(&self, name: &str) -> Result<Box<dyn Host + '_>, String> {
@@ -89,10 +96,35 @@ impl Host for Kernel<'_> {
     fn room_children(&self, room: &str, limit: u32, cursor: &str) -> Result<Value, String> {
         parse(self.conn().room_children(room, limit, cursor))
     }
+
+    fn begin_transaction(&self, request: &Value) -> Result<Value, String> {
+        parse(self.conn().begin_transaction(&request.to_string()))
+    }
+
+    fn end_transaction(&self, id: &str, request: &Value) -> Result<Value, String> {
+        parse(self.conn().end_transaction(id, &request.to_string()))
+    }
+
+    fn rollback_transaction(&self, id: &str) -> Result<Value, String> {
+        parse(self.conn().rollback_transaction(id))
+    }
+
+    fn transactions(&self, request: &Value) -> Result<Value, String> {
+        parse(self.conn().transactions(&request.to_string()))
+    }
+
+    fn elapsed_ms(&self) -> u64 {
+        STARTED
+            .with(|s| s.get())
+            .map(|t| t.elapsed().as_millis() as u64)
+            .unwrap_or(0)
+    }
 }
 
 impl Guest for Tasks {
     fn run(conn: &Connection, op: String, params: String) -> Result<String, String> {
+        // a call inside a call (a hook of an order of this code) has a start of its own
+        let outer = STARTED.with(|s| s.replace(Some(Instant::now())));
         let params: Value = serde_json::from_str(&params).unwrap_or(Value::Null);
         let host = Kernel::Call(conn);
         let out = match op.as_str() {
@@ -114,6 +146,7 @@ impl Guest for Tasks {
                 json!({ "op": other }),
             )),
         };
+        STARTED.with(|s| s.set(outer));
         out.map(|v| v.to_string())
     }
 }

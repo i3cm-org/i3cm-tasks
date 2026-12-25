@@ -36,24 +36,18 @@ const CARRIED: [(&str, &str); 4] = [
 /// Rule of the generator behind every series: it only looks whether the current occurrence is done.
 pub const GENERATOR_RULE: &str = "FREQ=HOURLY";
 
-/// Cost budget of one order written by the module in a run (`escalate`, and the migration): about
-/// the number of objects one order may write and place within the kernel's deadline of 10 s.
+/// Cost budget of one order the tray migration and `repairTrays` write: about the number of
+/// objects one order may write and place within the kernel's deadline of 10 s.
 pub const CHUNK_COST: usize = 400;
-/// Above this cost a task is not escalated, a holder gets no tray from `repairTrays` (`oversized`),
-/// and the migration fails before writing; between `CHUNK_COST` and this, one is written alone as
-/// the only write of a run. Derived from the budget until the server has measured how much one
-/// order can write; raise it only after that measurement.
+/// Above this cost a holder gets no tray from `repairTrays` (`oversized`), and the tray migration
+/// fails before writing; between `CHUNK_COST` and this, one is written alone. Derived from the
+/// budget until the server has measured how much one order can write; raise it only after that
+/// measurement.
 pub const OVERSIZED: usize = CHUNK_COST * 7 / 5;
-/// Cost of a target that has no tray yet: the hook sets one up in the same order.
+/// Cost of a holder that has no tray yet: the tray with its rooms and assignments.
 pub const TRAY_COST: usize = 20;
-/// Whether the module places tasks in the trays of their assignees. This version does not: it
-/// declares no placement rules and sets up no trays, so escalating costs one link per target.
-/// Turned on with the version that declares the rules; the cost model for it stays tested.
-pub const PLACES_IN_TRAYS: bool = false;
 /// Levels of subtasks that a placement of their whole reaches.
 pub const SUBTASK_DEPTH: usize = 4;
-/// Most candidates one run of `escalate` looks at, skipped ones included.
-pub const ESCALATE_SCAN_LIMIT: usize = 2000;
 
 /// The module's room for tasks; the next occurrence of a series goes there when no other room fits.
 pub const TASKS_ROOM: &str = "tasks";
@@ -101,6 +95,20 @@ pub trait Host {
     /// "next"}`, at most `limit` objects from `cursor` ("" for the first page); child rooms only with
     /// the first page.
     fn room_children(&self, room: &str, limit: u32, cursor: &str) -> Result<Value, String>;
+    /// Opens an explicit transaction for this module and the handle's account
+    /// (`{"ttl", "expect"}`); answers it (`id`, `state`, `deadline`, …). Its orders run beside the
+    /// open order with `order({"ops", "transaction": id})` and stay pending until it ends; its
+    /// errors come back without aborting the open order.
+    fn begin_transaction(&self, request: &Value) -> Result<Value, String>;
+    /// Ends transaction `id` (`{"expect", "dry_run"}`): makes what it wrote valid at once, with its
+    /// transaction hooks; a failure has aborted it.
+    fn end_transaction(&self, id: &str, request: &Value) -> Result<Value, String>;
+    /// Throws transaction `id` away.
+    fn rollback_transaction(&self, id: &str) -> Result<Value, String>;
+    /// This module's transactions of the handle's account (`{"state"}`): `{"items": [...]}`.
+    fn transactions(&self, request: &Value) -> Result<Value, String>;
+    /// Milliseconds since the kernel started this call; module code has 10 s per call.
+    fn elapsed_ms(&self) -> u64;
 }
 
 /// A module error as the kernel expects it: `error_id`, `description`, `hint`, `params` and an
@@ -425,9 +433,9 @@ fn create_next(host: &dyn Host, s: &Series) -> Result<Value, String> {
         if *reference == "tasks:Task.parent" {
             let mut kept = vec![];
             for p in targets.drain(..) {
-                let foreign = host
-                    .get(&p)
-                    .is_ok_and(|v| part(&v, TASK).is_some() && foreign_type(&v).is_some());
+                let foreign = host.get(&p).is_ok_and(|v| {
+                    part(&v, TASK).is_some() && foreign_mark(host, &p, &v).is_some()
+                });
                 if foreign {
                     left.push(p);
                     continue;
@@ -482,23 +490,6 @@ fn view_rooms(view: &Value) -> Option<Vec<String>> {
             .map(String::from)
             .collect(),
     )
-}
-
-/// The parent room of a room's view: from 0.12 of the kernel a room lies in its parent, so its
-/// `rooms` names exactly that one (none for the top of the tree); older kernels show the end
-/// `parent`. Any other shape is `tasks.internal`.
-fn room_parent(view: &Value) -> Result<Option<String>, String> {
-    if let Some(rooms) = view_rooms(view) {
-        return match rooms.as_slice() {
-            [] if view["rooms"].as_array().is_some_and(|a| a.is_empty()) => Ok(None),
-            [parent] => Ok(Some(parent.clone())),
-            _ => Err(internal("a room shows more than one parent room")),
-        };
-    }
-    match view["references"]["parent"].as_array().map(Vec::as_slice) {
-        Some([p]) if p.is_string() => Ok(p.as_str().map(String::from)),
-        _ => Err(internal("a room shows no parent room")),
-    }
 }
 
 fn internal(description: &str) -> String {
@@ -745,292 +736,6 @@ pub fn ensure_tray_hook(host: &dyn Host, params: &Value) -> Result<Value, String
     Ok(json!({ "tray": outcome.as_str() }))
 }
 
-// Dormant: `setParent` and its helpers below are not declared in `module.ts` and not dispatched by
-// the component, so nothing runs them. A subtask is hung under its parent when it is created; moving
-// a task under another parent later waits for a use case. The code and its tests stay until then;
-// if none comes, they are removed.
-
-/// Levels of parent rooms `setParent` follows to find `tasks-trays`; a room deeper than that is
-/// counted as a tray room.
-const TRAY_DEPTH: usize = 32;
-
-/// What kind of room `TrayTree::room_kind` found.
-#[derive(Clone, Copy, PartialEq, Debug)]
-enum RoomKind {
-    /// In `tasks-trays` or below it.
-    Tray,
-    /// Elsewhere below the top of the tree.
-    Ordinary,
-    /// Not decided within `TRAY_DEPTH` parent rooms.
-    Unknown,
-}
-
-/// Where tray rooms lie, read as the carrier: the module's room `tasks-trays` and the top of the
-/// room tree it hangs below. Errors on the carrier's side are `tasks.internal` without details.
-struct TrayTree {
-    trays: String,
-    root: String,
-}
-
-impl TrayTree {
-    fn read(carrier: &dyn Host) -> Result<TrayTree, String> {
-        let failed = |_| internal("the tray rooms could not be determined");
-        let trays = carrier.module_rooms().map_err(failed)?[TRAYS_ROOM]
-            .as_str()
-            .map(String::from)
-            .ok_or_else(|| internal("the module has no room tasks-trays"))?;
-        // the module's room hangs directly below root; that tells which room is the top of the tree
-        let root = room_parent(&carrier.get(&trays).map_err(failed)?)?
-            .ok_or_else(|| internal("the module's room shows no parent room"))?;
-        Ok(TrayTree { trays, root })
-    }
-
-    /// Whether a room lies in `tasks-trays` or below it, following at most `TRAY_DEPTH` parent
-    /// rooms; a room not decided by then is `Unknown`.
-    fn room_kind(&self, carrier: &dyn Host, id: &str) -> Result<RoomKind, String> {
-        if id == self.root || id == self.trays {
-            return Ok(RoomKind::Ordinary);
-        }
-        let failed = |_| internal("the tray rooms could not be determined");
-        let mut view = carrier.get(id).map_err(failed)?;
-        for _ in 0..TRAY_DEPTH {
-            match room_parent(&view)? {
-                Some(p) if p == self.trays => return Ok(RoomKind::Tray),
-                Some(p) if p == self.root => return Ok(RoomKind::Ordinary),
-                Some(p) => view = carrier.get(&p).map_err(failed)?,
-                None => {
-                    return Err(internal(
-                        "a room other than the top of the tree shows no parent room",
-                    ));
-                }
-            }
-        }
-        Ok(RoomKind::Unknown)
-    }
-}
-
-/// Most levels of wholes `setParent` follows to find a cycle.
-pub const PARENT_CHAIN_MAX: usize = 64;
-/// Most subtasks `setParent` reads to tell how deep the moved tasks reach.
-pub const DEEPEST_READ_MAX: usize = 300;
-
-fn not_permitted() -> String {
-    error_with(
-        "tasks.not_permitted",
-        404,
-        "the task cannot be placed under that parent",
-        "You need write and delete on the task, write on its old and new parent, and the right to create tasks in every room of the new parent.",
-        json!({}),
-    )
-}
-
-/// The wholes above a task, nearest first, read as the carrier; at most `PARENT_CHAIN_MAX`, and
-/// whether the chain was cut there before reaching its top.
-fn parent_chain(carrier: &dyn Host, id: &str) -> Result<(Vec<String>, bool), String> {
-    let mut chain = vec![];
-    let mut cur = first_end(&carrier.get(id)?, "parent");
-    while let Some(p) = cur {
-        if chain.contains(&p) {
-            break;
-        }
-        if chain.len() >= PARENT_CHAIN_MAX {
-            return Ok((chain, true));
-        }
-        cur = first_end(&carrier.get(&p)?, "parent");
-        chain.push(p);
-    }
-    Ok((chain, false))
-}
-
-/// How many levels of subtasks lie below a task, read as the carrier; `None` beyond
-/// `DEEPEST_READ_MAX` subtasks.
-fn levels_below(carrier: &dyn Host, id: &str) -> Result<Option<usize>, String> {
-    let mut read = 0;
-    let mut levels = 0;
-    let mut level = vec![id.to_string()];
-    loop {
-        let mut next = vec![];
-        for t in &level {
-            let mut over = false;
-            each_end(carrier, t, END_SUBTASKS, |sub| {
-                read += 1;
-                over = read > DEEPEST_READ_MAX;
-                next.push(sub);
-                Ok(!over)
-            })?;
-            if over {
-                return Ok(None);
-            }
-        }
-        if next.is_empty() {
-            return Ok(Some(levels));
-        }
-        levels += 1;
-        level = next;
-    }
-}
-
-/// A kernel error met by the carrier in `setParent`, as the caller gets it: only the kernel's
-/// error ID, the task and the parent.
-fn parent_failed(e: &str, id: &str, parent: Option<&str>) -> String {
-    error_with(
-        "tasks.parent_failed",
-        409,
-        "the task could not be placed under that parent",
-        "If the error names placement.denied, the task carries a part of another module that the tasks module may not place there.",
-        json!({ "id": id, "parent": parent, "error": error_id(e) }),
-    )
-}
-
-/// `setParent {id, parent}` (acting as the carrier after checking the caller): hangs the task `id`
-/// under the task `parent`, or out of its whole with `parent: null`. The caller needs, in this
-/// order, write and delete on `id`, write on its present whole, write on the new whole and, in
-/// every room of the new whole that is no tray room, read and the right to create a task; each
-/// refusal is `tasks.not_permitted` (404), so nothing is revealed; a room whose place cannot be
-/// told counts as a refusal. Then a cycle is `tasks.parent_cycle` (422), a chain too long to check
-/// `tasks.parent_too_deep` (422) and a frozen task among the three `tasks.frozen` (409). What fails
-/// on the carrier's side comes back as `tasks.parent_failed` with only the kernel's error ID. Answers
-/// `{id, parent, level, deepest, rightsInherited}`: `level` of `id` below the topmost task of its
-/// chain, `deepest` the level of the deepest subtask moved along (`null` beyond
-/// `DEEPEST_READ_MAX`), and `rightsInherited` false when that is deeper than `SUBTASK_DEPTH` or
-/// unknown: rights held only on the topmost task then miss the deepest subtasks.
-pub fn set_parent(host: &dyn Host, params: &Value) -> Result<Value, String> {
-    let bad = |reason: &str| {
-        error(
-            "tasks.bad_params",
-            reason,
-            "Call setParent with {\"id\": \"<task>\", \"parent\": \"<task>\" | null}.",
-            json!({}),
-        )
-    };
-    let id = params["id"]
-        .as_str()
-        .ok_or_else(|| bad("parameter id (the task) is required"))?;
-    let parent = match params.get("parent") {
-        Some(Value::Null) => None,
-        Some(Value::String(p)) => Some(p.as_str()),
-        _ => return Err(bad("parameter parent (a task or null) is required")),
-    };
-    // 1. the task itself; until decided otherwise, only who may delete it passes that right on
-    if !host.may(id, "write")? || !host.may(id, "delete")? {
-        return Err(not_permitted());
-    }
-    let carrier = host.as_carrier("system")?;
-    let carrier = &*carrier;
-    let failed = |e: String| parent_failed(&e, id, parent);
-    let view = carrier.get(id).map_err(failed)?;
-    task_of(&view, id)?;
-    let old = first_end(&view, "parent");
-    // 2. the present whole
-    if let Some(a) = &old
-        && !host.may(a, "write")?
-    {
-        return Err(not_permitted());
-    }
-    // 3. the new whole and each of its rooms that is no tray room
-    let mut chain = vec![];
-    let mut pview = Value::Null;
-    if let Some(p) = parent {
-        if !host.may(p, "write")? {
-            return Err(not_permitted());
-        }
-        pview = carrier.get(p).map_err(failed)?;
-        task_of(&pview, p)?;
-        let mine = host.get(p)?;
-        match view_rooms(&pview) {
-            Some(rooms) => {
-                let seen = view_rooms(&mine).unwrap_or_default();
-                let tree = TrayTree::read(carrier)?;
-                for room in rooms {
-                    match tree.room_kind(carrier, &room)? {
-                        RoomKind::Tray => continue,
-                        // a room whose place cannot be told is not taken on trust
-                        RoomKind::Unknown => return Err(not_permitted()),
-                        RoomKind::Ordinary => {}
-                    }
-                    if !seen.contains(&room) || !host.may_create(&room, TASK) {
-                        return Err(not_permitted());
-                    }
-                }
-            }
-            // an older kernel names one room
-            None => {
-                if let Some(room) = pview["room"].as_str()
-                    && (mine["room"].as_str() != Some(room) || !host.may_create(room, TASK))
-                {
-                    return Err(not_permitted());
-                }
-            }
-        }
-        // 4. no cycle, and a chain whose top can be found
-        let (wholes, cut) = parent_chain(carrier, p).map_err(failed)?;
-        chain = wholes;
-        if p == id || chain.iter().any(|c| c == id) {
-            return Err(error_with(
-                "tasks.parent_cycle",
-                422,
-                "a task cannot be placed below itself",
-                "Choose a parent that is not the task or one of its subtasks.",
-                json!({ "id": id, "parent": p }),
-            ));
-        }
-        if cut {
-            return Err(error_with(
-                "tasks.parent_too_deep",
-                422,
-                "the new parent lies too deep below other tasks to check the chain",
-                "Choose a parent nearer the top of its chain.",
-                json!({ "id": id, "parent": p, "max": PARENT_CHAIN_MAX }),
-            ));
-        }
-    }
-    // 5. frozen tasks take no change of their ends
-    let old_view = match &old {
-        Some(a) => carrier.get(a).map_err(failed)?,
-        None => Value::Null,
-    };
-    for (x, v) in [
-        (Some(id), &view),
-        (old.as_deref(), &old_view),
-        (parent, &pview),
-    ] {
-        if let Some(x) = x
-            && is_frozen(v)
-        {
-            // the caller writes all three, so it reads them; the check is only a safeguard
-            let shown = if host.may(x, "read")? {
-                json!({ "id": x })
-            } else {
-                json!({})
-            };
-            return Err(error_with(
-                "tasks.frozen",
-                409,
-                "a frozen task cannot be moved, nor can a frozen whole take or give up parts",
-                "Choose tasks that are not frozen.",
-                shown,
-            ));
-        }
-    }
-    let mut ops = vec![];
-    if old.is_some() {
-        ops.push(json!({ "op": "unlink", "id": id, "end": "parent" }));
-    }
-    if let Some(p) = parent {
-        ops.push(json!({ "op": "link", "reference": "tasks:Task.parent", "from": id, "to": p }));
-    }
-    if !ops.is_empty() {
-        carrier.order(&Value::Array(ops)).map_err(failed)?;
-    }
-    let level = if parent.is_some() { chain.len() + 1 } else { 0 };
-    let deepest = levels_below(carrier, id)
-        .map_err(failed)?
-        .map(|below| level + below);
-    Ok(
-        json!({ "id": id, "parent": parent, "level": level, "deepest": deepest, "rightsInherited": deepest.is_some_and(|d| d <= SUBTASK_DEPTH) }),
-    )
-}
-
 /// May the identity create the next occurrence of the series at once? A deadline facet is created
 /// together with the task, and the kernel has no question for that (a type with a host is only
 /// asked for at an existing host), so an occurrence with a deadline is left to the generator: a
@@ -1104,8 +809,8 @@ fn needs_create(template: &str) -> String {
 /// The marker facet a task carries while it is open or has a responsible role: `@noFreeze`, so
 /// the kernel does not freeze its object (or the whole it is part of) while work is left.
 pub const OPEN: &str = "tasks:Open";
-/// The escalation of a task as a facet of its own; a later version brings the type. Once it
-/// exists, it is detached together with `tasks:Task` when an object carries it.
+/// The escalation of a task as a facet of its own (`escalationAt`, `escalationTargets`,
+/// `escalationReason`), attached by `escalate`; it is detached together with `tasks:Task`.
 pub const ESCALATION: &str = "tasks:Escalation";
 
 /// The values of `tasks:Task` the operation behind a hook call wrote: `op.types` of a create, an
@@ -1147,6 +852,17 @@ pub fn on_task_step(host: &dyn Host, params: &Value) -> Result<Value, String> {
     let Some(id) = params["id"].as_str() else {
         return Ok(json!({ "changed": false }));
     };
+    if params["phase"] == "before" {
+        match params["on"].as_str() {
+            Some("update") => {
+                check_role_before(host, params, id)?;
+                check_escalated_at_before(host, params, id)?;
+            }
+            Some("detach") if params["typeName"] == TASK => check_detach_before(host, id)?,
+            _ => {}
+        }
+        return Ok(unchanged(id));
+    }
     match params["on"].as_str() {
         // the create hooks of the attach handle the task's own attach
         Some("attach") if params["typeName"] == TASK => return Ok(unchanged(id)),
@@ -1164,6 +880,7 @@ pub fn on_task_step(host: &dyn Host, params: &Value) -> Result<Value, String> {
         _ => {}
     }
     let kind = params["op"]["op"].as_str().unwrap_or("");
+    check_escalation_writer(host, params, id, kind)?;
     // whether the task was open before the step, as the marker shows it: read before anything is
     // written; `None` when the module's account cannot read the object
     let was_open = match host.as_carrier("system").and_then(|c| c.get(id)) {
@@ -1179,11 +896,12 @@ pub fn on_task_step(host: &dyn Host, params: &Value) -> Result<Value, String> {
         check_part_writer(host, &view, id)?;
     }
     let role = text(task, "role");
-    if writes(params, "role") {
+    // an update is checked before it, against the role it had (`check_role_before`)
+    if writes(params, "role") && kind != "update" {
         if let Some(role) = role {
-            check_role_module(&view, id, role, true)?;
+            check_role_module(&carried_view(host, id, &view), id, role, true)?;
         }
-        check_role_writer(host, &view, id, role)?;
+        check_role_writer(host, &view, id, None, role)?;
     }
     // an attached task ends by detaching it, when its cause is gone, not by closing it
     if role.is_some() && writes(params, "status") && is_closed(task) {
@@ -1196,7 +914,7 @@ pub fn on_task_step(host: &dyn Host, params: &Value) -> Result<Value, String> {
         ));
     }
     if role.is_none() && matches!(kind, "create" | "attach") {
-        check_not_under_parent(&view, id)?;
+        check_not_under_parent(host, &view, id)?;
     }
     if kind == "attach" {
         reset_on_attach(host, id, &params["op"])?;
@@ -1229,13 +947,105 @@ pub fn on_task_step(host: &dyn Host, params: &Value) -> Result<Value, String> {
     Ok(out)
 }
 
+/// Whether the handle's identity is the module's own account `tasks:system`.
+fn is_module_account(host: &dyn Host) -> bool {
+    host.as_carrier("system")
+        .is_ok_and(|carrier| carrier.me() == host.me())
+}
+
+/// The record of an escalation is the module's: only its account writes `tasks:Escalation`
+/// (`tasks.escalation_reserved`; detaching it, which arms the escalation again, stays open to
+/// whoever may), and nobody sets `escalatedAt` of an earlier version any more
+/// (`tasks.escalated_at_reserved`; clearing it, which arms the escalation again, stays open). An
+/// update is checked for `escalatedAt` before it (`check_escalated_at_before`), which lets the
+/// value it has pass; a create or an attach here.
+fn check_escalation_writer(
+    host: &dyn Host,
+    params: &Value,
+    id: &str,
+    kind: &str,
+) -> Result<(), String> {
+    let sets_escalated_at = kind != "update"
+        && written(params)
+            .and_then(|w| w.get("escalatedAt"))
+            .is_some_and(|v| !v.is_null());
+    let writes_record = kind == "update" && params["op"]["types"].get(ESCALATION).is_some();
+    if !(sets_escalated_at || writes_record) || is_module_account(host) {
+        return Ok(());
+    }
+    if writes_record {
+        return Err(error_with(
+            "tasks.escalation_reserved",
+            422,
+            "the record of an escalation is written only by the module",
+            "Leave tasks:Escalation as it is, or detach it to escalate the task again.",
+            json!({ "id": id }),
+        ));
+    }
+    Err(escalated_at_reserved(id))
+}
+
+fn escalated_at_reserved(id: &str) -> String {
+    error_with(
+        "tasks.escalated_at_reserved",
+        422,
+        "escalatedAt is no longer set; the module records an escalation in tasks:Escalation",
+        "Leave escalatedAt out, or clear it (null) to escalate the task again.",
+        json!({ "id": id }),
+    )
+}
+
+/// Phase `before` of an update: `escalatedAt` set to a value other than the one it has is refused
+/// to anyone but the module's account; a client that sends the whole part back passes.
+fn check_escalated_at_before(host: &dyn Host, params: &Value, id: &str) -> Result<(), String> {
+    let Some(new) = written(params)
+        .and_then(|w| w.get("escalatedAt"))
+        .filter(|v| !v.is_null())
+    else {
+        return Ok(());
+    };
+    let old = host
+        .get(id)
+        .ok()
+        .and_then(|v| part(&v, TASK).and_then(|t| t.get("escalatedAt").cloned()));
+    if old.as_ref().is_some_and(|old| same_instant(old, new)) || is_module_account(host) {
+        return Ok(());
+    }
+    Err(escalated_at_reserved(id))
+}
+
+/// Whether two values of a `DateTime` attribute name the same instant: equal JSON, or two RFC 3339
+/// texts of one instant (`Z` and `+00:00`, another offset, other fractions of a second).
+fn same_instant(a: &Value, b: &Value) -> bool {
+    if a == b {
+        return true;
+    }
+    match (a.as_str(), b.as_str()) {
+        (Some(x), Some(y)) => matches!(
+            (DateTime::parse_from_rfc3339(x), DateTime::parse_from_rfc3339(y)),
+            (Ok(p), Ok(q)) if p == q
+        ),
+        _ => false,
+    }
+}
+
 /// `tasks:Task` was detached: the module's facets that need it go with it (the marker
 /// `tasks:Open`, an escalation), then the detach is checked like an attach (`check_part_writer`).
 /// The facets go first, so that whether the identity may write the whole object is asked of the
 /// object as it stays.
 fn task_detached(host: &dyn Host, id: &str) -> Result<Value, String> {
     let out = marked(host, id)?;
-    let view = host.get(id)?;
+    let view = match host.get(id) {
+        Ok(v) => v,
+        // the identity reads nothing of what stays: types it cannot see, another module's object
+        Err(e) if is_not_found(&e) => {
+            if host.may(id, "write").unwrap_or(false) {
+                return Ok(out);
+            }
+            return Err(part_reserved(id, json!([])));
+        }
+        Err(e) => return Err(e),
+    };
     if part(&view, TASK).is_none() {
         check_part_writer(host, &view, id)?;
     }
@@ -1377,10 +1187,10 @@ fn check_foreign_attach(host: &dyn Host, id: &str, t: &str) -> Result<(), String
         return Ok(());
     };
     if text(task, "role").is_none() {
-        check_not_under_parent(&view, id)?;
+        check_not_under_parent(host, &view, id)?;
     }
     if let Some(sub) = end_of(host, &view, id, "subtasks")?.into_iter().next() {
-        check_takes_subtasks(&view, id, &sub)?;
+        check_takes_subtasks(host, &view, id, &sub)?;
     }
     Ok(())
 }
@@ -1394,19 +1204,19 @@ fn check_link(host: &dyn Host, params: &Value, id: &str) -> Result<(), String> {
         Some("parent") => {
             let view = host.get(id)?;
             if part(&view, TASK).is_some_and(|t| text(t, "role").is_none()) {
-                check_not_under_parent(&view, id)?;
+                check_not_under_parent(host, &view, id)?;
             }
             // the parent is checked by its own hook too; a parent the identity cannot read is left
             // to that one
             if let Some(parent) = other
                 && let Ok(pview) = host.get(parent)
             {
-                check_takes_subtasks(&pview, parent, id)?;
+                check_takes_subtasks(host, &pview, parent, id)?;
             }
         }
         Some("subtasks") => {
             let view = host.get(id)?;
-            check_takes_subtasks(&view, id, other.unwrap_or_default())?;
+            check_takes_subtasks(host, &view, id, other.unwrap_or_default())?;
         }
         _ => {}
     }
@@ -1416,8 +1226,11 @@ fn check_link(host: &dyn Host, params: &Value, id: &str) -> Result<(), String> {
 /// The task part of another module's object hung under a task would make that object a part of
 /// the task's whole (rights over the whole): refused when the task is created, attached or linked
 /// there, so that objects of earlier versions are not stuck on updates.
-fn check_not_under_parent(view: &Value, id: &str) -> Result<(), String> {
-    if let (Some(parent), Some(foreign)) = (first_end(view, "parent"), foreign_type(view)) {
+fn check_not_under_parent(host: &dyn Host, view: &Value, id: &str) -> Result<(), String> {
+    let Some(parent) = first_end(view, "parent") else {
+        return Ok(());
+    };
+    if let Some(foreign) = foreign_mark(host, id, view) {
         return Err(error_with(
             "tasks.part_not_allowed",
             422,
@@ -1429,14 +1242,38 @@ fn check_not_under_parent(view: &Value, id: &str) -> Result<(), String> {
     Ok(())
 }
 
+/// Whether the object is another module's, and what the error may tell of it. Decided on what the
+/// identity or the module's account reads (a type of another module, a role of another module, a
+/// type the identity cannot see); told only from the identity's own view: a type of another module
+/// it reads, else the role of the task when it is another module's, else `null`. A type only the
+/// module's account reads is not named to the caller.
+fn foreign_mark(host: &dyn Host, id: &str, view: &Value) -> Option<Value> {
+    if let Some(t) = foreign_type(view) {
+        return Some(json!(t));
+    }
+    if let Some(role) = part(view, TASK)
+        .and_then(|t| text(t, "role"))
+        .filter(|r| role_namespace(r).is_some_and(|ns| ns != "tasks"))
+    {
+        return Some(json!(role));
+    }
+    (foreign_type(&carried_view(host, id, view)).is_some() || has_hidden_type(host, id, view))
+        .then_some(Value::Null)
+}
+
 /// A task at an object that carries another module's type takes no subtasks, with or without a
 /// role: that module could no longer detach its task, since a subtask without a room of its own
 /// cannot be unlinked from it.
-fn check_takes_subtasks(view: &Value, id: &str, subtask: &str) -> Result<(), String> {
+fn check_takes_subtasks(
+    host: &dyn Host,
+    view: &Value,
+    id: &str,
+    subtask: &str,
+) -> Result<(), String> {
     if part(view, TASK).is_none() {
         return Ok(());
     }
-    if let Some(foreign) = foreign_type(view) {
+    if let Some(foreign) = foreign_mark(host, id, view) {
         return Err(error_with(
             "tasks.subtask_not_allowed",
             422,
@@ -1450,7 +1287,7 @@ fn check_takes_subtasks(view: &Value, id: &str, subtask: &str) -> Result<(), Str
 
 /// Attributes of a task's run that an attach does not carry on: kernels up to 0.12.8 brought back
 /// the values a detached `tasks:Task` had when it was attached again, and attaching again must start
-/// a fresh run on any kernel. Not here: `subject` (the attach
+/// a fresh run whatever the kernel keeps. Not here: `subject` (the attach
 /// writes it), `status` and `role` (below).
 const RUN_STATE: [&str; 12] = [
     "description",
@@ -1468,9 +1305,10 @@ const RUN_STATE: [&str; 12] = [
 ];
 
 /// After `tasks:Task` is attached: clears what the attach did not write of the task's run, and opens
-/// a task brought back closed when the attach names no status. Written as the carrier of `tasks`, so
-/// that whoever may attach is not stopped by it. A role brought back is cleared only when the
-/// module's own carrier attaches, because only it writes the role (`tasks.role_reserved`).
+/// a task brought back closed when the attach names no status. Written in the identity of the step,
+/// with its own rights, like the attach itself: where the kernel brings nothing back, nothing is
+/// written. A role brought back is cleared only when the module's own carrier attaches,
+/// because only it writes the role (`tasks.role_reserved`).
 fn reset_on_attach(host: &dyn Host, id: &str, op: &Value) -> Result<(), String> {
     let view = host.get(id)?;
     let Some(task) = part(&view, TASK) else {
@@ -1486,15 +1324,14 @@ fn reset_on_attach(host: &dyn Host, id: &str, op: &Value) -> Result<(), String> 
     if written.get("status").is_none() && is_closed(task) {
         reset.insert("status".into(), json!("open"));
     }
-    if !reset.is_empty() {
-        let carrier = host.as_carrier("system")?;
-        carrier.order(&json!([{ "op": "update", "id": id, "types": { TASK: reset } }]))?;
-    }
     if written.get("role").is_none()
         && let Some(role) = text(task, "role")
         && carrier_module(host).is_some_and(|m| role_namespace(role) == Some(m.as_str()))
     {
-        host.order(&json!([{ "op": "update", "id": id, "types": { TASK: { "role": null } } }]))?;
+        reset.insert("role".into(), Value::Null);
+    }
+    if !reset.is_empty() {
+        host.order(&json!([{ "op": "update", "id": id, "types": { TASK: reset } }]))?;
     }
     Ok(())
 }
@@ -1721,22 +1558,41 @@ fn check_role_module(view: &Value, id: &str, role: &str, written: bool) -> Resul
 
 /// The role of another module's object is that module's to set: only its carrier writes `role`
 /// (also `null`), and a set role must be of the carrier's own module. Whoever holds the role may
-/// work on the task (status, notes) but not hand it on by changing the role.
+/// work on the task (status, notes) but not hand it on by changing the role. `old` is the role
+/// before the step, when known: a role of another module makes the object that module's, and only
+/// its carrier changes it. A writer whose account cannot be read as the module's account counts as
+/// no carrier.
 fn check_role_writer(
     host: &dyn Host,
     view: &Value,
     id: &str,
+    old: Option<&str>,
     role: Option<&str>,
 ) -> Result<(), String> {
-    let owners: Vec<&str> = foreign_namespaces(view);
-    if owners.is_empty() {
-        return Ok(());
+    let carried = carried_view(host, id, view);
+    let mut owners: Vec<&str> = foreign_namespaces(&carried);
+    let writer = carrier_module(host).filter(|w| w != "tasks");
+    let old_ns = old.and_then(role_namespace).filter(|ns| *ns != "tasks");
+    if let Some(ns) = old_ns {
+        // the role's module, and no other, hands its task on
+        owners = vec![ns];
     }
-    let writer = carrier_module(host);
-    let allowed = match (writer.as_deref(), role) {
-        (Some(w), Some(r)) => role_namespace(r) == Some(w) && owners.contains(&w),
-        (Some(w), None) => owners.contains(&w),
-        (None, _) => false,
+    let allowed = if !owners.is_empty() {
+        match (writer.as_deref(), role) {
+            (Some(w), Some(r)) => role_namespace(r) == Some(w) && owners.contains(&w),
+            (Some(w), None) => owners.contains(&w),
+            (None, _) => false,
+        }
+    } else if has_hidden_type(host, id, view) {
+        // a type neither the identity nor the module's account reads: some module's object, whose
+        // role only a module's carrier writes, and only one of its own
+        match (writer.as_deref(), role) {
+            (Some(w), Some(r)) => role_namespace(r) == Some(w),
+            (Some(_), None) => true,
+            (None, _) => false,
+        }
+    } else {
+        true
     };
     if allowed {
         return Ok(());
@@ -1761,26 +1617,110 @@ fn check_part_writer(host: &dyn Host, view: &Value, id: &str) -> Result<(), Stri
     if host.may(id, "write").unwrap_or(false) {
         return Ok(());
     }
-    let owners = foreign_namespaces(view);
+    let carried = carried_view(host, id, view);
+    let owners = foreign_namespaces(&carried);
     if owners.is_empty() {
-        let seen = visible_types(view);
-        let hidden = !seen.is_empty()
-            && seen
-                .iter()
-                .all(|t| host.may(id, &format!("write@{t}")).unwrap_or(false));
-        if !hidden {
+        if !has_hidden_type(host, id, view) {
             return Ok(());
         }
     } else if carrier_module(host).is_some_and(|w| owners.contains(&w.as_str())) {
         return Ok(());
     }
-    Err(error_with(
+    // decided on what the module's account reads too; told only what the identity reads itself
+    Err(part_reserved(id, json!(foreign_namespaces(view))))
+}
+
+/// `tasks.part_reserved` (422) with the modules the caller may be told of.
+fn part_reserved(id: &str, modules: Value) -> String {
+    error_with(
         "tasks.part_reserved",
         422,
         "the task of another module's object is attached and detached only by that module",
         "Create a task of your own and refer to the object with concerns.",
-        json!({ "id": id, "modules": owners }),
-    ))
+        json!({ "id": id, "modules": modules }),
+    )
+}
+
+/// Whether the object carries a type the identity cannot see: it may write every type it sees, but
+/// not the whole object (`may(id, "write")` asks every type the object carries).
+fn has_hidden_type(host: &dyn Host, id: &str, view: &Value) -> bool {
+    let seen = visible_types(view);
+    !seen.is_empty()
+        && !host.may(id, "write").unwrap_or(false)
+        && seen
+            .iter()
+            .all(|t| host.may(id, &format!("write@{t}")).unwrap_or(false))
+}
+
+/// The object `view` (as the identity reads it) with the types the module's account reads on it
+/// besides: whose object it is must not depend on what the identity of the step may read. Where
+/// the module's account cannot read the object, the identity's view alone.
+fn carried_view(host: &dyn Host, id: &str, view: &Value) -> Value {
+    let mut out = view.clone();
+    let Ok(other) = host.as_carrier("system").and_then(|c| c.get(id)) else {
+        return out;
+    };
+    for key in ["types", "parts"] {
+        let mut list = out[key].as_array().cloned().unwrap_or_default();
+        for item in other[key].as_array().into_iter().flatten() {
+            if !list.iter().any(|x| x["type"] == item["type"]) {
+                list.push(item.clone());
+            }
+        }
+        out[key] = json!(list);
+    }
+    out
+}
+
+/// Phase `before` of an update that writes `role`, on the state before the step: the role
+/// written is checked against the role the task has (`check_role_writer` with `old`), so a role
+/// of another module is changed or cleared only by that module's carrier (`tasks.role_reserved`),
+/// also where neither the identity nor the module's account sees that module's type on the object.
+/// Writing the value the role has changes nothing and passes.
+fn check_role_before(host: &dyn Host, params: &Value, id: &str) -> Result<(), String> {
+    if !writes(params, "role") {
+        return Ok(());
+    }
+    let Ok(view) = host.get(id) else {
+        return Ok(());
+    };
+    let Some(task) = part(&view, TASK) else {
+        return Ok(());
+    };
+    let old = text(task, "role");
+    let new = written(params)
+        .and_then(|w| w.get("role"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|r| !r.is_empty());
+    if new == old {
+        return Ok(());
+    }
+    check_role_writer(host, &view, id, old, new)?;
+    if let Some(new) = new {
+        check_role_module(&carried_view(host, id, &view), id, new, true)?;
+    }
+    Ok(())
+}
+
+/// Phase `before` of detaching `tasks:Task`: a task with a role of another module is detached only
+/// by that module's carrier (`tasks.part_reserved`), whatever types of the object the identity
+/// may read.
+fn check_detach_before(host: &dyn Host, id: &str) -> Result<(), String> {
+    let Ok(view) = host.get(id) else {
+        return Ok(());
+    };
+    let Some(ns) = part(&view, TASK)
+        .and_then(|t| text(t, "role"))
+        .and_then(role_namespace)
+        .filter(|ns| *ns != "tasks")
+    else {
+        return Ok(());
+    };
+    if carrier_module(host).as_deref() == Some(ns) {
+        return Ok(());
+    }
+    Err(part_reserved(id, json!([ns])))
 }
 
 /// The types of the object as the identity sees them, `tasks:Task` included.
@@ -2150,16 +2090,51 @@ fn latest_occurrence(host: &dyn Host, template: &str) -> Result<Option<String>, 
     Ok(best.map(|(_, o)| o))
 }
 
-/// Deadlines against us whose reminder date has come (or, without one, whose due date passed).
+/// Deadlines against us whose reminder date has come (or, without one, whose due date passed),
+/// not escalated by an earlier version (`escalatedAt`). The attributes of `tasks:Escalation` are
+/// not known on `tasks:Deadline` (it is attachable to the task, not to the deadline): `escalate`
+/// passes over the deadlines that carry it.
 pub const ESCALATE_DEADLINES: &str = "direction = 'against_us' and status != 'done' and status != 'cancelled' and escalatedAt.empty() and (reminderAt <= now() or (reminderAt.empty() and (dueDate < today() or due < now()))) and _frozen = false";
-/// Overdue tasks; those with a deadline facet are left to `ESCALATE_DEADLINES`.
+/// Overdue tasks, escalated neither by this version (`escalationAt` of `tasks:Escalation`) nor by
+/// an earlier one (`escalatedAt`); those with a deadline facet are left to `ESCALATE_DEADLINES`.
 /// A task due on a day is overdue from the next day on, in the tenant's time zone.
-pub const ESCALATE_TASKS: &str = "(dueDate < today() or due < now()) and status != 'done' and status != 'cancelled' and escalatedAt.empty() and _frozen = false";
+pub const ESCALATE_TASKS: &str = "(dueDate < today() or due < now()) and status != 'done' and status != 'cancelled' and escalatedAt.empty() and escalationAt.empty() and _frozen = false";
+/// Tasks an earlier version escalated (`escalatedAt`) that can still change: the stock the
+/// migration turns into `tasks:Escalation`. Frozen ones keep `escalatedAt` for good.
+pub const LEGACY_ESCALATED: &str = "escalatedAt.exists() and _frozen = false";
 
+/// Milliseconds into a call (module code has 10 s) after which `escalate` begins no further task:
+/// what is left follows in the next run. One task takes a transaction of its own (begin, one
+/// order, end), measured at well under a second. Escalation comes first; the migration has the
+/// rest of the call.
+pub const ESCALATE_UNTIL_MS: u64 = 4_000;
+/// Milliseconds into a call by which the migration should be done, its ends included. It writes
+/// orders into its sections for half of the time left when it begins (`migrate_until`): the end
+/// of a section checks every task in it (`checkTasks`), work of about the size of writing them,
+/// so the other half is left for it.
+pub const MIGRATE_DONE_MS: u64 = 9_000;
+/// Milliseconds the migration gives the tasks of a refused section, one per transaction, before it
+/// leaves the rest to the next run; never past `CALL_UNTIL_MS`.
+pub const MIGRATE_ALONE_MS: u64 = 1_000;
+/// Milliseconds into a call after which `escalate` begins no transaction at all.
+pub const CALL_UNTIL_MS: u64 = 7_000;
+/// Seconds an open transaction of the module's must be old before a run takes it for a leftover
+/// and rolls it back: a younger one may belong to a call that still runs (a direct call beside the
+/// schedule).
+pub const LEFTOVER_AGE_S: i64 = 15;
+/// Most entries of `skipped` and `failed` in an answer; beyond it the answer counts them
+/// (`skippedCount`, `failedCount`).
+pub const REPORT_MAX: usize = 50;
+/// Most tasks one section of the migration (one transaction) takes.
+pub const MIGRATE_SECTION: usize = 300;
+/// Tasks per order within a section.
+pub const MIGRATE_BATCH: usize = 25;
+/// Lifetime of the module's transactions in seconds: far above a call, so that only a call that
+/// ended in the middle leaves one behind, and the kernel rolls it back soon.
+pub const TX_TTL: u64 = 60;
 /// Why a task cannot be escalated now, as far as can be told before writing: gone since the query,
 /// frozen, or its task part not writable for the handle's identity. Only `tasks:Task` is asked: a
-/// facet of another module on the same object needs no right of ours. Locks are not shown in the
-/// view nor in `may`, so a lock held by someone else aborts the run.
+/// facet of another module on the same object needs no right of ours.
 fn escalation_blocker(
     host: &dyn Host,
     view: &Value,
@@ -2197,18 +2172,6 @@ fn with_param(e: String, key: &str, value: &str) -> String {
         }
         _ => e,
     }
-}
-
-/// What `escalate` does with one candidate.
-enum Escalation {
-    Nothing,
-    Skip(&'static str),
-    /// More than the rest of the budget allows: left to a later run, nothing of it written.
-    TooCostly,
-    Write {
-        ops: Vec<Value>,
-        cost: usize,
-    },
 }
 
 /// The search end from a task to its subtasks.
@@ -2291,146 +2254,275 @@ fn tray_placements(host: &dyn Host, holder: &str, limit: usize) -> Result<usize,
     Ok(n)
 }
 
-/// The order that escalates one task and its estimated cost: 1 for the task, and per target that
-/// is not yet an assignee 1 for its link; with `places` also the subtasks its placement reaches,
-/// and for a target without a tray `TRAY_COST` plus the placements that tray causes (as in the
-/// migration). Counting stops just above `limit`; only the first write of a run counts up to
-/// `OVERSIZED` and so can tell an oversized task. The weights are estimates, to be measured on
-/// the server.
-fn plan_escalation(
+// ---------- transactions of the module's own ----------
+
+/// How writing in a transaction of its own failed.
+#[derive(Debug)]
+enum TxFailure {
+    /// No transaction could be opened (too many open ones, a busy server): nothing was written, and
+    /// the next attempt would fail alike.
+    Begin(String),
+    /// An order or the end was refused: nothing of the transaction stays.
+    Write(String),
+}
+
+/// The id of a transaction the kernel answered.
+fn tx_id(answer: &Value) -> Result<String, String> {
+    answer["id"]
+        .as_str()
+        .map(String::from)
+        .ok_or_else(|| internal("the kernel answered a transaction without an id"))
+}
+
+/// Opens a transaction of the module's own, as the handle's account.
+fn tx_begin(host: &dyn Host) -> Result<String, TxFailure> {
+    let answer = match host.begin_transaction(&json!({ "ttl": TX_TTL })) {
+        // a tenant whose limit lies below our lifetime: the kernel's default then
+        Err(e) if error_id(&e).as_deref() == Some("tx.bad_ttl") => {
+            host.begin_transaction(&json!({}))
+        }
+        other => other,
+    };
+    answer.and_then(|t| tx_id(&t)).map_err(TxFailure::Begin)
+}
+
+/// One order in transaction `tx`. A refused order has aborted the transaction, unless the error is
+/// a temporary conflict; either way it is rolled back here, so that nothing of it stays pending.
+fn tx_order(host: &dyn Host, tx: &str, ops: Vec<Value>) -> Result<(), TxFailure> {
+    match host.order(&json!({ "ops": ops, "transaction": tx })) {
+        Ok(_) => Ok(()),
+        Err(e) => {
+            // an aborted transaction answers `tx.not_open`, which changes nothing
+            let _ = host.rollback_transaction(tx);
+            Err(TxFailure::Write(e))
+        }
+    }
+}
+
+/// Ends transaction `tx`: what it wrote becomes valid at once, or (on a failure, which aborts it)
+/// nothing of it.
+fn tx_end(host: &dyn Host, tx: &str) -> Result<(), TxFailure> {
+    match host.end_transaction(tx, &json!({})) {
+        Ok(_) => Ok(()),
+        Err(e) => {
+            // a refused end has aborted it (then `tx.not_open`); one that failed otherwise (a
+            // temporary conflict, a timeout) would stay open until its deadline
+            let _ = host.rollback_transaction(tx);
+            Err(TxFailure::Write(e))
+        }
+    }
+}
+
+/// Writes `ops` in a transaction of their own: begin, one order, end.
+fn write_alone(host: &dyn Host, ops: Vec<Value>) -> Result<(), TxFailure> {
+    let tx = tx_begin(host)?;
+    tx_order(host, &tx, ops)?;
+    tx_end(host, &tx)
+}
+
+/// Rolls back the module's transactions of this account left open: by a call that ran out of time
+/// between opening and ending one. The module keeps no transaction open across calls, so every
+/// open one older than `LEFTOVER_AGE_S` is such a leftover; a younger one may belong to a call
+/// that still runs, and one without a readable `created` is left alone. Answers how many it rolled
+/// back.
+fn roll_back_leftovers(host: &dyn Host) -> usize {
+    let Ok(list) = host.transactions(&json!({ "state": "open" })) else {
+        return 0;
+    };
+    let before = host.now() - Duration::seconds(LEFTOVER_AGE_S);
+    list["items"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|t| t["state"] == "open")
+        .filter(|t| time(t.get("created")).is_some_and(|c| c <= before))
+        .filter_map(|t| t["id"].as_str())
+        .filter(|id| host.rollback_transaction(id).is_ok())
+        .count()
+}
+
+// ---------- escalation ----------
+
+/// Why a task is escalated: `overdue` once its due date (or day) lies before `at`, else
+/// `reminder` (the reminder date of a deadline came first). Only a deadline has a reminder date:
+/// a task without the facet is always escalated as overdue.
+fn escalation_reason(task: &Map<String, Value>, at: DateTime<Utc>, deadline: bool) -> &'static str {
+    let overdue = time(task.get("due")).is_some_and(|d| d < at)
+        || day(task.get("dueDate")).is_some_and(|d| d < at.date_naive());
+    if overdue || !deadline {
+        "overdue"
+    } else {
+        "reminder"
+    }
+}
+
+/// The facet `tasks:Escalation` as attached: `escalationTargets` are the IDs of `escalateTo` as text, so
+/// that the record holds no target back from being deleted.
+fn escalation_op(id: &str, at: &str, targets: &[String], reason: &str) -> Value {
+    json!({ "op": "attach", "id": id, "type": ESCALATION,
+        "values": { "escalationAt": at, "escalationTargets": targets, "escalationReason": reason } })
+}
+
+/// What `escalate` did with one candidate.
+enum Outcome {
+    /// Escalated already, or no task any more: nothing to do.
+    Nothing,
+    Skipped(&'static str),
+    Escalated,
+}
+
+/// Escalates one task in a transaction of its own: attaches `tasks:Escalation` and adds the targets
+/// of `escalateTo` that are not assignees yet. Read again first, as the module's account; what can
+/// be told before writing is skipped (`escalation_blocker`).
+fn escalate_one(
     host: &dyn Host,
     id: &str,
-    now: &str,
-    limit: usize,
-    first: bool,
-    places: bool,
-) -> Result<Escalation, String> {
+    now: DateTime<Utc>,
+    deadline: bool,
+) -> Result<Outcome, TxFailure> {
     let view = match host.get(id) {
         Ok(v) => v,
-        Err(e) if is_not_found(&e) => return Ok(Escalation::Skip("gone")),
-        Err(e) => return Err(e),
+        Err(e) if is_not_found(&e) => return Ok(Outcome::Skipped("gone")),
+        Err(e) => return Err(TxFailure::Write(e)),
     };
     let Some(task) = part(&view, TASK) else {
-        return Ok(Escalation::Nothing);
+        return Ok(Outcome::Nothing);
     };
-    if text(task, "escalatedAt").is_some() {
-        return Ok(Escalation::Nothing);
+    if part(&view, ESCALATION).is_some() || text(task, "escalatedAt").is_some() {
+        return Ok(Outcome::Nothing);
     }
-    if let Some(reason) = escalation_blocker(host, &view, id)? {
-        return Ok(Escalation::Skip(reason));
+    match escalation_blocker(host, &view, id) {
+        Ok(Some(reason)) => return Ok(Outcome::Skipped(reason)),
+        Ok(None) => {}
+        Err(e) => return Err(TxFailure::Write(e)),
     }
-    let assignees = end_of(host, &view, id, "assignees")?;
-    let mut ops =
-        vec![json!({ "op": "update", "id": id, "types": { TASK: { "escalatedAt": now } } })];
-    let mut cost = 1;
-    let mut subtasks: Option<usize> = None;
-    for target in end_of(host, &view, id, "escalateTo")? {
-        if assignees.contains(&target) {
-            continue;
-        }
+    let read = |end| end_of(host, &view, id, end).map_err(TxFailure::Write);
+    let assignees = read("assignees")?;
+    let targets = read("escalateTo")?;
+    // an overdue task is escalated as such; a deadline may come by its reminder date
+    let reason = escalation_reason(task, now, deadline && part(&view, DEADLINE).is_some());
+    let mut ops = vec![escalation_op(id, &stamp(now), &targets, reason)];
+    for target in targets.iter().filter(|t| !assignees.contains(t)) {
         ops.push(
             json!({ "op": "link", "reference": "tasks:Task.assignees", "from": id, "to": target }),
         );
-        // the link
-        cost += 1;
-        if places {
-            let n = match subtasks {
-                Some(n) => n,
-                None => *subtasks.insert(subtask_count(host, id, limit)?),
-            };
-            // the task's own placement in the target's room, and the subtasks it reaches
-            cost += n;
-            let has_tray = host.get(&target).is_ok_and(|v| part(&v, TRAY).is_some());
-            if !has_tray {
-                cost += TRAY_COST + tray_placements(host, &target, limit.saturating_sub(cost))?;
-            }
-        }
-        if cost > limit {
-            // the order is not complete: never write it
-            return Ok(if first {
-                Escalation::Skip("oversized")
-            } else {
-                Escalation::TooCostly
-            });
+    }
+    write_alone(host, ops)?;
+    Ok(Outcome::Escalated)
+}
+
+/// A list of an answer that keeps at most `REPORT_MAX` entries and counts all of them.
+#[derive(Default)]
+struct Capped {
+    items: Vec<Value>,
+    count: usize,
+}
+
+impl Capped {
+    fn push(&mut self, v: Value) {
+        self.count += 1;
+        if self.items.len() < REPORT_MAX {
+            self.items.push(v);
         }
     }
-    Ok(Escalation::Write { ops, cost })
+
+    fn is_empty(&self) -> bool {
+        self.count == 0
+    }
+
+    /// Puts the list into `out` under `key`, and `<key>Count` when entries were left out.
+    fn put(&self, out: &mut Value, key: &str) {
+        out[key] = json!(self.items);
+        if self.count > self.items.len() {
+            out[format!("{key}Count")] = json!(self.count);
+        }
+    }
 }
 
-/// Schedule `escalate` (hourly, as the module's account `tasks:system`): marks the tasks found by
-/// `ESCALATE_DEADLINES` and `ESCALATE_TASKS` with `escalatedAt` and adds the targets of `escalateTo`
-/// to `assignees`. Each task is escalated once; emptying `escalatedAt` arms it again.
+/// Schedule `escalate` (hourly, as the module's account `tasks:system`; any other identity is
+/// refused with `tasks.module_account_only`, 422, before anything is read): escalates overdue tasks and
+/// deadlines against us whose reminder date has come (`ESCALATE_TASKS`, `ESCALATE_DEADLINES`):
+/// attaches `tasks:Escalation` (when, to whom, why) and adds the targets of `escalateTo` to
+/// `assignees`. Each task is escalated once; detaching `tasks:Escalation` arms it again. A
+/// deadline for us, a closed and a frozen task are never escalated.
 ///
-/// A run writes tasks up to a cost of `CHUNK_COST` (see `plan_escalation`) and looks at no more than
-/// `ESCALATE_SCAN_LIMIT` candidates; the rest follows in the next runs (`truncated` when the scan
-/// limit stopped it). A task that alone costs more than the budget is escalated only as the single
-/// write of a run, one above `OVERSIZED` not at all (`oversized`).
+/// Every task is escalated in a transaction of its own, so a task the kernel refuses (a lock, a
+/// right, a rule) stays as it is and the others go on; it is named in `failed` and found again by
+/// the next run. What can be told before writing is skipped: a task gone since the query, a frozen
+/// one and one the module's account may not write. The run begins no task after
+/// `ESCALATE_UNTIL_MS` (`stopped: "deadline"`); the rest follows in the next run, which finds it by
+/// the same condition. A run whose transactions cannot be opened stops with that error id in
+/// `stopped`. A query the kernel refuses ends only its own pass (`queryFailed`, `stopped:
+/// "query"`); the other pass and the migration still run.
 ///
-/// The run is one order, so a single refusal undoes all of it. What can be told beforehand is
-/// skipped instead: a task gone since the query, a frozen one and one the identity may not write.
-/// Any other error ends the run with `params.task` added; nothing is escalated then and the next
-/// run tries again. Answers `{escalated: [id, …], skipped: [{id, reason}, …], truncated}` with
-/// `reason` one of `gone`, `frozen`, `not_writable`, `oversized`.
+/// First the run rolls back transactions an earlier run left open (`leftovers`); after escalating
+/// it turns tasks an earlier version escalated into the new form with the rest of the call
+/// (`migrate_escalations`, `migration`).
+///
+/// Answers `{escalated: [id, …], skipped: [{id, reason}, …], failed: [{id, error}, …], stopped}`
+/// with `reason` one of `gone`, `frozen`, `not_writable`; `skippedCount` and `failedCount` when
+/// more than `REPORT_MAX` entries were left out; `queryFailed`, `migration` and `leftovers` only
+/// when there was something to report.
 pub fn escalate(host: &dyn Host) -> Result<Value, String> {
-    escalate_with(host, PLACES_IN_TRAYS)
-}
-
-/// `escalate` with the cost model chosen: `places` counts the placements in trays (see
-/// `PLACES_IN_TRAYS`).
-pub fn escalate_with(host: &dyn Host, places: bool) -> Result<Value, String> {
-    let now = stamp(host.now());
+    if !is_module_account(host) {
+        return Err(error_with(
+            "tasks.module_account_only",
+            422,
+            "only the module's own account runs the escalation",
+            "The schedule runs it every hour; it cannot be called with the rights of another account.",
+            json!({}),
+        ));
+    }
+    let leftovers = roll_back_leftovers(host);
+    let now = host.now();
     let mut done: Vec<String> = vec![];
-    let mut skipped = vec![];
-    let mut seen: Vec<String> = vec![];
-    let mut spent = 0;
-    let mut truncated = false;
-    'scan: for (t, wh, skip_deadlines) in [
-        (DEADLINE, ESCALATE_DEADLINES, false),
-        (TASK, ESCALATE_TASKS, true),
+    let mut skipped = Capped::default();
+    let mut failed = Capped::default();
+    let mut query_failed = vec![];
+    let mut stopped: Option<String> = None;
+    // no transaction can be opened: the migration would fail alike
+    let mut no_transactions = false;
+    'scan: for (t, wh, deadline) in [
+        (DEADLINE, ESCALATE_DEADLINES, true),
+        (TASK, ESCALATE_TASKS, false),
     ] {
         let mut after = Value::Null;
         loop {
-            let page = host.query(t, &json!({ "where": wh, "after": after, "limit": 100 }))?;
+            let page = match host.query(t, &json!({ "where": wh, "after": after, "limit": 100 })) {
+                Ok(p) => p,
+                Err(e) => {
+                    query_failed.push(json!({ "type": t, "error": error_id_of(e) }));
+                    continue 'scan;
+                }
+            };
             for item in page["items"].as_array().into_iter().flatten() {
-                if skip_deadlines && part(item, DEADLINE).is_some() {
+                if !deadline && part(item, DEADLINE).is_some() {
                     continue;
                 }
-                let Some(id) = item["id"]
-                    .as_str()
-                    .filter(|id| !seen.iter().any(|s| s == id))
-                else {
+                if part(item, ESCALATION).is_some() {
+                    continue;
+                }
+                let Some(id) = item["id"].as_str() else {
                     continue;
                 };
-                if seen.len() >= ESCALATE_SCAN_LIMIT {
-                    truncated = true;
+                if host.elapsed_ms() >= ESCALATE_UNTIL_MS {
+                    stopped = Some("deadline".into());
                     break 'scan;
                 }
-                seen.push(id.to_string());
-                let first = done.is_empty();
-                let limit = if first { OVERSIZED } else { CHUNK_COST - spent };
-                let (ops, cost) = match plan_escalation(host, id, &now, limit, first, places)
-                    .map_err(|e| with_param(e, "task", id))?
-                {
-                    Escalation::Nothing => continue,
-                    Escalation::Skip(reason) => {
-                        skipped.push(json!({ "id": id, "reason": reason }));
-                        continue;
+                match escalate_one(host, id, now, deadline) {
+                    Ok(Outcome::Nothing) => {}
+                    Ok(Outcome::Skipped(reason)) => {
+                        skipped.push(json!({ "id": id, "reason": reason }))
                     }
-                    // the budget is used up; this task comes first in a later run
-                    Escalation::TooCostly => break 'scan,
-                    Escalation::Write { ops, cost } => (ops, cost),
-                };
-                let alone = cost > CHUNK_COST;
-                if spent + cost > CHUNK_COST && !(alone && done.is_empty()) {
-                    // the budget is used up; this task comes first in a later run
-                    break 'scan;
-                }
-                host.order(&Value::Array(ops))
-                    .map_err(|e| with_param(e, "task", id))?;
-                done.push(id.to_string());
-                spent += cost;
-                if alone {
-                    break 'scan;
+                    Ok(Outcome::Escalated) => done.push(id.to_string()),
+                    Err(TxFailure::Write(e)) => {
+                        failed.push(json!({ "id": id, "error": error_id_of(e) }))
+                    }
+                    Err(TxFailure::Begin(e)) => {
+                        stopped = Some(error_id(&e).unwrap_or(e));
+                        no_transactions = true;
+                        break 'scan;
+                    }
                 }
             }
             after = page["next"].clone();
@@ -2439,7 +2531,249 @@ pub fn escalate_with(host: &dyn Host, places: bool) -> Result<Value, String> {
             }
         }
     }
-    Ok(json!({ "escalated": done, "skipped": skipped, "truncated": truncated }))
+    if stopped.is_none() && !query_failed.is_empty() {
+        stopped = Some("query".into());
+    }
+    let migration = if no_transactions {
+        Migration::default()
+    } else {
+        migrate_escalations(host)
+    };
+    if stopped.is_none() {
+        stopped = migration.stopped.clone();
+    }
+    let mut out = json!({ "escalated": done, "stopped": stopped });
+    skipped.put(&mut out, "skipped");
+    failed.put(&mut out, "failed");
+    if !query_failed.is_empty() {
+        out["queryFailed"] = json!(query_failed);
+    }
+    if !migration.is_empty() {
+        out["migration"] = migration.answer();
+    }
+    if leftovers > 0 {
+        out["leftovers"] = json!(leftovers);
+    }
+    Ok(out)
+}
+
+// ---------- the migration of escalatedAt ----------
+
+/// What `migrate_escalations` did in one run.
+#[derive(Default)]
+struct Migration {
+    migrated: usize,
+    sections: usize,
+    /// Sections the kernel refused and that were rolled back.
+    discarded: usize,
+    skipped: Capped,
+    failed: Capped,
+    /// Set when no transaction could be opened.
+    stopped: Option<String>,
+}
+
+impl Migration {
+    fn is_empty(&self) -> bool {
+        self.migrated == 0
+            && self.discarded == 0
+            && self.skipped.is_empty()
+            && self.failed.is_empty()
+            && self.stopped.is_none()
+    }
+
+    fn answer(&self) -> Value {
+        let mut out = json!({ "migrated": self.migrated, "sections": self.sections,
+            "discarded": self.discarded });
+        self.skipped.put(&mut out, "skipped");
+        self.failed.put(&mut out, "failed");
+        out
+    }
+
+    fn stop(&mut self, e: String) {
+        self.stopped = Some(error_id(&e).unwrap_or(e));
+    }
+}
+
+/// One task of the migration, ready to be written, or why it is left as it is.
+enum Step {
+    Write(String, Vec<Value>),
+    Skip(String, &'static str),
+}
+
+/// What turns one task of an earlier version into the new form: `tasks:Escalation` with
+/// `escalationAt = escalatedAt`, `escalationTargets` its `escalateTo` and `escalationReason` by its
+/// due date, then `escalatedAt` cleared. A task that carries the facet already only gets
+/// `escalatedAt` cleared. `None` when the task is not to be migrated (frozen, or without
+/// `escalatedAt`); a value of `escalatedAt` that is no time is skipped (`unreadable`).
+fn migration_step(host: &dyn Host, item: &Value, id: &str) -> Result<Option<Step>, String> {
+    let Some(task) = part(item, TASK) else {
+        return Ok(None);
+    };
+    if task.get("escalatedAt").is_none_or(Value::is_null) || is_frozen(item) {
+        return Ok(None);
+    }
+    let Some(at) = time(task.get("escalatedAt")) else {
+        return Ok(Some(Step::Skip(id.to_string(), "unreadable")));
+    };
+    let clear = json!({ "op": "update", "id": id, "types": { TASK: { "escalatedAt": null } } });
+    if part(item, ESCALATION).is_some() {
+        return Ok(Some(Step::Write(id.to_string(), vec![clear])));
+    }
+    let targets = end_of(host, item, id, "escalateTo")?;
+    let reason = escalation_reason(task, at, part(item, DEADLINE).is_some());
+    let attach = escalation_op(id, &stamp(at), &targets, reason);
+    Ok(Some(Step::Write(id.to_string(), vec![attach, clear])))
+}
+
+/// The next tasks to migrate after `after`, at most `limit`, with their operations. Tasks the
+/// module's account may not write are skipped (and named), not written: they would fail the order.
+fn next_steps(host: &dyn Host, after: &Value, limit: usize) -> Result<(Vec<Step>, Value), String> {
+    let page = host.query(
+        TASK,
+        &json!({ "where": LEGACY_ESCALATED, "after": after, "limit": limit, "references": true }),
+    )?;
+    let mut steps = vec![];
+    for item in page["items"].as_array().into_iter().flatten() {
+        let Some(id) = item["id"].as_str() else {
+            continue;
+        };
+        let step = match migration_step(host, item, id)? {
+            Some(Step::Write(id, ops)) => match host.may(&id, &format!("write@{TASK}")) {
+                Ok(true) => Step::Write(id, ops),
+                Ok(false) => Step::Skip(id, "not_writable"),
+                Err(e) if is_not_found(&e) => Step::Skip(id, "gone"),
+                Err(e) => return Err(e),
+            },
+            Some(skip) => skip,
+            None => continue,
+        };
+        steps.push(step);
+    }
+    let next = page["next"].clone();
+    Ok((steps, next))
+}
+
+/// Until when the migration writes orders, when it begins `start` ms into the call: half of what is
+/// left until `MIGRATE_DONE_MS`, so that the ends of its sections have the other half.
+pub fn migrate_until(start: u64) -> u64 {
+    start + MIGRATE_DONE_MS.saturating_sub(start) / 2
+}
+
+/// Turns tasks an earlier version escalated (`escalatedAt`, not frozen) into the new form
+/// (`migration_step`), in sections: each section is one transaction of up to `MIGRATE_SECTION`
+/// tasks, written in orders of `MIGRATE_BATCH`, and complete or not at all. A section takes no
+/// further order once the call has run `migrate_until` of its start; then it ends, and the rest follows in
+/// the next run, found by the same condition (a converted task no longer has `escalatedAt`).
+///
+/// A section the kernel refuses is rolled back (`discarded`) and stays in the old form; its tasks
+/// are then tried one per transaction for at most `MIGRATE_ALONE_MS` (and not past
+/// `CALL_UNTIL_MS`), so that one task the kernel refuses holds back no other. Such a task is named
+/// in `failed` and tried again by the next run; until then it counts as escalated by its
+/// `escalatedAt`, as a frozen task does for good. A task the module's account may not write, or
+/// whose `escalatedAt` is no time, is named in `skipped`.
+///
+/// It runs in the hourly schedule, not in the module's `upgrade` hook: while the hooks of an
+/// upgrade run, the kernel refuses orders of the module's transactions that would run the
+/// module's own hooks (`module.upgrade_pending`), and every write of a task does.
+fn migrate_escalations(host: &dyn Host) -> Migration {
+    let mut m = Migration::default();
+    let mut after = Value::Null;
+    let until = migrate_until(host.elapsed_ms());
+    while host.elapsed_ms() < until {
+        // opened with the first order: a run with nothing to migrate opens none
+        let mut tx: Option<String> = None;
+        let mut section: Vec<(String, Vec<Value>)> = vec![];
+        let mut refused = None;
+        let mut exhausted = false;
+        while section.len() < MIGRATE_SECTION && host.elapsed_ms() < until {
+            let limit = MIGRATE_BATCH.min(MIGRATE_SECTION - section.len());
+            let (steps, next) = match next_steps(host, &after, limit) {
+                Ok(x) => x,
+                Err(e) => {
+                    refused = Some(e);
+                    break;
+                }
+            };
+            let mut batch = vec![];
+            for step in steps {
+                match step {
+                    Step::Write(id, ops) => {
+                        batch.extend(ops.iter().cloned());
+                        section.push((id, ops));
+                    }
+                    Step::Skip(id, reason) => {
+                        m.skipped.push(json!({ "id": id, "reason": reason }));
+                    }
+                }
+            }
+            // the tasks of the section stay in the query until its end: go on after the page
+            if next.is_null() {
+                exhausted = true;
+            } else {
+                after = next;
+            }
+            if !batch.is_empty() {
+                let id = match &tx {
+                    Some(id) => id.clone(),
+                    None => match tx_begin(host) {
+                        Ok(id) => tx.insert(id).clone(),
+                        Err(TxFailure::Begin(e) | TxFailure::Write(e)) => {
+                            m.stop(e);
+                            return m;
+                        }
+                    },
+                };
+                if let Err(TxFailure::Write(e) | TxFailure::Begin(e)) = tx_order(host, &id, batch) {
+                    refused = Some(e);
+                    break;
+                }
+            }
+            if exhausted {
+                break;
+            }
+        }
+        let Some(tx) = tx else {
+            if let Some(e) = refused {
+                // the query was refused before anything was written
+                m.failed.push(json!({ "error": error_id_of(e) }));
+            }
+            return m;
+        };
+        m.sections += 1;
+        let outcome = match refused {
+            Some(e) => Err(e),
+            None => tx_end(host, &tx).map_err(|(TxFailure::Write(e) | TxFailure::Begin(e))| e),
+        };
+        if outcome.is_ok() {
+            m.migrated += section.len();
+        } else {
+            m.discarded += 1;
+            // an aborted transaction answers `tx.not_open`, which changes nothing
+            let _ = host.rollback_transaction(&tx);
+            // the section stays in the old form: its tasks one per transaction, so that the one
+            // the kernel refuses holds back no other
+            let alone = (host.elapsed_ms() + MIGRATE_ALONE_MS).min(CALL_UNTIL_MS);
+            for (id, ops) in section {
+                if host.elapsed_ms() >= alone {
+                    return m;
+                }
+                match write_alone(host, ops) {
+                    Ok(()) => m.migrated += 1,
+                    Err(TxFailure::Write(e)) => {
+                        m.failed.push(json!({ "id": id, "error": error_id_of(e) }))
+                    }
+                    Err(TxFailure::Begin(e)) => {
+                        m.stop(e);
+                        return m;
+                    }
+                }
+            }
+        }
+        if exhausted {
+            return m;
+        }
+    }
+    m
 }
 
 /// The type parts of the next occurrence: `subject` and `description` (not the rule, which stays on
@@ -2586,6 +2920,21 @@ impl Host for Counted<'_> {
     fn room_children(&self, room: &str, limit: u32, cursor: &str) -> Result<Value, String> {
         self.read();
         self.inner.room_children(room, limit, cursor)
+    }
+    fn begin_transaction(&self, request: &Value) -> Result<Value, String> {
+        self.inner.begin_transaction(request)
+    }
+    fn end_transaction(&self, id: &str, request: &Value) -> Result<Value, String> {
+        self.inner.end_transaction(id, request)
+    }
+    fn rollback_transaction(&self, id: &str) -> Result<Value, String> {
+        self.inner.rollback_transaction(id)
+    }
+    fn transactions(&self, request: &Value) -> Result<Value, String> {
+        self.inner.transactions(request)
+    }
+    fn elapsed_ms(&self) -> u64 {
+        self.inner.elapsed_ms()
     }
 }
 
