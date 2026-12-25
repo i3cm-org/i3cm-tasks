@@ -7,8 +7,9 @@ read the entry of every version you skip.
 
 Needs kernel 0.13.0-alpha.2 or later with explicit transactions for module code (WIT
 `i3cm:module@0.13.0`, feature `module-transactions`); 0.13.0-alpha.1 is not enough. `minKernel` is
-now `"0.13.0-alpha.2"`, so that a kernel that compares pre-releases refuses 0.13.0-alpha.1. The component is built against the WIT of kernel
-tag v0.13.0-alpha.3.
+now `"0.13.0-alpha.2"`: a `"0.13.0"` would be met by every 0.13.0 pre-release, alpha.1 included.
+Kernels 0.12.2 to 0.13.0-alpha.1 do not read a pre-release in `minKernel` and refuse the package
+with `module.bad_part`. The component is built against the WIT of kernel tag v0.13.0-alpha.3.
 
 - The calendar page is titled "Task calendar" (German "Aufgabenkalender") through a translated title, so it is told apart from a calendar of appointments.
 - New facet `tasks:Escalation` (`@requires(Task)`, `@movesWithHost`): `escalationAt` (when),
