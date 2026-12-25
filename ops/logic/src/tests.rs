@@ -54,7 +54,19 @@ struct Ctx {
     read_only: bool,
 }
 
-const OPS: [Ctx; 13] = [
+const OPS: [Ctx; 15] = [
+    Ctx {
+        op: "freezeClosed",
+        hook_only: false,
+        impersonates: true,
+        read_only: false,
+    },
+    Ctx {
+        op: "onTaskDelete",
+        hook_only: true,
+        impersonates: true,
+        read_only: false,
+    },
     Ctx {
         op: "unlinkRoleSeries",
         hook_only: true,
@@ -283,6 +295,8 @@ struct Kernel {
     partial_writers: HashSet<&'static str>,
     /// Objects whose writing the kernel refuses with the given error, unforeseeably for the module.
     refuse: HashMap<String, &'static str>,
+    /// The refusals of `refuse` and `refuse_end` name no object (`params` without `id`).
+    refuse_anonymous: bool,
     /// (id, name, identity, params) of the module's generators.
     generators: RefCell<Vec<(String, String, &'static str, Value)>>,
     /// (identity, ops) of every order.
@@ -366,6 +380,12 @@ struct Kernel {
     /// Deleting an object is refused while another object that is not frozen refers to it (an
     /// assumption of the kernel's rule; the record of an escalation must not count).
     refs_block_delete: bool,
+    /// Deleting an object is refused at the end of the order while another object that is neither
+    /// frozen nor deleted refers to it (the kernel's rule as announced: a delete hook may still
+    /// unlink in the same order).
+    refs_block_at_end: bool,
+    /// The objects the running order deleted.
+    deleted_in_order: RefCell<Vec<String>>,
     /// Opening a transaction is refused (`server.busy`).
     refuse_begin: bool,
     /// The tenant's limit of a transaction's lifetime in seconds (`tx.bad_ttl` above it); 0: an
@@ -579,10 +599,17 @@ impl Kernel {
         let assignments = self.assignments.borrow().clone();
         *self.poisoned.borrow_mut() = None;
         self.changed.borrow_mut().clear();
+        self.deleted_in_order.borrow_mut().clear();
         self.clock.set(0);
         let commits = self.committed.borrow().len();
         let mut out = f();
         if let (Ok(_), Some(e)) = (&out, self.poisoned.borrow_mut().take()) {
+            out = Err(e);
+        }
+        if out.is_ok()
+            && self.refs_block_at_end
+            && let Err(e) = self.check_deleted_refs()
+        {
             out = Err(e);
         }
         if out.is_ok()
@@ -614,6 +641,25 @@ impl Kernel {
             }
         }
         out
+    }
+
+    /// The end of an order with `refs_block_at_end`: an object it deleted that a live object, not
+    /// frozen, still refers to refuses the order (`object.referenced`, naming that object).
+    fn check_deleted_refs(&self) -> Result<(), String> {
+        let objects = self.objects.borrow();
+        for id in self.deleted_in_order.borrow().iter() {
+            let by = objects.iter().find(|(_, o)| {
+                o["frozen"] != json!(true)
+                    && o["references"].as_object().is_some_and(|ends| {
+                        ends.values()
+                            .any(|l| l.as_array().is_some_and(|a| a.iter().any(|x| x == id)))
+                    })
+            });
+            if let Some((by, _)) = by {
+                return Err(json!({ "error_id": "object.referenced", "status": 409, "params": { "id": id, "by": by } }).to_string());
+            }
+        }
+        Ok(())
     }
 
     /// Puts an object (or its absence) and its placements into a state.
@@ -738,6 +784,15 @@ impl Kernel {
     /// its parts carries `tasks:Open`; then as `freeze`. A model of the kernel's refusal for a
     /// `@noFreeze` facet: a runtime test against the kernel confirms it.
     fn freeze_order(&self, id: &str) -> Result<(), String> {
+        if let Some(e) = self.open_part(id) {
+            return Err(e);
+        }
+        self.freeze(id);
+        Ok(())
+    }
+
+    /// The kernel's refusal of freezing `id` while it or one of its parts carries `tasks:Open`.
+    fn open_part(&self, id: &str) -> Option<String> {
         let mut todo = vec![(id.to_string(), None::<String>)];
         while let Some((cur, whole)) = todo.pop() {
             let objects = self.objects.borrow();
@@ -747,7 +802,7 @@ impl Kernel {
                 if let Some(w) = whole {
                     params["whole"] = json!(w);
                 }
-                return Err(
+                return Some(
                     json!({ "error_id": "object.no_freeze", "status": 409, "params": params })
                         .to_string(),
                 );
@@ -761,8 +816,7 @@ impl Kernel {
                 }
             }
         }
-        self.freeze(id);
-        Ok(())
+        None
     }
 
     /// Freezes an object for good, with all its parts (the tasks below it through `parent`), as
@@ -1175,14 +1229,22 @@ fn world() -> Kernel {
             ],
         ),
         (
+            // as module.ts declares it: `delete` only at the module's rooms (`deleter` below)
             "worker",
             vec![
-                (
-                    vec!["read", "write", "create", "delete"],
-                    task_types.clone(),
-                ),
-                (vec!["read", "write", "delete"], vec![OPEN, ESCALATION]),
+                (vec!["read", "write", "create"], task_types.clone()),
+                (vec!["read", "write"], vec![OPEN, ESCALATION]),
             ],
+        ),
+        (
+            // the rights of `worker` and `system` given at the module's rooms `tasks` and
+            // `tasks-trays`: deleting tasks, and freezing them for the module's account
+            "deleter",
+            vec![(vec!["delete"], vec![TASK, DEADLINE, OPEN, ESCALATION])],
+        ),
+        (
+            "freezer",
+            vec![(vec!["freeze"], vec![TASK, DEADLINE, ESCALATION])],
         ),
         (
             "assignee",
@@ -1204,13 +1266,11 @@ fn world() -> Kernel {
         ),
         (
             // as module.ts declares it: `tasks:worker`, reading accounts, creating and deleting the
-            // marker (the tray rights belong to the planned trays)
+            // marker and the record anywhere (the tray rights belong to the planned trays);
+            // deleting tasks and freezing only at the module's rooms (`deleter`, `freezer`)
             "system",
             vec![
-                (
-                    vec!["read", "write", "create", "delete"],
-                    task_types.clone(),
-                ),
+                (vec!["read", "write", "create"], task_types.clone()),
                 (
                     vec!["read", "write", "create", "delete"],
                     vec![OPEN, ESCALATION],
@@ -1241,6 +1301,11 @@ fn world() -> Kernel {
     k.assign(SYSTEM, "system", ROOT);
     k.assign(SYSTEM, "trays", ROOM_TRAYS);
     k.assign("worker", "worker", ROOT);
+    for room in [ROOM_TASKS, ROOM_TRAYS] {
+        k.assign(SYSTEM, "deleter", room);
+        k.assign(SYSTEM, "freezer", room);
+        k.assign("worker", "deleter", room);
+    }
     k.assign("reader", "reader", ROOT);
     k.assign(EVERYONE, "accounts", ROOT);
     for h in ["h", "e", "m", "n"] {
@@ -1263,6 +1328,8 @@ fn dispatch(h: &As, op: &str, params: &Value) -> Result<Value, String> {
         "onTaskStep" => on_task_step(h, params),
         "checkTasks" => check_tasks(h, params),
         "escalate" => escalate(h),
+        "freezeClosed" => freeze_closed(h),
+        "onTaskDelete" => on_task_delete(h, params),
         "advance" => advance(h, params),
         "adoptSeries" => adopt_series(h, params),
         "onSeriesStart" => on_series_start(h, params),
@@ -1322,6 +1389,9 @@ impl<'a> As<'a> {
         for op in ops.as_array().unwrap() {
             for key in ["id", "from"] {
                 if let Some(e) = op[key].as_str().and_then(|id| self.k.refuse.get(id)) {
+                    if self.k.refuse_anonymous {
+                        return Err(json!({ "error_id": e, "params": {} }).to_string());
+                    }
                     return Err(json!({ "error_id": e, "params": { "id": op[key] } }).to_string());
                 }
             }
@@ -1705,6 +1775,18 @@ impl<'a> As<'a> {
                 let one = json!([op]);
                 self.record_changes(&one, &done, &before);
                 self.task_hooks(&one, &done, &before)?;
+                // the hook after deleting a task, in the identity of the order
+                if op["op"] == "delete"
+                    && let Some(id) = op["id"].as_str()
+                    && before.get(id).is_some_and(|o| part(o, TASK).is_some())
+                {
+                    let params = json!({ "phase": "after", "on": "delete", "type": TASK, "id": id, "op": { "op": "delete", "id": id } });
+                    dispatch(
+                        &k.handle(self.who, declared("onTaskDelete")),
+                        "onTaskDelete",
+                        &params,
+                    )?;
+                }
             }
         }
         self.check_detached(&detached)?;
@@ -1719,6 +1801,7 @@ impl<'a> As<'a> {
         let on = match op["op"].as_str() {
             Some("update") => "update",
             Some("detach") if op["type"] == TASK => "detach",
+            Some("delete") => "delete",
             _ => return Ok(()),
         };
         let id = op["id"].as_str().unwrap_or_default();
@@ -1737,6 +1820,17 @@ impl<'a> As<'a> {
         }
         let mut o = op.clone();
         o["id"] = json!(id);
+        if on == "delete" {
+            // the hook before deleting an object that carries a task, in the identity of the order
+            let params =
+                json!({ "phase": "before", "on": "delete", "type": TASK, "id": id, "op": o });
+            return dispatch(
+                &k.handle(self.who, declared("onTaskDelete")),
+                "onTaskDelete",
+                &params,
+            )
+            .map(|_| ());
+        }
         let mut params = json!({ "phase": "before", "on": on, "type": TASK, "id": id, "op": o });
         if on == "detach" {
             params["typeName"] = json!(TASK);
@@ -1988,6 +2082,31 @@ impl<'a> As<'a> {
                         k.apply_rules();
                     }
                 }
+                "freeze" => {
+                    // `{"op": "freeze", "id"}`: read, the right `freeze` on each type (without
+                    // rooms: write), no lock of someone else, no part held open by the marker
+                    let id = op["id"].as_str().unwrap().to_string();
+                    if !k.objects.borrow().contains_key(&id) || !k.can(self.who, "read", &id, None)
+                    {
+                        return Err(not_found());
+                    }
+                    let art = if k.world { "freeze" } else { "write" };
+                    if !k.can(self.who, art, &id, None) {
+                        return Err(json!({ "error_id": "rights.denied", "status": 404, "params": { "art": "freeze" } }).to_string());
+                    }
+                    if k.tx_locked(&id)
+                        || k.locks.borrow().iter().any(|(o, holder, mode)| {
+                            *o == id && *holder != self.who && *mode != "delete"
+                        })
+                    {
+                        return Err(json!({ "error_id": "lock.held", "status": 409, "params": { "id": id } }).to_string());
+                    }
+                    if let Some(e) = k.open_part(&id) {
+                        return Err(e);
+                    }
+                    k.freeze(&id);
+                    Kernel::bump(k.objects.borrow_mut().get_mut(&id).unwrap());
+                }
                 "delete" => {
                     // `{"op": "delete", "id"}`: a room only when empty; an assignment ends with it
                     let id = op["id"].as_str().unwrap().to_string();
@@ -2033,6 +2152,7 @@ impl<'a> As<'a> {
                     } else {
                         self.check_delete(&id)?;
                     }
+                    k.deleted_in_order.borrow_mut().push(id.clone());
                     k.objects.borrow_mut().remove(&id);
                     k.placements.borrow_mut().remove(&id);
                 }
@@ -2216,8 +2336,10 @@ impl Host for As<'_> {
             ESCALATE_TASKS,
             MARK_FILTER,
             LEGACY_ESCALATED,
+            FREEZE_WHERE,
         ]
         .contains(&wh.as_str());
+        let cutoff = self.now() - Duration::days(FREEZE_AFTER_DAYS);
         if !known {
             return Err(
                 json!({ "error_id": "query.bad_filter", "params": { "where": wh } }).to_string(),
@@ -2239,6 +2361,20 @@ impl Host for As<'_> {
                 LEGACY_ESCALATED => {
                     o["frozen"] != json!(true)
                         && part(o, TASK).is_some_and(|t| t.get("escalatedAt").is_some())
+                }
+                FREEZE_WHERE => {
+                    let task = part(o, TASK).cloned().unwrap_or_default();
+                    let since = time(task.get("doneAt")).or_else(|| {
+                        task.get("doneAt")
+                            .is_none()
+                            .then(|| time(o.get("created_at")))
+                            .flatten()
+                    });
+                    o["frozen"] != json!(true)
+                        && !has(o, "parent")
+                        && task.get("role").is_none_or(Value::is_null)
+                        && is_closed(&task)
+                        && since.is_some_and(|t| t <= cutoff)
                 }
                 _ => {
                     let task = part(o, TASK).cloned().unwrap_or_default();
@@ -2444,6 +2580,19 @@ impl Host for As<'_> {
             return Ok(self.k.granted(self.who, "delete", ROOM, &[id.to_string()])
                 && self.k.room_is_empty(id));
         }
+        if a == "freeze" {
+            // as the kernel answers: the right on each type, not frozen, no part held open by the
+            // marker; without rooms as a write
+            let art = if self.k.world { "freeze" } else { "write" };
+            return Ok(self
+                .k
+                .objects
+                .borrow()
+                .get(id)
+                .is_some_and(|o| o["frozen"] != json!(true))
+                && self.k.can(self.who, art, id, None)
+                && self.k.open_part(id).is_none());
+        }
         if !self.k.world {
             assert_eq!(a, "write");
         }
@@ -2562,9 +2711,12 @@ impl Host for As<'_> {
         };
         let refused = k.refuse_end.borrow().clone();
         if let Some((oid, e)) = refused.filter(|(oid, _)| t.written.contains(oid)) {
-            return abort(
-                json!({ "error_id": e, "status": 409, "params": { "id": oid } }).to_string(),
-            );
+            let params = if k.refuse_anonymous {
+                json!({})
+            } else {
+                json!({ "id": oid })
+            };
+            return abort(json!({ "error_id": e, "status": 409, "params": params }).to_string());
         }
         let (out, after) = k.in_tx(id, &t, || {
             if !k.no_task_hooks {
@@ -7189,16 +7341,26 @@ fn an_order_without_tasks_runs_no_check() {
 #[test]
 fn a_worker_deletes_an_open_task_with_its_marker() {
     let k = world();
-    k.add_task(
-        "t",
-        "r1",
-        json!({ "subject": "s", "status": "open" }),
-        json!({}),
-    );
+    for (id, room) in [("t", ROOM_TASKS), ("u", "r1")] {
+        k.add_task(
+            id,
+            room,
+            json!({ "subject": "s", "status": "open" }),
+            json!({}),
+        );
+    }
     assert!(part(&k.obj("t"), OPEN).is_some());
     k.order_as("worker", &json!([{ "op": "delete", "id": "t" }]))
         .unwrap();
     assert!(!k.objects.borrow().contains_key("t"));
+    // the worker deletes only in the module's rooms; elsewhere it takes a right at that room
+    assert_eq!(
+        err_id(k.order_as("worker", &json!([{ "op": "delete", "id": "u" }]))),
+        "rights.denied"
+    );
+    k.assign("worker", "deleter", "r1");
+    k.order_as("worker", &json!([{ "op": "delete", "id": "u" }]))
+        .unwrap();
 }
 
 #[test]
@@ -7856,7 +8018,7 @@ fn the_escalation_goes_with_the_task_and_detaching_it_arms_the_task_again() {
     let k = world();
     k.add_task(
         "t",
-        "r1",
+        ROOM_TASKS,
         json!({ "status": "open", "eligible": true }),
         json!({ "escalateTo": ["e"] }),
     );
@@ -7883,6 +8045,22 @@ fn the_escalation_goes_with_the_task_and_detaching_it_arms_the_task_again() {
             .unwrap()
             .iter()
             .any(|p| p["type"] == ESCALATION)
+    );
+    // outside the module's rooms the worker needs a right to delete at that room to detach it
+    k.add_task(
+        "u",
+        "r1",
+        json!({ "status": "open", "eligible": true }),
+        json!({ "escalateTo": ["e"] }),
+    );
+    run_escalate(&k);
+    assert!(escalation(&k, "u").is_object());
+    assert_eq!(
+        err_id(k.order_as(
+            "worker",
+            &json!([{ "op": "detach", "id": "u", "type": ESCALATION }])
+        )),
+        "rights.denied"
     );
 }
 
@@ -8052,8 +8230,13 @@ fn the_migration_ends_its_section_in_time_and_the_next_run_goes_on() {
 }
 
 #[test]
-fn a_refused_section_stays_old_and_its_tasks_go_one_by_one() {
-    for (how, refusal) in [("end", "integrity.violated"), ("order", "lock.held")] {
+fn a_refused_task_stays_old_and_holds_back_no_other() {
+    // an end the kernel refuses for a task it names: the section again without it; a lock
+    // refuses only its order: the batch again without the task, in the same transaction
+    for (how, refusal, sections, discarded) in [
+        ("end", "integrity.violated", 2, 1),
+        ("order", "lock.held", 1, 0),
+    ] {
         let mut k = escalated_stock(5);
         if how == "end" {
             *k.refuse_end.borrow_mut() = Some(("e002".into(), refusal));
@@ -8063,7 +8246,7 @@ fn a_refused_section_stays_old_and_its_tasks_go_one_by_one() {
         let r = run_escalate(&k);
         assert_eq!(
             r["migration"],
-            json!({ "migrated": 4, "sections": 1, "discarded": 1, "skipped": [], "failed": [{ "id": "e002", "error": refusal }] }),
+            json!({ "migrated": 4, "sections": sections, "discarded": discarded, "skipped": [], "failed": [{ "id": "e002", "error": refusal }] }),
             "{how}"
         );
         assert_eq!(escalation(&k, "e002"), Value::Null);
@@ -8077,6 +8260,19 @@ fn a_refused_section_stays_old_and_its_tasks_go_one_by_one() {
         assert_eq!(run_escalate(&k)["migration"]["migrated"], 1);
         assert_eq!(migrated(&k), 5);
     }
+}
+
+#[test]
+fn a_refused_end_that_names_no_task_sends_the_section_one_by_one() {
+    let mut k = escalated_stock(5);
+    k.refuse_anonymous = true;
+    *k.refuse_end.borrow_mut() = Some(("e002".into(), "integrity.violated"));
+    let r = run_escalate(&k);
+    assert_eq!(
+        r["migration"],
+        json!({ "migrated": 4, "sections": 1, "discarded": 1, "skipped": [], "failed": [{ "id": "e002", "error": "integrity.violated" }] })
+    );
+    assert_eq!(k.txs_in("open"), 0);
 }
 
 #[test]
@@ -8265,6 +8461,8 @@ fn a_task_without_a_deadline_is_migrated_as_overdue_and_an_unreadable_time_is_sk
 #[test]
 fn a_discarded_section_is_reported_even_when_nothing_was_migrated() {
     let mut k = escalated_stock(3);
+    // the kernel names no task: the section's tasks go one by one
+    k.refuse_anonymous = true;
     *k.refuse_end.borrow_mut() = Some(("e001".into(), "integrity.violated"));
     // the tasks one by one would take longer than their window
     k.tx_end_ms = 2 * MIGRATE_ALONE_MS;
@@ -8501,6 +8699,8 @@ fn errors_name_only_what_the_caller_reads_itself() {
     assert_eq!(e["error_id"], "tasks.subtask_not_allowed");
     assert_eq!(e["params"]["type"], Value::Null, "{e}");
     let op = json!([{ "op": "detach", "id": "req", "type": TASK }]);
+    // detaching needs `delete` on the type, which workers hold only in the module's rooms
+    k.assign("worker", "deleter", "r1");
     let e = err(k.who("worker").order(&op));
     assert_eq!(e["error_id"], "tasks.part_reserved");
     assert_eq!(e["params"]["modules"], json!([]), "{e}");
@@ -8510,4 +8710,646 @@ fn errors_name_only_what_the_caller_reads_itself() {
         "reference": "tasks:Task.parent", "from": "plain", "to": "req" }])));
     assert_eq!(e["error_id"], "tasks.subtask_not_allowed");
     assert_eq!(e["params"]["type"], "ext:Request", "{e}");
+}
+
+// ---------- the migration: a locked task holds back no other ----------
+
+#[test]
+fn a_locked_task_is_named_at_once_and_its_section_goes_on() {
+    for anonymous in [false, true] {
+        let mut k = escalated_stock(MIGRATE_SECTION);
+        k.refuse = [("e150".to_string(), "lock.held")].into();
+        k.refuse_anonymous = anonymous;
+        let r = run_escalate(&k);
+        assert_eq!(
+            r["migration"],
+            json!({ "migrated": MIGRATE_SECTION - 1, "sections": 1, "discarded": 0, "skipped": [], "failed": [{ "id": "e150", "error": "lock.held" }] }),
+            "anonymous: {anonymous}"
+        );
+        assert_eq!(k.attr("e150", "escalatedAt"), "2026-11-20T08:00:00Z");
+        assert_eq!(k.txs_in("open"), 0);
+        assert_eq!(k.txs_in("committed"), 1);
+        // once the lock is gone the next run takes it
+        k.refuse.clear();
+        assert_eq!(run_escalate(&k)["migration"]["migrated"], 1);
+        assert_eq!(migrated(&k), MIGRATE_SECTION);
+    }
+}
+
+#[test]
+fn a_locked_task_costs_its_section_one_order_and_no_more() {
+    // orders take time: the run migrates as far as its window goes, with the lock as without it
+    let run = |locked: Option<&str>| {
+        let mut k = escalated_stock(2 * MIGRATE_SECTION);
+        k.tx_order_ms = 200;
+        if let Some(id) = locked {
+            k.refuse = [(id.to_string(), "lock.held")].into();
+        }
+        let r = run_escalate(&k);
+        r["migration"].clone()
+    };
+    let free = run(None)["migrated"].as_u64().unwrap();
+    let held = run(Some("e010"));
+    assert!(free > MIGRATE_SECTION as u64, "{free}");
+    assert_eq!(
+        held["failed"],
+        json!([{ "id": "e010", "error": "lock.held" }])
+    );
+    assert_eq!(held["discarded"], 0);
+    let n = held["migrated"].as_u64().unwrap();
+    // the refused order and the one that fills the section up again
+    assert!(
+        n + 2 * MIGRATE_BATCH as u64 >= free,
+        "with the lock {n}, without {free}"
+    );
+}
+
+#[test]
+fn an_order_that_aborts_its_section_sends_only_its_own_tasks_one_by_one() {
+    let mut k = escalated_stock(100);
+    k.refuse = [("e060".to_string(), "integrity.violated")].into();
+    let r = run_escalate(&k);
+    assert_eq!(
+        r["migration"],
+        json!({ "migrated": 99, "sections": 2, "discarded": 1, "skipped": [], "failed": [{ "id": "e060", "error": "integrity.violated" }] })
+    );
+    assert_eq!(migrated(&k), 99);
+    assert_eq!(k.txs_in("open"), 0);
+    // one transaction per task only for the 25 of the refused order
+    assert_eq!(k.txs_in("committed"), 1 + (MIGRATE_BATCH - 1));
+}
+
+// ---------- freezing closed trees ----------
+
+/// Closed before the cut-off of a run at the test's day (30 days before 2026-11-27T15:00:00Z).
+const LONG_AGO: &str = "2026-10-01T10:00:00Z";
+/// Closed within the last 30 days.
+const LATELY: &str = "2026-11-20T10:00:00Z";
+
+/// A task done at `done_at`, below `parent` if given.
+fn done_task(id: &str, done_at: &str, parent: Option<&str>) -> Value {
+    let mut t = task_view(
+        id,
+        json!({ "subject": id, "status": "done", "doneAt": done_at }),
+    );
+    if let Some(p) = parent {
+        t["references"] = json!({ "parent": [p] });
+    }
+    t
+}
+
+fn open_task(id: &str, parent: Option<&str>) -> Value {
+    let mut t = task_view(id, json!({ "subject": id, "status": "open" }));
+    if let Some(p) = parent {
+        t["references"] = json!({ "parent": [p] });
+    }
+    t
+}
+
+/// One run of the schedule `freezeClosed`, as the kernel makes it: one order as the module's
+/// account.
+fn run_freeze(k: &Kernel) -> Value {
+    k.request(SYSTEM, "freezeClosed", &json!({})).unwrap()
+}
+
+fn is_frozen_in(k: &Kernel, id: &str) -> bool {
+    k.obj(id)["frozen"] == json!(true)
+}
+
+#[test]
+fn only_a_whole_tree_closed_for_thirty_days_is_frozen() {
+    let k = Kernel::with(vec![
+        done_task("a", LONG_AGO, None),
+        done_task("a1", LONG_AGO, Some("a")),
+        done_task("a2", LONG_AGO, Some("a1")),
+        done_task("b", LONG_AGO, None),
+        open_task("b1", Some("b")),
+        done_task("c", LONG_AGO, None),
+        done_task("c1", LATELY, Some("c")),
+        done_task("d", LATELY, None),
+    ]);
+    let r = run_freeze(&k);
+    assert_eq!(r["frozen"], json!(["a"]));
+    assert_eq!(
+        r["skipped"],
+        json!([{ "id": "b", "reason": "open", "task": "b1" }, { "id": "c", "reason": "recent", "task": "c1" }])
+    );
+    assert_eq!(r["failed"], json!([]));
+    assert_eq!(r["stopped"], Value::Null);
+    for id in ["a", "a1", "a2"] {
+        assert!(is_frozen_in(&k, id), "{id}");
+    }
+    for id in ["b", "b1", "c", "c1", "d"] {
+        assert!(!is_frozen_in(&k, id), "{id}");
+    }
+    // one transaction for the tree, one order `freeze` of its top task
+    assert_eq!(k.txs_in("committed"), 1);
+    let freezes: Vec<Value> = k
+        .log
+        .borrow()
+        .iter()
+        .flat_map(|(_, ops)| ops.as_array().unwrap().clone())
+        .filter(|op| op["op"] == "freeze")
+        .collect();
+    assert_eq!(freezes, vec![json!({ "op": "freeze", "id": "a" })]);
+    // the next run finds nothing new to freeze
+    let r = run_freeze(&k);
+    assert_eq!(r["frozen"], json!([]));
+    assert_eq!(r["skipped"].as_array().unwrap().len(), 2);
+}
+
+#[test]
+fn thirty_days_count_from_done_at_or_for_a_task_created_closed_from_its_creation() {
+    let mut created_old = task_view("g", json!({ "subject": "g", "status": "cancelled" }));
+    created_old["created_at"] = json!(LONG_AGO);
+    let mut created_lately = task_view("h", json!({ "subject": "h", "status": "done" }));
+    created_lately["created_at"] = json!(LATELY);
+    let mut sub_created_lately = task_view("j1", json!({ "subject": "j1", "status": "done" }));
+    sub_created_lately["created_at"] = json!(LATELY);
+    sub_created_lately["references"] = json!({ "parent": ["j"] });
+    let mut cancelled = done_task("i", LONG_AGO, None);
+    Kernel::set_part(
+        &mut cancelled,
+        TASK,
+        json!({ "status": "cancelled" }).as_object().unwrap(),
+    );
+    let k = Kernel::with(vec![
+        // exactly 30 days before the run, and one second less
+        done_task("e", "2026-10-28T15:00:00Z", None),
+        done_task("f", "2026-10-28T15:00:01Z", None),
+        created_old,
+        created_lately,
+        cancelled,
+        done_task("j", LONG_AGO, None),
+        sub_created_lately,
+    ]);
+    let r = run_freeze(&k);
+    assert_eq!(r["frozen"], json!(["e", "g", "i"]));
+    assert_eq!(
+        r["skipped"],
+        json!([{ "id": "j", "reason": "recent", "task": "j1" }])
+    );
+    for id in ["f", "h", "j", "j1"] {
+        assert!(!is_frozen_in(&k, id), "{id}");
+    }
+}
+
+/// A template `t` with the rule `FREQ=WEEKLY`, done long ago, whose current occurrence is
+/// `current` (none: the template itself).
+fn template(t: &str, current: Option<&str>) -> Value {
+    let mut v = task_view(
+        t,
+        json!({ "subject": t, "status": "done", "doneAt": LONG_AGO, "recurrence": "FREQ=WEEKLY", "advancedAt": LONG_AGO }),
+    );
+    if let Some(c) = current {
+        v["references"] = json!({ "current": [c] });
+    }
+    v
+}
+
+fn occurrence(id: &str, series: &str, attrs: Value) -> Value {
+    let mut v = task_view(id, attrs);
+    v["references"] = json!({ "series": [series] });
+    v
+}
+
+#[test]
+fn the_template_and_current_occurrence_of_a_running_series_wait_until_it_ends() {
+    let mut rule_cleared = template("v", Some("v2"));
+    Kernel::set_part(
+        &mut rule_cleared,
+        TASK,
+        json!({ "recurrence": null }).as_object().unwrap(),
+    );
+    let mut without_occurrence = template("x", None);
+    Kernel::set_part(
+        &mut without_occurrence,
+        TASK,
+        json!({ "advancedAt": null }).as_object().unwrap(),
+    );
+    let k = Kernel::with(vec![
+        // running: the current occurrence is open
+        template("s", Some("s2")),
+        occurrence(
+            "s1",
+            "s",
+            json!({ "subject": "s1", "status": "done", "doneAt": LONG_AGO, "advancedAt": LONG_AGO }),
+        ),
+        occurrence("s2", "s", json!({ "subject": "s2", "status": "open" })),
+        // ended: the current occurrence is closed and marked advanced (COUNT or UNTIL reached)
+        template("u", Some("u2")),
+        occurrence(
+            "u2",
+            "u",
+            json!({ "subject": "u2", "status": "done", "doneAt": LONG_AGO, "advancedAt": LONG_AGO }),
+        ),
+        // ended: the rule was cleared
+        rule_cleared,
+        occurrence("v2", "v", json!({ "subject": "v2", "status": "open" })),
+        // pending: the current occurrence is closed, its successor not yet created
+        template("w", Some("w2")),
+        occurrence(
+            "w2",
+            "w",
+            json!({ "subject": "w2", "status": "done", "doneAt": LONG_AGO }),
+        ),
+        // a template without occurrences whose successor is pending
+        without_occurrence,
+    ]);
+    let r = run_freeze(&k);
+    assert_eq!(r["frozen"], json!(["s1", "u", "u2", "v"]));
+    assert_eq!(
+        r["skipped"],
+        json!([
+            { "id": "s", "reason": "running_series" },
+            { "id": "w", "reason": "running_series" },
+            { "id": "w2", "reason": "running_series" },
+            { "id": "x", "reason": "running_series" },
+        ])
+    );
+    assert!(!is_frozen_in(&k, "s"));
+}
+
+#[test]
+fn tasks_with_a_role_and_tasks_of_another_modules_object_are_not_frozen() {
+    let mut role_top = done_task("r", LONG_AGO, None);
+    Kernel::set_part(
+        &mut role_top,
+        TASK,
+        json!({ "role": "mail:owner" }).as_object().unwrap(),
+    );
+    let mut role_sub = done_task("p1", LONG_AGO, Some("p"));
+    Kernel::set_part(
+        &mut role_sub,
+        TASK,
+        json!({ "role": "mail:owner" }).as_object().unwrap(),
+    );
+    let mut foreign = done_task("q", LONG_AGO, None);
+    foreign["parts"]
+        .as_array_mut()
+        .unwrap()
+        .push(json!({ "type": "mail:Mail", "attributes": {} }));
+    let k = Kernel::with(vec![
+        role_top,
+        done_task("p", LONG_AGO, None),
+        role_sub,
+        foreign,
+    ]);
+    let r = run_freeze(&k);
+    assert_eq!(r["frozen"], json!([]));
+    // a top task with a role is no candidate at all
+    assert_eq!(
+        r["skipped"],
+        json!([{ "id": "p", "reason": "role", "task": "p1" }, { "id": "q", "reason": "foreign" }])
+    );
+    assert_eq!(k.writes(), 0);
+}
+
+#[test]
+fn frozen_trees_are_left_alone_and_a_part_frozen_before_does_not_hold_its_tree() {
+    let mut frozen = done_task("x", LONG_AGO, None);
+    frozen["frozen"] = json!(true);
+    let mut part = done_task("y1", LONG_AGO, Some("y"));
+    part["frozen"] = json!(true);
+    let k = Kernel::with(vec![frozen, done_task("y", LONG_AGO, None), part]);
+    let r = run_freeze(&k);
+    assert_eq!(r["frozen"], json!(["y"]));
+    assert_eq!(r["skipped"], json!([]));
+    assert!(is_frozen_in(&k, "y1"));
+    // the frozen one is not even found
+    assert!(
+        !k.log
+            .borrow()
+            .iter()
+            .any(|(_, ops)| ops.to_string().contains("\"x\""))
+    );
+}
+
+#[test]
+fn the_freezing_stops_before_the_deadline_and_the_next_run_goes_on() {
+    let mut k = Kernel::with(
+        ["a", "b", "c", "d", "e"]
+            .iter()
+            .map(|id| done_task(id, LONG_AGO, None))
+            .collect(),
+    );
+    // a tree takes 1.5 s: trees begin at 0, 1.5 and 3 s, the fourth would begin at 4.5 s
+    k.tx_order_ms = 1500;
+    let r = run_freeze(&k);
+    assert_eq!(r["frozen"], json!(["a", "b", "c"]));
+    assert_eq!(r["stopped"], "deadline");
+    let r = run_freeze(&k);
+    assert_eq!(r["frozen"], json!(["d", "e"]));
+    assert_eq!(r["stopped"], Value::Null);
+    assert_eq!(k.txs_in("open"), 0);
+}
+
+#[test]
+fn only_the_modules_account_freezes() {
+    let k = Kernel::with(vec![done_task("a", LONG_AGO, None)]);
+    for who in ["worker", "reader", "caller"] {
+        let e = err(k.request(who, "freezeClosed", &json!({})));
+        assert_eq!(
+            (e["error_id"].clone(), e["status"].clone()),
+            (json!("tasks.module_account_only"), json!(422)),
+            "{who}"
+        );
+    }
+    // also when the caller's own handle may not impersonate
+    assert_eq!(
+        err_id(freeze_closed(&k.who(SYSTEM))),
+        "tasks.module_account_only"
+    );
+    assert_eq!(k.writes(), 0);
+    assert!(k.query_log.borrow().is_empty());
+    assert!(!is_frozen_in(&k, "a"));
+}
+
+#[test]
+fn a_refused_tree_holds_back_no_other_and_leftovers_are_rolled_back_first() {
+    let k = Kernel::with(vec![
+        done_task("a", LONG_AGO, None),
+        done_task("b", LONG_AGO, None),
+    ]);
+    let system = k.who(SYSTEM);
+    let tx = system.begin_transaction(&json!({})).unwrap()["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    system
+        .order(&json!({ "ops": rename_op("a", "half done"), "transaction": tx }))
+        .unwrap();
+    // a young transaction may belong to a call that still runs: it stays, `a` stays locked
+    let r = run_freeze(&k);
+    assert!(r.get("leftovers").is_none());
+    assert_eq!(r["frozen"], json!(["b"]));
+    assert_eq!(r["failed"], json!([{ "id": "a", "error": "lock.held" }]));
+    assert!(!is_frozen_in(&k, "a"));
+    // older than LEFTOVER_AGE_S it is a leftover
+    let later = system.now() + Duration::seconds(LEFTOVER_AGE_S + 1);
+    *k.today.borrow_mut() = Some(later);
+    let r = run_freeze(&k);
+    assert_eq!(r["leftovers"], 1);
+    assert_eq!(r["frozen"], json!(["a"]));
+    assert_eq!(k.attr("a", "subject"), "a");
+    assert_eq!(k.txs_in("open"), 0);
+}
+
+#[test]
+fn the_modules_account_freezes_with_its_profile_only_in_the_modules_rooms() {
+    let k = world();
+    for (id, room) in [("t", ROOM_TASKS), ("u", "r1")] {
+        k.add_task(
+            id,
+            room,
+            json!({ "subject": id, "status": "done", "doneAt": LONG_AGO }),
+            json!({}),
+        );
+    }
+    k.add_task(
+        "t1",
+        ROOM_TASKS,
+        json!({ "subject": "t1", "status": "done", "doneAt": LONG_AGO }),
+        json!({ "parent": ["t"] }),
+    );
+    let r = run_freeze(&k);
+    assert_eq!(r["frozen"], json!(["t"]));
+    assert!(is_frozen_in(&k, "t1"));
+    // `freeze` is given only at the module's rooms: a tree in another room is skipped, not tried
+    assert_eq!(
+        r["skipped"],
+        json!([{ "id": "u", "reason": "not_freezable" }])
+    );
+    assert!(!is_frozen_in(&k, "u"));
+    assert_eq!(k.txs_in("open"), 0);
+}
+
+// ---------- deleting a template dissolves its series ----------
+
+/// A series: template `s` with the occurrences `o1` (done) and `o2` (open, current); deleting is
+/// refused at the end of an order while a live object refers to what it deleted.
+fn series_to_delete() -> Kernel {
+    let mut k = Kernel::with(vec![
+        template("s", Some("o2")),
+        occurrence(
+            "o1",
+            "s",
+            json!({ "subject": "o1", "status": "done", "doneAt": LATELY, "advancedAt": LATELY }),
+        ),
+        occurrence("o2", "s", json!({ "subject": "o2", "status": "open" })),
+    ]);
+    k.refs_block_at_end = true;
+    k
+}
+
+#[test]
+fn deleting_a_template_unlinks_its_occurrences_with_the_deleters_rights() {
+    let k = series_to_delete();
+    k.order_as("worker", &json!([{ "op": "delete", "id": "s" }]))
+        .unwrap();
+    assert!(!k.objects.borrow().contains_key("s"));
+    for o in ["o1", "o2"] {
+        assert_eq!(k.refs(o, "series"), json!([]), "{o}");
+        assert_eq!(part(&k.obj(o), TASK).unwrap()["subject"], o);
+    }
+    // the unlinking was written in the deleter's identity
+    let unlinks: Vec<(&str, Value)> = k
+        .log
+        .borrow()
+        .iter()
+        .filter(|(_, ops)| ops.to_string().contains("\"unlink\""))
+        .cloned()
+        .collect();
+    assert_eq!(
+        unlinks,
+        vec![(
+            "worker",
+            json!([{ "op": "unlink", "id": "o1", "end": "series" }, { "op": "unlink", "id": "o2", "end": "series" }])
+        )]
+    );
+}
+
+#[test]
+fn an_occurrence_the_deleter_may_not_write_keeps_holding_the_template() {
+    let mut k = series_to_delete();
+    k.unwritable = ["o1".to_string()].into();
+    let e = err(k.order_as("worker", &json!([{ "op": "delete", "id": "s" }])));
+    assert_eq!(e["error_id"], "object.referenced");
+    assert_eq!(e["params"]["by"], "o1");
+    // nothing of the order stays
+    assert!(k.objects.borrow().contains_key("s"));
+    assert_eq!(k.refs("o2", "series"), json!(["s"]));
+    // and the hook tells which occurrence it left
+    let r = k
+        .hook(
+            "worker",
+            "onTaskDelete",
+            &json!({ "phase": "after", "on": "delete", "type": TASK, "id": "s", "op": { "op": "delete", "id": "s" } }),
+        )
+        .unwrap();
+    assert_eq!(r["left"], json!(["o1"]));
+    assert_eq!(r["unlinked"], json!(["o2"]));
+}
+
+#[test]
+fn a_frozen_occurrence_does_not_hold_the_template_and_keeps_its_reference() {
+    let k = series_to_delete();
+    k.freeze("o1");
+    k.order_as("worker", &json!([{ "op": "delete", "id": "s" }]))
+        .unwrap();
+    assert_eq!(k.refs("o1", "series"), json!(["s"]));
+    assert_eq!(k.refs("o2", "series"), json!([]));
+}
+
+#[test]
+fn detaching_the_task_type_or_deleting_a_task_without_occurrences_changes_nothing() {
+    let k = series_to_delete();
+    let detach = json!({ "phase": "after", "on": "delete", "type": TASK, "id": "s",
+        "op": { "op": "detach", "id": "s", "type": TASK } });
+    assert_eq!(
+        k.hook("worker", "onTaskDelete", &detach).unwrap(),
+        json!({ "changed": false })
+    );
+    let r = k
+        .hook(
+            "worker",
+            "onTaskDelete",
+            &json!({ "phase": "after", "on": "delete", "type": TASK, "id": "o2", "op": { "op": "delete", "id": "o2" } }),
+        )
+        .unwrap();
+    assert_eq!(r, json!({ "changed": false, "unlinked": [], "left": [] }));
+    assert_eq!(k.writes(), 0);
+}
+
+// ---------- a task's rights never delete another module's object ----------
+
+/// A world with `doc`: an object of the module `mail` (`mail:Mail`) carrying an open task, and
+/// `own`, a task of the module's own, both in the module's room `tasks`; `elsewhere`, a task in
+/// `r1`; `mailer`: the account of the carrier of `mail`.
+/// `mailread` reads mail objects, `maildel` also deletes them.
+fn mail_world() -> Kernel {
+    let mut k = world();
+    k.profiles
+        .insert("mailread", vec![(vec!["read"], vec!["mail:Mail"])]);
+    k.profiles.insert(
+        "maildel",
+        vec![(vec!["read", "write", "delete"], vec!["mail:Mail"])],
+    );
+    k.add_task(
+        "doc",
+        ROOM_TASKS,
+        json!({ "subject": "reply", "status": "open" }),
+        json!({}),
+    );
+    k.objects.borrow_mut().get_mut("doc").unwrap()["parts"]
+        .as_array_mut()
+        .unwrap()
+        .push(json!({ "type": "mail:Mail", "attributes": {} }));
+    k.add_task(
+        "own",
+        ROOM_TASKS,
+        json!({ "subject": "own", "status": "open" }),
+        json!({}),
+    );
+    k.add_task(
+        "elsewhere",
+        "r1",
+        json!({ "subject": "elsewhere", "status": "open" }),
+        json!({}),
+    );
+    k.objects
+        .borrow_mut()
+        .insert("mailer".into(), carrier("mailer", "mail"));
+    k.placements
+        .borrow_mut()
+        .insert("mailer".into(), vec![(ROOT.to_string(), String::new())]);
+    k.assign("mailer", "reader", ROOT);
+    k.assign("mailer", "mailread", ROOT);
+    k
+}
+
+fn delete_as(k: &Kernel, who: &'static str, id: &str) -> Result<Value, String> {
+    k.order_as(who, &json!([{ "op": "delete", "id": id }]))
+}
+
+#[test]
+fn whoever_may_delete_a_task_of_the_modules_own_deletes_it() {
+    let k = mail_world();
+    delete_as(&k, "worker", "own").unwrap();
+    assert!(!k.objects.borrow().contains_key("own"));
+    // workers delete only in the module's rooms: elsewhere it takes a right at that room
+    assert_eq!(
+        err_id(delete_as(&k, "worker", "elsewhere")),
+        "rights.denied"
+    );
+    assert!(k.objects.borrow().contains_key("elsewhere"));
+}
+
+#[test]
+fn a_tasks_rights_alone_never_delete_another_modules_object() {
+    // the type of the other module hidden from the worker, or seen without the right to delete it
+    for read in [false, true] {
+        let k = mail_world();
+        if read {
+            k.assign("worker", "mailread", ROOT);
+        }
+        let e = err(delete_as(&k, "worker", "doc"));
+        assert_eq!(
+            (e["error_id"].clone(), e["status"].clone()),
+            (json!("tasks.delete_reserved"), json!(422)),
+            "read: {read}"
+        );
+        // the modules are named only to who sees them
+        let modules = if read { json!(["mail"]) } else { json!([]) };
+        assert_eq!(
+            e["params"],
+            json!({ "id": "doc", "modules": modules }),
+            "read: {read}"
+        );
+        assert!(k.objects.borrow().contains_key("doc"));
+    }
+}
+
+#[test]
+fn the_right_to_delete_the_other_type_or_that_modules_carrier_deletes_the_object() {
+    let k = mail_world();
+    k.assign("worker", "maildel", ROOT);
+    delete_as(&k, "worker", "doc").unwrap();
+    assert!(!k.objects.borrow().contains_key("doc"));
+    // the carrier of mail, with no right to delete on its own here: the guard lets it pass
+    let k = mail_world();
+    let before = json!({ "phase": "before", "on": "delete", "type": TASK, "id": "doc",
+        "op": { "op": "delete", "id": "doc" } });
+    assert_eq!(
+        k.hook("mailer", "onTaskDelete", &before).unwrap(),
+        json!({ "changed": false })
+    );
+    // the carrier of a module the object has nothing of is refused
+    k.objects
+        .borrow_mut()
+        .insert("crm".into(), carrier("crm", "crm"));
+    k.placements
+        .borrow_mut()
+        .insert("crm".into(), vec![(ROOT.to_string(), String::new())]);
+    k.assign("crm", "reader", ROOT);
+    k.assign("crm", "mailread", ROOT);
+    assert_eq!(
+        err_id(k.hook("crm", "onTaskDelete", &before)),
+        "tasks.delete_reserved"
+    );
+    // the module's own account is no carrier of the other module: its rights on tasks never
+    // delete the object
+    assert_eq!(
+        err_id(k.hook(SYSTEM, "onTaskDelete", &before)),
+        "tasks.delete_reserved"
+    );
+    assert_eq!(
+        err_id(delete_as(&k, SYSTEM, "doc")),
+        "tasks.delete_reserved"
+    );
+    assert!(k.objects.borrow().contains_key("doc"));
+    // detaching the task is checked elsewhere
+    let detach = json!({ "phase": "before", "on": "delete", "type": TASK, "id": "doc",
+        "op": { "op": "detach", "id": "doc", "type": TASK } });
+    assert!(k.hook("worker", "onTaskDelete", &detach).is_ok());
 }

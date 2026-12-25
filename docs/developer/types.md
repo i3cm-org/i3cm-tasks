@@ -24,6 +24,24 @@ for), is not escalated, gets `doneAt`, and a series goes on with its next occurr
 cases. Setting a closed task back to `open`, `in_progress` or `waiting` opens it again and clears
 `doneAt`.
 
+**Frozen after 30 days** (since 0.8.0-alpha.3). The daily schedule `freezeClosed` freezes every
+whole tree of tasks (a top task with all its subtasks) once all of it has been closed for 30 days:
+counted from `doneAt`, for a task created closed from its creation. From then on the tree can no
+longer be reopened or changed; open a new task instead. Left alone: the template and the current
+occurrence of a running series (until the series ends), tasks with a `role`, tasks on objects of
+another module. A reference from a frozen task (`concerns`, `assignees`, `escalateTo`, `editor`,
+`series`) holds nothing back from being deleted. See
+[operations](operations.md#freezeclosed).
+
+**Deleting another module's object** (since 0.8.0-alpha.3): deleting an object that carries types
+of other modules needs the right to delete one of those, or that module's carrier; a task's rights
+alone never delete another module's object (`tasks.delete_reserved`,
+[operations](operations.md#ontaskdelete-object-hook)).
+
+**Deleting a template** (since 0.8.0-alpha.3) dissolves its series: `onTaskDelete` unlinks
+`series` at every occurrence the deleter may write, in the same order; the occurrences stay as
+single tasks ([operations](operations.md#ontaskdelete-object-hook)).
+
 **Due on a day** (since 0.7.0-alpha.3; without a mirror in `due` since 0.7.0-alpha.4). A task is
 due either at a time (`due`) or on a day without a time (`dueDate`, `"2026-12-24"`), never both:
 `checkTasks` refuses an order that leaves a task with both (422 `tasks.due_and_due_date`). To turn one into the
@@ -136,7 +154,10 @@ record `tasks:Escalation` (as the account of `tasks`, so the module needs no rig
 
 **Deleting an object that carries a task.** The kernel asks `delete` on every type of an object it
 deletes, the marker included. Either detach `tasks:Task` first (in the same order, before the
-`delete`; the marker goes with it), or give the module's account `delete` on `tasks:Open` too.
+`delete`; the marker goes with it), or give the module's account `delete` on `tasks:Open` too. Since
+0.8.0-alpha.3 the hook `onTaskDelete` also asks, before the delete, that the deleter may delete
+one of your module's types on the object (or is your carrier): `delete` on `tasks:Task` alone does
+not delete your object.
 
 ### Rights
 

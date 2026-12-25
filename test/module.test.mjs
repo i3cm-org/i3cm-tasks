@@ -107,7 +107,7 @@ test("assignee and escalation act only at tasks-trays", () => {
   }
 });
 
-test("every operation a hook runs is for hooks only, only onTaskStep and escalate impersonate, none is a data source, setParent, trayRooms and hasParent are not declared", () => {
+test("every operation a hook runs is for hooks only, only onTaskStep, onTaskDelete, escalate and freezeClosed impersonate, none is a data source, setParent, trayRooms and hasParent are not declared", () => {
   const ops = entries(moduleTs, "operations");
   // whatever a hook or a lifecycle hook names, and nothing a schedule names
   const hooked = new Set([...stripComments(moduleTs).matchAll(/\bop:\s*"([^"]+)"/g)].map((m) => m[1]));
@@ -115,8 +115,9 @@ test("every operation a hook runs is for hooks only, only onTaskStep and escalat
   assert.ok(schedules, "module.ts declares schedules");
   const scheduled = new Set([...schedules[0].matchAll(/\bop:\s*"([^"]+)"/g)].map((m) => m[1]));
   assert.ok(scheduled.has("escalate"), "the schedule runs escalate");
+  assert.ok(scheduled.has("freezeClosed"), "the schedule runs freezeClosed");
   for (const name of scheduled) hooked.delete(name);
-  for (const name of ["onTaskStep", "checkTasks", "onSeriesStart", "onSeriesEnd", "unlinkRoleSeries", "markOpenTasks"]) {
+  for (const name of ["onTaskStep", "checkTasks", "onSeriesStart", "onSeriesEnd", "unlinkRoleSeries", "markOpenTasks", "onTaskDelete"]) {
     assert.ok(hooked.has(name), `${name} is run by a hook`);
   }
   for (const name of hooked) {
@@ -129,10 +130,13 @@ test("every operation a hook runs is for hooks only, only onTaskStep and escalat
   // onTaskStep settles a task's state as the module's carrier; escalate only tells whether it
   // runs as the module's account; checkTasks only reads
   assert.match(ops.get("onTaskStep"), /impersonates:\s*\["system"\]/);
-  assert.match(ops.get("escalate"), /impersonates:\s*\["system"\]/);
-  assert.doesNotMatch(ops.get("escalate"), /\bhookOnly\b/);
+  // escalate and freezeClosed only tell whether they run as the module's account
+  for (const name of ["escalate", "freezeClosed"]) {
+    assert.match(ops.get(name), /impersonates:\s*\["system"\]/, name);
+    assert.doesNotMatch(ops.get(name), /\bhookOnly\b/, name);
+  }
   for (const [name, def] of ops) {
-    if (name !== "onTaskStep" && name !== "escalate") assert.doesNotMatch(def, /\bimpersonates\b/, name);
+    if (!["onTaskStep", "onTaskDelete", "escalate", "freezeClosed"].includes(name)) assert.doesNotMatch(def, /\bimpersonates\b/, name);
   }
   for (const name of ["onDone", "checkRule"]) assert.equal(ops.has(name), false, `${name} is gone`);
   assert.doesNotMatch(block(moduleTs, "operations"), /\bdataSource\b/);
@@ -182,9 +186,10 @@ test("one hook runs after every step of a task, before an update and a detach, a
     /\{\s*type:\s*"tasks:Task",\s*phase:\s*"transaction",\s*on:\s*\[[^\]]*"part"[^\]]*\],\s*op:\s*"checkTasks"\s*\}/,
   );
   assert.doesNotMatch(hooks, /phase:\s*"commit"/);
-  // the only `before` hooks: the checks on the state before an update and a detach
+  // the only `before` hooks: the checks on the state before an update, a detach and a delete
   const before = [...hooks.matchAll(/\{[^{}]*phase:\s*"before"[^{}]*\}/g)].map((m) => m[0]);
-  assert.equal(before.length, 2);
+  assert.equal(before.length, 3);
+  assert.match(before[2], /type:\s*"tasks:Task",\s*on:\s*"delete",\s*phase:\s*"before",\s*op:\s*"onTaskDelete"/);
   for (const [i, on] of ["update", "detach"].entries()) {
     assert.match(before[i], new RegExp(`type:\\s*"tasks:Task",\\s*on:\\s*"${on}",\\s*phase:\\s*"before",\\s*op:\\s*"onTaskStep"`));
   }
@@ -280,4 +285,41 @@ test("node attributes name only names of the node's type, its supertypes or its 
   // an attachable facet's attributes are filters only, never node paths
   assert.ok(!known("Task").has("escalationAt"));
   assert.ok(known("Deadline").has("status"));
+});
+
+test("closed trees are frozen daily by the module's account, with freeze only on the module's own types", () => {
+  const schedules = /^export\s+const\s+schedules\b.*$/m.exec(stripComments(moduleTs))[0];
+  assert.match(schedules, /\{\s*op:\s*"freezeClosed",\s*rrule:\s*"FREQ=DAILY"\s*\}/);
+  const profiles = block(moduleTs, "profiles");
+  const rights = (name) => profiles.match(new RegExp(`name:\\s*"${name}"[\\s\\S]*?\\] \\},`))[0];
+  const freeze = [...rights("system").matchAll(/\{[^{}]*"freeze"[^{}]*\}/g)].map((m) => m[0]);
+  assert.equal(freeze.length, 2);
+  for (const [i, room] of ["tasks", "tasks-trays"].entries()) {
+    assert.match(freeze[i], new RegExp(`art:\\s*\\["freeze"\\],\\s*types:\\s*\\["tasks:Task", "tasks:Deadline", "tasks:Escalation"\\],\\s*room:\\s*"${room}"`));
+  }
+  // nobody else is given freeze by this module
+  for (const name of ["reader", "worker", "assignee", "escalation"]) assert.doesNotMatch(rights(name), /"freeze"/, name);
+});
+
+test("deleting a task runs onTaskDelete before and after the delete", () => {
+  const hooks = block(moduleTs, "hooks");
+  assert.match(entries(moduleTs, "operations").get("onTaskDelete"), /impersonates:\s*\["system"\]/);
+  assert.match(hooks, /\{\s*type:\s*"tasks:Task",\s*on:\s*"delete",\s*phase:\s*"after",\s*op:\s*"onTaskDelete"\s*\}/);
+});
+
+test("delete of the workers and freeze are given only at the module's rooms, never at root", () => {
+  const profiles = block(moduleTs, "profiles");
+  const rights = (name) => [...profiles.match(new RegExp(`name:\\s*"${name}"[\\s\\S]*?\\] \\},`))[0].matchAll(/\{\s*sign:[^{}]*\}/g)].map((m) => m[0]);
+  for (const name of ["reader", "worker", "assignee", "escalation", "system"]) {
+    for (const r of rights(name)) {
+      if (/"freeze"/.test(r)) assert.match(r, /room:\s*"tasks(-trays)?"/, `${name}: ${r}`);
+      if (name !== "system" && /"delete"/.test(r)) assert.match(r, /room:\s*"tasks(-trays)?"/, `${name}: ${r}`);
+    }
+  }
+  // the worker deletes all four types in both rooms
+  for (const room of ["tasks", "tasks-trays"]) {
+    assert.ok(rights("worker").some((r) => /art:\s*\["delete"\]/.test(r) && r.includes(`room: "${room}"`) && /"tasks:Task", "tasks:Deadline", "tasks:Open", "tasks:Escalation"/.test(r)), room);
+  }
+  // the module's account attaches and detaches the marker and the record at tasks in any room
+  assert.ok(rights("system").some((r) => /art:\s*\["create", "delete"\],\s*types:\s*\["tasks:Open", "tasks:Escalation"\],\s*room:\s*"root"/.test(r)));
 });

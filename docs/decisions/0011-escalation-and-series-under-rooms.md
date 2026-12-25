@@ -53,7 +53,10 @@ by a profile of another module; a frozen task cannot be changed or receive new s
   [0013](0013-next-occurrence-in-the-same-rooms.md).)*
 - **Blocking or limiting freezing instead of skipping:** not chosen; forbidding freezing or limiting it
   by a hook to completed tasks would constrain other modules without a concrete need. A hook on freezing
-  may follow once tasks are actually frozen in practice.
+  may follow once tasks are actually frozen in practice. *(Since 0.8.0-alpha.1 the marker
+  `tasks:Open`, `@noFreeze`, keeps open tasks from being frozen; since 0.8.0-alpha.3 the module
+  freezes trees closed for 30 days itself:
+  [0015](0015-closed-trees-freeze-and-templates-dissolve.md).)*
 - **A separate series template in a parking room:** not needed; the template is the first real task.
 
 ## Consequences

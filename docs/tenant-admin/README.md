@@ -36,7 +36,7 @@ profile of that module; the module's documentation names it.
 | Profile | Grants (0.6.0) | Give it to |
 |---|---|---|
 | `tasks:reader` | read on all tasks and deadlines in the tenant | people who must see all tasks without changing them (controlling, auditors) |
-| `tasks:worker` | everything of `tasks:reader`, and write, create and delete on all tasks and deadlines; no longer place or remove | people who create, assign and manage tasks for others (team leads, dispatchers, the office) |
+| `tasks:worker` | everything of `tasks:reader`, and write and create on all tasks and deadlines; delete only in the module's rooms `tasks` and `tasks-trays` (since 0.8.0-alpha.3); no longer place or remove | people who create, assign and manage tasks for others (team leads, dispatchers, the office) |
 | `tasks:assignee` | read and write on tasks and deadlines in the module room `tasks-trays`, where this version places nothing: in practice nothing | nobody for now; see below |
 | `tasks:escalation` | read on tasks and deadlines in `tasks-trays`: in practice nothing | nobody for now; see below |
 | `tasks:system` | what `tasks:worker` may, and read on accounts and groups (`base:Carrier`) | nobody: it belongs to the module's account |
@@ -185,7 +185,8 @@ date. The supported rules are listed under [supported rules](../developer/operat
   cause, then resume it with `POST /v1/generators/{id}/resume` (missed runs are not made up), or let
   someone adopt the series.
 - **Ending a series.** Empty the rule on the template or delete the template; an `UNTIL` or `COUNT` in
-  the rule ends it as well. Freezing the template, or the parent task of the current occurrence,
+  the rule ends it as well. Deleting the template (since 0.8.0-alpha.3) also unlinks the occurrences
+  the deleting person may write; they stay as single tasks. Freezing the template, or the parent task of the current occurrence,
   ends it too: the generator is removed, and completing says `"frozen": true`
   ([frozen series](../developer/operations.md#frozen-series)).
 - **Where the next occurrence goes (0.6.0).** In a room of the completed occurrence that the person
@@ -232,6 +233,11 @@ date. The supported rules are listed under [supported rules](../developer/operat
   It shows what the user may read, like the views.
 - **Subtasks** below every task: a project is a task with subtasks, a checklist is the ordered list of a
   task's subtasks. Subtasks live and are deleted with their task.
+- **Closed tasks freeze after 30 days** (since 0.8.0-alpha.3). Once a task and all its subtasks have
+  been closed for 30 days, the module freezes them together, once a day: they can no longer be
+  reopened or changed; open a new task instead. A project with one open or recently closed
+  subtask waits as a whole; the template of a running series waits until the series ends. A frozen
+  task no longer keeps the documents, people or groups it names from being deleted.
 
 What the screens look like and how module authors extend them is in [../developer/ui.md](../developer/ui.md).
 
@@ -248,6 +254,10 @@ those rooms. For tenant administrators this means:
   accounts — read and write on it and its subtasks by assigning it, but only rights they hold
   themselves.
 - Rights on a task, including delete and freeze, reach its subtasks.
+- Since 0.8.0-alpha.3 `tasks:worker` deletes tasks only in the module's rooms `tasks` and
+  `tasks-trays`. A task in another room (beside a document, in a project's room) is deleted by
+  someone with a right to delete at that room, for example a profile of the module that owns the
+  room. Detaching the escalation record of such a task to arm it again needs the same.
 - Deleting an account or group that holds trays is not blocked by them.
 
 This is not part of 0.6.0; see decisions

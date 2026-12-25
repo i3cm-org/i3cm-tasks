@@ -81,10 +81,10 @@ No profile carries a condition or a minus right; the kernel 0.12 refuses a packa
 | Profile | Rights |
 |---|---|
 | `tasks:reader` | read `tasks:Task`, `tasks:Deadline` in `root` |
-| `tasks:worker` | includes `reader`; write, create, delete on both types in `root`; no place or remove |
+| `tasks:worker` | includes `reader`; write, create on both types in `root`; delete on the module's types only in `tasks` and `tasks-trays`; no place or remove |
 | `tasks:assignee` | read and write both types in `tasks-trays` |
 | `tasks:escalation` | read both types in `tasks-trays` |
-| `tasks:system` | includes `worker`; read `base:Carrier` and `base:Registered` in `root` (only for the module's carrier) |
+| `tasks:system` | includes `worker`; read `base:Carrier` and `base:Registered`, create and delete `tasks:Open` and `tasks:Escalation` in `root` (only for the module's carrier); freeze on the module's types only in `tasks` and `tasks-trays` |
 
 In this interim version nothing is placed in `tasks-trays`, so `assignee` and `escalation` give
 nothing in practice: assigning a task gives no access until the next version
@@ -128,6 +128,8 @@ either of two attributes.
    task; it carries `expectVersions`, so it happens once.
 5. Emptying the rule or deleting the template leaves `@seriesRoot`; `onSeriesEnd` removes the
    generator. `UNTIL` and `COUNT` end the series the same way.
+6. Deleting the template dissolves the series: `onTaskDelete` unlinks `series` at the occurrences
+   the deleter may write, in the same order; they stay as single tasks.
 
 **Escalation.** Every hour `escalate` runs as `tasks:system`. It finds open, not yet escalated
 deadlines against us whose reminder date has come (or, without one, whose due date has passed)
@@ -137,6 +139,11 @@ the record `tasks:Escalation` (when, to whom, why), and its `escalateTo` carrier
 others go on. The run begins no task after 4 s of its 10 s; the rest follows in the next run.
 After that, with the rest of the call, the run turns the `escalatedAt` of earlier versions into
 the record, in sections of one transaction each.
+
+**Freezing.** Every day `freezeClosed` runs as `tasks:system` and freezes each whole tree of tasks
+closed for 30 days (a top task with all its subtasks), one transaction per tree, never a subtask on
+its own and never the template or current occurrence of a running series, a task with a role, or a
+task on another module's object. The run begins no tree after 4 s; the next day goes on.
 
 **Deadlines.** A deadline is not an object of its own: `tasks:Deadline` is attached to a task
 (`@requires(Task)`). Its date is the task's `due`. The views `deadlines` and `deadlineReminders`
@@ -148,6 +155,7 @@ carries it over to the next occurrence.
 | Limit | Value | Source |
 |---|---|---|
 | Escalation per run | no task begun after 4 s of the call (the rest in the next run) | `ESCALATE_UNTIL_MS` in `ops/logic/src/lib.rs` |
+| Freezing per run | no tree begun after 4 s of the call; trees of more than 500 tasks are skipped | `FREEZE_UNTIL_MS`, `FREEZE_TREE_MAX` in `ops/logic/src/lib.rs` |
 | Migration of `escalatedAt` per section | 300 tasks in one transaction, orders of 25, written for half of the time left until 9 s of the call; tasks of a refused section one by one for at most 1 s | `MIGRATE_SECTION`, `MIGRATE_BATCH`, `MIGRATE_DONE_MS`, `MIGRATE_ALONE_MS` |
 | Delay of a pending next occurrence | up to one hour (generator rule `FREQ=HOURLY`) | `GENERATOR_RULE` |
 | Search for the next date of a rule | 1,000 periods; none found ends the series | `Rule::next_after` |

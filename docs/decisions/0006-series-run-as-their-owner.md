@@ -15,6 +15,8 @@ completing a task (often an assignee) may not be allowed to create tasks at all.
 1. Whoever sets the rule owns the series. Setting it creates one generator of the module per series
    (`series:<template id>`), running an operation of the module hourly in the owner's identity, with the
    owner's rights at the time of each run. Emptying the rule or deleting the template removes it.
+   *(Refined in [0015](0015-closed-trees-freeze-and-templates-dissolve.md): deleting the template also
+   unlinks `series` at the occurrences the deleter may write, in the deleting order.)*
 2. Starting a series needs the right to create a task beside the template (asked of the kernel as
    `may(<template>, "create@tasks:Task")`); drone accounts cannot own one.
 3. When the owner completes a task without a deadline and may create tasks, the next occurrence is
@@ -25,7 +27,8 @@ completing a task (often an assignee) may not be allowed to create tasks at all.
    the right to create tasks, and replaces the generator by one in the caller's identity.
 5. Series from before generators existed are not continued silently: completing one of their tasks
    answers that the series needs adoption.
-6. The module's own account no longer writes occurrences; it only escalates.
+6. The module's own account no longer writes occurrences; it only escalates. *(Since 0.8.0-alpha.3 it
+   also freezes closed trees of tasks, [0015](0015-closed-trees-freeze-and-templates-dissolve.md).)*
 
 ## Alternatives considered
 
