@@ -469,7 +469,19 @@ struct Kernel {
     tx_ttl_max: u64,
     /// Queries on this type are refused (`query.bad_filter`).
     refuse_query: Option<&'static str>,
+    /// (clone, source, values taken over) of every object the last `clone` operation made, the
+    /// clone first, then its parts.
+    clones: RefCell<Vec<(String, String, Value)>>,
 }
+
+/// Facets a clone leaves out: marked `@noClone` (the marker is `@noFreeze` as well).
+const NO_CLONE_TYPES: [&str; 3] = [OPEN, ESCALATION, TRAY];
+/// Attributes of `tasks:Task` a clone does not take over (`@noClone`).
+const NO_CLONE_ATTRS: [&str; 3] = ["doneAt", "advancedAt", "escalatedAt"];
+/// Ends of `tasks:Task` a clone does not take over (`@noClone`); `parent` is the clone's own.
+const NO_CLONE_ENDS: [&str; 3] = ["series", "current", "parent"];
+/// The kernel's limit of parts per clone.
+const MAX_CLONE_PARTS: usize = 10_000;
 
 struct As<'a> {
     k: &'a Kernel,
@@ -1588,6 +1600,13 @@ impl<'a> As<'a> {
                         note(&id, "create");
                     }
                 }
+                "clone" => {
+                    for (id, _, _) in k.clones.borrow().iter() {
+                        if task_now(id) {
+                            note(id, "create");
+                        }
+                    }
+                }
                 "update" | "unlink" => {
                     let id = local(&op["id"]);
                     if task_now(&id) {
@@ -1689,6 +1708,19 @@ impl<'a> As<'a> {
                         &id,
                         json!({ "op": { "op": "create", "types": op["types"] } }),
                     ));
+                }
+                // the create hooks of every object of the clone, with the values taken over and
+                // the object's own source
+                "clone" => {
+                    for (id, src, types) in k.clones.borrow().iter() {
+                        if types.get(TASK).is_some() {
+                            calls.push(hook(
+                                "create",
+                                id,
+                                json!({ "op": { "op": "create", "types": types }, "clonedFrom": src }),
+                            ));
+                        }
+                    }
                 }
                 "update" => {
                     let id = local(&op["id"]);
@@ -2015,6 +2047,26 @@ impl<'a> As<'a> {
                     k.objects.borrow_mut().insert(id.clone(), o);
                     created.insert(op["ref"].as_str().unwrap().to_string(), json!(id));
                 }
+                "clone" => {
+                    // `{"op": "clone", "id", "ref", "room"?}`, as the kernel documents it
+                    let src = resolve(created, &op["id"]);
+                    if !k.objects.borrow().contains_key(&src)
+                        || !k.can(self.who, "read", &src, None)
+                    {
+                        return Err(not_found());
+                    }
+                    let room = op["room"].as_str().map(|r| {
+                        created
+                            .get(r)
+                            .and_then(Value::as_str)
+                            .map(String::from)
+                            .unwrap_or_else(|| k.room_named(r))
+                    });
+                    let mut made = vec![];
+                    let id = self.clone_one(&src, room.as_deref(), None, &mut made)?;
+                    created.insert(op["ref"].as_str().unwrap().to_string(), json!(id));
+                    *k.clones.borrow_mut() = made;
+                }
                 "link" => {
                     let end = op["reference"]
                         .as_str()
@@ -2271,6 +2323,93 @@ impl<'a> As<'a> {
             }
         }
         Ok(())
+    }
+
+    /// One object of a clone and, below it, its parts (subtasks): the types the caller reads less the
+    /// facets marked `@noClone`, the values less the attributes marked so, the ends the source holds
+    /// less those marked so, and a link `clonedFrom` to the source. The clone needs `create` on
+    /// every type taken over in the target room (without rooms: a creator). A part hangs at the
+    /// clone of its whole and lies where it does. Not frozen.
+    fn clone_one(
+        &self,
+        src: &str,
+        room: Option<&str>,
+        whole: Option<&str>,
+        made: &mut Vec<(String, String, Value)>,
+    ) -> Result<String, String> {
+        let k = self.k;
+        if made.len() > MAX_CLONE_PARTS {
+            return Err(json!({ "error_id": "clone.too_many_parts", "status": 409, "params": { "max": MAX_CLONE_PARTS } }).to_string());
+        }
+        let o = k.obj(src);
+        let mut types = Map::new();
+        for p in o["parts"].as_array().into_iter().flatten() {
+            let t = p["type"].as_str().unwrap();
+            if NO_CLONE_TYPES.contains(&t) || (k.world && !k.can(self.who, "read", src, Some(t))) {
+                continue;
+            }
+            let mut values = p["attributes"].as_object().cloned().unwrap_or_default();
+            if t == TASK {
+                for a in NO_CLONE_ATTRS {
+                    values.remove(a);
+                }
+            }
+            types.insert(t.to_string(), Value::Object(values));
+        }
+        let room = room
+            .map(String::from)
+            .or_else(|| k.rooms_of(whole.unwrap_or(src)).into_iter().next())
+            .unwrap_or_else(|| ROOT.to_string());
+        let allowed = if k.world {
+            types
+                .keys()
+                .all(|t| k.granted(self.who, "create", t, std::slice::from_ref(&room)))
+        } else {
+            k.creators.contains(self.who)
+        };
+        if !allowed {
+            return Err(kernel_error("rights.denied"));
+        }
+        *k.created.borrow_mut() += 1;
+        let id = format!("new-{}", k.created.borrow());
+        let mut refs = Map::new();
+        for (end, targets) in o["references"].as_object().into_iter().flatten() {
+            if held_ends(TASK).contains(&end.as_str()) && !NO_CLONE_ENDS.contains(&end.as_str()) {
+                refs.insert(end.clone(), targets.clone());
+            }
+        }
+        if let Some(w) = whole {
+            refs.insert("parent".into(), json!([w]));
+        }
+        refs.insert("clonedFrom".into(), json!([src]));
+        let parts: Vec<Value> = types
+            .iter()
+            .map(|(t, a)| json!({ "type": t, "attributes": a }))
+            .collect();
+        let mut c = json!({ "id": id, "parts": parts, "references": refs, "_version": 1 });
+        if k.world {
+            let origin = if whole.is_some() { "whole" } else { "" };
+            k.placements
+                .borrow_mut()
+                .insert(id.clone(), vec![(room.clone(), origin.to_string())]);
+        } else {
+            c["room"] = json!(room);
+        }
+        k.objects.borrow_mut().insert(id.clone(), c);
+        made.push((id.clone(), src.to_string(), Value::Object(types)));
+        let mut subs: Vec<String> = k
+            .objects
+            .borrow()
+            .iter()
+            .filter(|(_, x)| first(x, "parent").as_deref() == Some(src))
+            .map(|(i, _)| i.clone())
+            .filter(|i| !k.world || k.can(self.who, "read", i, None))
+            .collect();
+        subs.sort();
+        for sub in subs {
+            self.clone_one(&sub, Some(&room), Some(&id), made)?;
+        }
+        Ok(id)
     }
 
     /// Like the kernel: a detached type may leave no live reference it holds behind.
@@ -9835,4 +9974,255 @@ fn the_migration_sends_no_order_past_its_window_and_ends_what_it_wrote() {
     k.tx_order_ms = 0;
     run_escalate(&k);
     assert_eq!(migrated(&k), MIGRATE_SECTION);
+}
+
+/// Cloning (kernel feature `clone`): the kernel leaves out the facets, attributes and ends marked
+/// `@noClone` and runs the create hooks of every object of the clone with `clonedFrom`.
+fn clone_op(src: &str) -> Value {
+    json!([{ "op": "clone", "id": src, "ref": "c", "room": "tasks" }])
+}
+
+/// The id of the clone the last `clone` operation made, and those of its parts.
+fn clone_ids(k: &Kernel) -> Vec<String> {
+    k.clones
+        .borrow()
+        .iter()
+        .map(|(id, _, _)| id.clone())
+        .collect()
+}
+
+#[test]
+fn a_clone_of_a_closed_escalated_task_starts_open_without_its_run() {
+    let k = world();
+    k.add_task(
+        "t",
+        ROOM_TASKS,
+        json!({ "subject": "Report", "status": "done", "doneAt": "2026-12-01T10:00:00Z",
+                "advancedAt": "2026-12-01T10:00:00Z", "escalatedAt": "2026-11-30T08:00:00Z",
+                "due": "2026-11-30T00:00:00Z", "origin": "meeting" }),
+        json!({ "assignees": ["h"] }),
+    );
+    k.objects.borrow_mut().get_mut("t").unwrap()["parts"]
+        .as_array_mut()
+        .unwrap()
+        .push(json!({ "type": ESCALATION, "attributes": { "escalationAt": "2026-11-30T09:00:00Z", "escalationReason": "overdue" } }));
+    k.order_as("worker", &clone_op("t")).unwrap();
+    let c = clone_ids(&k)[0].clone();
+    let task = part(&k.obj(&c), TASK).cloned().unwrap();
+    assert_eq!(task["status"], "open");
+    for a in ["doneAt", "advancedAt", "escalatedAt"] {
+        assert!(task.get(a).is_none_or(Value::is_null), "{a}");
+    }
+    // what is not the run comes along: the subject, the due date, where it came from, the assignees
+    assert_eq!(task["subject"], "Report");
+    assert_eq!(task["due"], "2026-11-30T00:00:00Z");
+    assert_eq!(task["origin"], "meeting");
+    assert_eq!(k.refs(&c, "assignees"), json!(["h"]));
+    // the copy is open work: it carries the marker, and no escalation
+    assert!(part(&k.obj(&c), OPEN).is_some());
+    assert!(part(&k.obj(&c), ESCALATION).is_none());
+    // the source is left as it was
+    assert_eq!(k.attr("t", "status"), "done");
+    assert!(part(&k.obj("t"), ESCALATION).is_some());
+}
+
+#[test]
+fn a_clone_of_a_waiting_task_is_open_and_waits_for_nobody() {
+    let k = world();
+    k.add_task(
+        "t",
+        ROOM_TASKS,
+        json!({ "subject": "s", "status": "waiting", "waitingFor": "the customer" }),
+        json!({}),
+    );
+    k.order_as("worker", &clone_op("t")).unwrap();
+    let c = clone_ids(&k)[0].clone();
+    assert_eq!(k.attr(&c, "status"), "open");
+    assert!(k.attr(&c, "waitingFor").is_null());
+    assert_eq!(k.attr("t", "waitingFor"), "the customer");
+}
+
+#[test]
+fn a_clone_of_an_open_task_is_written_no_more_than_the_marker() {
+    let k = world();
+    k.add_task(
+        "t",
+        ROOM_TASKS,
+        json!({ "subject": "s", "status": "open", "plannedAt": "2026-12-28T09:00:00Z" }),
+        json!({}),
+    );
+    k.order_as("worker", &clone_op("t")).unwrap();
+    let c = clone_ids(&k)[0].clone();
+    assert_eq!(k.attr(&c, "status"), "open");
+    assert_eq!(k.attr(&c, "plannedAt"), "2026-12-28T09:00:00Z");
+    assert!(part(&k.obj(&c), OPEN).is_some());
+    // no update of the task part: only the marker was attached
+    let updates = k
+        .log
+        .borrow()
+        .iter()
+        .flat_map(|(_, ops)| ops.as_array().cloned().unwrap_or_default())
+        .filter(|op| op["op"] == "update" && op["id"] == c.as_str())
+        .count();
+    assert_eq!(updates, 0);
+}
+
+#[test]
+fn a_clone_of_a_project_opens_every_cloned_subtask() {
+    let k = world();
+    k.add_task(
+        "p",
+        ROOM_TASKS,
+        json!({ "subject": "Move", "status": "in_progress" }),
+        json!({}),
+    );
+    k.add_task(
+        "s1",
+        ROOM_TASKS,
+        json!({ "subject": "Pack", "status": "done", "doneAt": "2026-12-01T10:00:00Z" }),
+        json!({ "parent": ["p"] }),
+    );
+    k.add_task(
+        "s2",
+        ROOM_TASKS,
+        json!({ "subject": "Carry", "status": "cancelled", "doneAt": "2026-12-02T10:00:00Z" }),
+        json!({ "parent": ["p"] }),
+    );
+    k.order_as("worker", &clone_op("p")).unwrap();
+    let ids = clone_ids(&k);
+    assert_eq!(ids.len(), 3, "the clone and its two subtasks");
+    let (c, parts) = (&ids[0], &ids[1..]);
+    for id in &ids {
+        assert_eq!(k.attr(id, "status"), "open", "{id}");
+        assert!(k.attr(id, "doneAt").is_null(), "{id}");
+        assert!(part(&k.obj(id), OPEN).is_some(), "{id}");
+    }
+    for id in parts {
+        assert_eq!(k.refs(id, "parent"), json!([c]));
+    }
+    // each cloned part links to its own source part
+    let sources: Vec<String> = k
+        .clones
+        .borrow()
+        .iter()
+        .map(|(_, s, _)| s.clone())
+        .collect();
+    assert_eq!(sources, ["p", "s1", "s2"]);
+    for id in ["s1", "s2"] {
+        assert_eq!(k.refs(id, "parent"), json!(["p"]));
+        assert!(part(&k.obj(id), OPEN).is_none());
+    }
+}
+
+#[test]
+fn a_clone_of_an_occurrence_is_a_single_task_and_of_a_template_a_series_of_its_own() {
+    let k = world();
+    k.add_task(
+        "tpl",
+        ROOM_TASKS,
+        json!({ "subject": "Report", "status": "done", "recurrence": "FREQ=MONTHLY",
+                "doneAt": "2026-11-01T10:00:00Z", "advancedAt": "2026-11-01T10:00:00Z" }),
+        json!({ "current": ["occ"] }),
+    );
+    k.add_task(
+        "occ",
+        ROOM_TASKS,
+        json!({ "subject": "Report", "status": "open" }),
+        json!({ "series": ["tpl"] }),
+    );
+    k.order_as("worker", &clone_op("occ")).unwrap();
+    let single = clone_ids(&k)[0].clone();
+    assert_eq!(k.refs(&single, "series"), json!([]));
+    assert_eq!(k.occurrences("tpl"), ["occ"]);
+    k.order_as("worker", &clone_op("tpl")).unwrap();
+    let tpl = clone_ids(&k)[0].clone();
+    // the rule comes along, the current occurrence and the run of the old series do not
+    assert_eq!(k.attr(&tpl, "recurrence"), "FREQ=MONTHLY");
+    assert_eq!(k.refs(&tpl, "current"), json!([]));
+    assert_eq!(k.attr(&tpl, "status"), "open");
+    assert!(k.attr(&tpl, "advancedAt").is_null());
+    assert_eq!(k.refs("tpl", "current"), json!(["occ"]));
+}
+
+#[test]
+fn a_clone_keeps_the_deadline() {
+    let k = world();
+    k.add_task(
+        "t",
+        ROOM_TASKS,
+        json!({ "subject": "Appeal", "status": "done", "due": "2027-01-15T00:00:00Z",
+                "doneAt": "2026-12-20T10:00:00Z" }),
+        json!({}),
+    );
+    k.objects.borrow_mut().get_mut("t").unwrap()["parts"]
+        .as_array_mut()
+        .unwrap()
+        .push(json!({ "type": DEADLINE, "attributes": { "direction": "against_us", "reminderAt": "2027-01-08T00:00:00Z" } }));
+    k.order_as("worker", &clone_op("t")).unwrap();
+    let c = clone_ids(&k)[0].clone();
+    let deadline = part(&k.obj(&c), DEADLINE).cloned().unwrap();
+    assert_eq!(deadline["direction"], "against_us");
+    assert_eq!(deadline["reminderAt"], "2027-01-08T00:00:00Z");
+    assert_eq!(k.attr(&c, "due"), "2027-01-15T00:00:00Z");
+    assert_eq!(k.attr(&c, "status"), "open");
+}
+
+#[test]
+fn a_clone_needs_the_right_to_create_tasks() {
+    let k = world();
+    k.add_task(
+        "t",
+        ROOM_TASKS,
+        json!({ "subject": "s", "status": "done" }),
+        json!({}),
+    );
+    assert_eq!(
+        err_id(k.order_as("reader", &clone_op("t"))),
+        "rights.denied"
+    );
+    assert!(clone_ids(&k).is_empty());
+}
+
+#[test]
+fn a_clone_takes_the_role_over_without_its_writer_being_the_modules_carrier() {
+    let k = Kernel::with(vec![
+        attached(
+            "chan",
+            "dms:Channel",
+            json!({ "subject": "s", "status": "waiting", "role": "dms:stockResponsible" }),
+            json!({}),
+        ),
+        carrier("dms-carrier", "dms"),
+    ]);
+    let values = json!({ "subject": "s", "status": "waiting", "role": "dms:stockResponsible" });
+    let created = json!({ "phase": "after", "on": "create", "type": TASK, "id": "chan",
+        "op": { "op": "create", "types": { "dms:Channel": {}, TASK: values } } });
+    // a create that writes the role is the module's carrier's
+    assert_eq!(err_id(step(&k, "caller", &created)), "tasks.role_reserved");
+    // a clone takes the role over from its source: the kernel ran the source's checks
+    let mut cloned = created.clone();
+    cloned["clonedFrom"] = json!("source");
+    assert!(step(&k, "caller", &cloned).is_ok());
+    assert_eq!(k.attr("chan", "status"), "open");
+    assert_eq!(k.attr("chan", "role"), "dms:stockResponsible");
+    // the role's module must still be on the clone (a type the caller could not read is left out)
+    k.objects.borrow_mut().get_mut("chan").unwrap()["parts"]
+        .as_array_mut()
+        .unwrap()
+        .retain(|p| p["type"] != "dms:Channel");
+    assert_eq!(err_id(step(&k, "caller", &cloned)), "tasks.role_invalid");
+}
+
+#[test]
+fn clonedfrom_counts_only_for_a_create() {
+    assert!(is_clone(
+        &json!({ "op": { "op": "create" }, "clonedFrom": "x" })
+    ));
+    assert!(!is_clone(&json!({ "op": { "op": "create" } })));
+    assert!(!is_clone(
+        &json!({ "op": { "op": "create" }, "clonedFrom": "" })
+    ));
+    assert!(!is_clone(
+        &json!({ "op": { "op": "update" }, "clonedFrom": "x" })
+    ));
 }

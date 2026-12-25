@@ -1,12 +1,14 @@
 # i3cm-tasks
 
-**Version 0.8.0-alpha.2 needs kernel 0.13.0-alpha.2 or later.** As since 0.6.0, assigning a task or naming
+**Version 0.8.0-alpha.4 needs kernel 0.13.0-beta.1 or later, with the feature `clone`.** As since 0.6.0, assigning a task or naming
 an escalation target gives nobody access to it yet: people who work on their tasks only through
 `tasks:assignee` or `tasks:escalation` have no access through these profiles until trays come; see
 [Version 0.6.0](#version-060-what-it-does-not-do-yet) and the [CHANGELOG](CHANGELOG.md). Tasks
 that other modules attach to their objects, with a responsible role, came with 0.7.0
 ([Tasks from other modules](docs/developer/types.md#tasks-from-other-modules)). From 0.8.0-alpha.1
-an open task keeps its object from being frozen ([Frozen tasks](#frozen-tasks)).
+an open task keeps its object from being frozen ([Frozen tasks](#frozen-tasks)). From 0.8.0-alpha.4
+a cloned task starts open, without the run of its source
+([Cloning](docs/developer/types.md#taskstask)).
 
 Due to limitations in my Claude plan, work on the next milestone is paused: this repo contains the current implementation plus the spec and decisions for the next milestone; its implementation will be delivered soon.
 

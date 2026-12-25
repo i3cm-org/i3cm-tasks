@@ -37,7 +37,7 @@ flowchart TB
 
 | File | Content |
 |---|---|
-| `module.ts` | Name `tasks`, `requires: ["base"]`, `mandatory: true`, `version: "0.8.0-alpha.2"`, `minKernel: "0.13.0-alpha.2"`; the rooms `tasks` and `tasks-trays`; the module colour (`color`, starting at entry 1 of the colour set the modules share; declared for the kernel to come, the current kernel ignores it); five profiles; the carrier `system`; the named filters `seriesRoot` and `open`; ten operations (`onTaskStep`, `checkTasks`, `unlinkRoleSeries` and `markOpenTasks` for hooks only), thirteen hooks (four of them lifecycle hooks), one schedule |
+| `module.ts` | Name `tasks`, `requires: ["base"]`, `mandatory: true`, `version: "0.8.0-alpha.4"`, `minKernel: "0.13.0-beta.1"`, `kernelFeatures: ["clone"]`; the rooms `tasks` and `tasks-trays`; the module colour (`color`, starting at entry 1 of the colour set the modules share; declared for the kernel to come, the current kernel ignores it); five profiles; the carrier `system`; the named filters `seriesRoot` and `open`; ten operations (`onTaskStep`, `checkTasks`, `unlinkRoleSeries` and `markOpenTasks` for hooks only), thirteen hooks (four of them lifecycle hooks), one schedule |
 | `types/tasks.ts` | `tasks:Task`, the facets `tasks:Deadline` and `tasks:Open` (the marker of open tasks), and `tasks:Tray` ([types](developer/types.md)) |
 | `index.ts` | Re-exports the types, so other modules import them from `@i3cm/tasks` |
 | `aspects/tasks.ts` | Thirteen views ([ui](developer/ui.md#views)) |

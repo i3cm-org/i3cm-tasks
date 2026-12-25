@@ -3,6 +3,28 @@
 Notable changes per version of the `tasks` module, newest first. i3cm is not stable before 1.0;
 read the entry of every version you skip.
 
+## 0.8.0-alpha.4 (unreleased) — a cloned task starts open, without the run of its source
+
+Needs kernel 0.13.0-beta.1 or later with the feature `clone` (`kernelFeatures: ["clone"]`): the
+kernel's `clone` operation and the markers `@noClone`.
+
+- A clone of a task (`{"op": "clone", "id", "ref", "room"}`, with its subtasks at every level) is
+  new work. The kernel runs the create hooks for each object of the clone with `clonedFrom`;
+  `onTaskStep` then sets a status other than `open` back to `open` (which clears `waitingFor`)
+  and attaches the marker `tasks:Open`. No new hook, operation or right.
+- `@noClone` on the attributes `doneAt`, `advancedAt` and `escalatedAt` and on the ends `series`
+  and `current` of `tasks:Task`: a clone of an occurrence is a single task, a clone of a template
+  starts a series of its own (its rule comes along, its occurrences and its current one do not).
+- `@noClone` on the facets `tasks:Escalation` (a copy is not escalated), `tasks:Open` (left out by
+  the kernel anyway as `@noFreeze`; the module attaches it to the open clone) and `tasks:Tray`.
+  `tasks:Deadline` comes along with its task.
+- A clone takes the `role` of its source over without being held to who writes it
+  (`tasks.role_reserved`); it is still refused with `tasks.role_invalid` when the role's module
+  did not come along (a type the caller cannot read).
+- Known limit: a task attached to another module's object still comes along when that object is
+  cloned (opened, with its role). Leaving it out needs `@noClone` on `tasks:Task`, which the
+  kernel accepts only on facets so far.
+
 ## 0.8.0-alpha.3 (2026-12-25) — closed trees are frozen after 30 days, deleting a template dissolves its series
 
 Needs kernel 0.13.0-alpha.2 or later, as 0.8.0-alpha.2.

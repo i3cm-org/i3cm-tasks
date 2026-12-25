@@ -42,6 +42,26 @@ carrier; a task's rights alone never delete another module's object (`tasks.dele
 `series` at every occurrence the deleter may write, in the same order; the occurrences stay as
 single tasks ([operations](operations.md#ontaskdelete-object-hook)).
 
+**Cloning** (since 0.8.0-alpha.4, kernel 0.13.0-beta.1 with the feature `clone`). The kernel's
+`{"op": "clone", "id": "<task>", "ref": "c", "room": "<room>"}` makes a new task like the source,
+with its subtasks at every level cloned along and hanging at the clone. A clone is new work:
+
+- the module opens it and every cloned subtask: a status other than `open` (`in_progress`,
+  `waiting`, `done`, `cancelled`) is set to `open`, which also clears `waitingFor`, and the clone
+  gets the marker `tasks:Open`;
+- not taken over (`@noClone`): `doneAt`, `advancedAt`, `escalatedAt`, the ends `series` and
+  `current`, the record `tasks:Escalation`, the marker `tasks:Open` (attached anew) and trays;
+- taken over: everything else, among it `subject`, `description`, the dates (`due`, `dueDate`,
+  `deferredTo`, `followUpAt`, `plannedAt`; a clone of an overdue task is overdue at once), `origin`,
+  `recurrence`, `role`, `assignees`, `escalateTo`, `editor`, `concerns` and a deadline
+  (`tasks:Deadline`);
+- a clone of an occurrence is a single task; a clone of a template is the template of a series of
+  its own (its rule comes along, its occurrences do not), run by whoever cloned it.
+
+A clone of a subtask hangs at the same parent. Cloning needs the right to create every type taken
+over in the target room. The module needs no hook of its own: the kernel runs the create hooks
+with `clonedFrom` ([operations](operations.md#ontaskstep-object-hook)).
+
 **Due on a day** (since 0.7.0-alpha.3; without a mirror in `due` since 0.7.0-alpha.4). A task is
 due either at a time (`due`) or on a day without a time (`dueDate`, `"2026-12-24"`), never both:
 `checkTasks` refuses an order that leaves a task with both (422 `tasks.due_and_due_date`). To turn one into the
@@ -82,13 +102,13 @@ The views by due day (`due`, `upcoming`, `overdue`, `escalatedToMe`) and the dea
 | `deferredTo?` | `DateTime`, `@indexed` | Resubmission: the task is put aside until then |
 | `followUpAt?` | `DateTime`, `@indexed` | When to follow up on a task that waits for someone else |
 | `plannedAt?` | `DateTime`, `@indexed` | Appointment for doing the task |
-| `doneAt?` | `DateTime` | Set when the task is closed (`done` or `cancelled`), cleared when it is opened again. A task created closed gets none |
+| `doneAt?` | `DateTime`, `@noClone` | Set when the task is closed (`done` or `cancelled`), cleared when it is opened again. A task created closed gets none; a clone none either |
 | `waitingFor?` | `string` | Whom or what the task waits for while its status is `waiting` |
 | `origin?` | `string` | Where the task came from (a mail, a meeting, a module) |
 | `role?` | `string`, `@indexed` | Responsible role of a task another module attaches to an object of its process: a profile name `<ns>:<name>` of that module (since 0.7.0-alpha.1; see [Tasks from other modules](#tasks-from-other-modules)) |
 | `recurrence?` | `Recurrence` | RFC 5545 rule of a series, only on its template; only the [supported subset](operations.md#supported-rules) is accepted |
-| `advancedAt?` | `DateTime`, `@indexed` | On an occurrence: when the next occurrence was created after it, or the series ended with it. Guards against creating the next one twice |
-| `escalatedAt?` | `DateTime`, `@indexed` | When a version before 0.8.0-alpha.2 escalated the task. Since then an escalation is recorded in [`tasks:Escalation`](#tasksescalation); the schedule `escalate` turns the value into that facet and clears it ([operations](operations.md#escalate)). A frozen task keeps it for good. Either form counts as escalated. It can only be cleared (`tasks.escalated_at_reserved`) |
+| `advancedAt?` | `DateTime`, `@indexed`, `@noClone` | On an occurrence: when the next occurrence was created after it, or the series ended with it. Guards against creating the next one twice |
+| `escalatedAt?` | `DateTime`, `@indexed`, `@noClone` | When a version before 0.8.0-alpha.2 escalated the task. Since then an escalation is recorded in [`tasks:Escalation`](#tasksescalation); the schedule `escalate` turns the value into that facet and clears it ([operations](operations.md#escalate)). A frozen task keeps it for good. Either form counts as escalated. It can only be cleared (`tasks.escalated_at_reserved`) |
 
 `doneAt` and `advancedAt` are written by the module's code; they are ordinary attributes and can be
 written by anyone with write on the task. `escalatedAt` is no longer written by the module.
@@ -100,8 +120,8 @@ written by anyone with write on the task. `escalatedAt` is no longer written by 
 | `assignees` | `base:Carrier` | `assignedTasks` | 0..n | Who is responsible: persons, groups, agent accounts. Drives the view `mine` and the profile `tasks:assignee` |
 | `editor` | `base:Person` | `taskEdits` | 0..1 | The person working on the task |
 | `parent` | `tasks:Task` | `subtasks` | 0..1 | The task this one is a subtask of. `@partOf`: subtasks follow their parent (same room, deleted with it). `@ordered`: the order of `subtasks` is kept (checklists) |
-| `series` | `tasks:Task` | `occurrences` | 0..1 | On an occurrence: the template of its series |
-| `current` | `tasks:Task` | `currentOf` | 0..1 | On a template: its latest occurrence (empty while the template is the only one) |
+| `series` | `tasks:Task` | `occurrences` | 0..1 | On an occurrence: the template of its series. `@noClone`: a clone of an occurrence is a single task |
+| `current` | `tasks:Task` | `currentOf` | 0..1 | On a template: its latest occurrence (empty while the template is the only one). `@noClone`: a clone of a template starts a series of its own |
 | `concerns` | any object (`AnyObject`) | `relatedTasks` | 0..n | Objects the task is about (a document, a customer, a mail) |
 | `escalateTo` | `base:Carrier` | `escalationTasks` | 0..n | Who is added to `assignees` when the task is escalated; drives `escalatedToMe` and the profile `tasks:escalation` |
 

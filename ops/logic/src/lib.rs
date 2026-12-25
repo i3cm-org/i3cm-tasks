@@ -844,7 +844,9 @@ fn unchanged(id: &str) -> Value {
 ///   while the task is open or has a role and detached otherwise, and the module's facets that
 ///   need the task detached with it (`marked`);
 /// - the next occurrence of a series when this step closes its current occurrence, in the
-///   identity of the step (see `after_done`).
+///   identity of the step (see `after_done`);
+/// - a clone (`clonedFrom`, see `is_clone`): the copy is opened (`consequences`), gets the marker,
+///   and is not held to who writes its role, which it takes over from its source.
 ///
 /// Every write runs the hooks again; the hook reads the state first and writes only what is
 /// missing, so the second call ends the chain.
@@ -880,6 +882,7 @@ pub fn on_task_step(host: &dyn Host, params: &Value) -> Result<Value, String> {
         _ => {}
     }
     let kind = params["op"]["op"].as_str().unwrap_or("");
+    let cloned = is_clone(params);
     check_escalation_writer(host, params, id, kind)?;
     // whether the task was open before the step, as the marker shows it: read before anything is
     // written; `None` when the module's account cannot read the object
@@ -896,12 +899,16 @@ pub fn on_task_step(host: &dyn Host, params: &Value) -> Result<Value, String> {
         check_part_writer(host, &view, id)?;
     }
     let role = text(task, "role");
-    // an update is checked before it, against the role it had (`check_role_before`)
+    // an update is checked before it, against the role it had (`check_role_before`); a clone
+    // takes the role over from its source, which that module's carrier set, and chooses none: it
+    // is held only to the role's module being on the clone
     if writes(params, "role") && kind != "update" {
         if let Some(role) = role {
             check_role_module(&carried_view(host, id, &view), id, role, true)?;
         }
-        check_role_writer(host, &view, id, None, role)?;
+        if !cloned {
+            check_role_writer(host, &view, id, None, role)?;
+        }
     }
     // an attached task ends by detaching it, when its cause is gone, not by closing it
     if role.is_some() && writes(params, "status") && is_closed(task) {
@@ -928,7 +935,7 @@ pub fn on_task_step(host: &dyn Host, params: &Value) -> Result<Value, String> {
         && was_open.unwrap_or_else(|| text(task, "doneAt").is_none());
     // the consequences on the task's own attributes, in the identity of the step, which wrote the
     // task part and so may write it; a step that wrote other types only leaves them
-    let wrote = written(params).is_some() && consequences(host, id, kind, closing)?;
+    let wrote = written(params).is_some() && consequences(host, id, kind, closing, cloned)?;
     let mut out = marked(host, id)?;
     if wrote {
         out["changed"] = json!(true);
@@ -945,6 +952,13 @@ pub fn on_task_step(host: &dyn Host, params: &Value) -> Result<Value, String> {
         }
     }
     Ok(out)
+}
+
+/// Whether a create hook runs for an object of a clone: the kernel runs the create hooks of the
+/// clone and of each cloned part with `op.op` `"create"` and the parameter `clonedFrom`, the id of
+/// the object's own source.
+fn is_clone(params: &Value) -> bool {
+    params["op"]["op"] == "create" && params["clonedFrom"].as_str().is_some_and(|s| !s.is_empty())
 }
 
 /// Whether the handle's identity is the module's own account `tasks:system`.
@@ -1054,13 +1068,21 @@ fn task_detached(host: &dyn Host, id: &str) -> Result<Value, String> {
 
 /// What a step asks of the task's own attributes, written in the identity of the step (as the
 /// step itself was) and only what is missing: `doneAt` set when `closing`, cleared on an open
-/// task, and `waitingFor` cleared unless the task waits. Answers whether it wrote. A frozen object,
+/// task, and `waitingFor` cleared unless the task waits. A clone (`cloned`) is new work: a status
+/// other than `open` is set back to `open` (and so `waitingFor` cleared); the kernel takes over
+/// neither `doneAt` nor `advancedAt` nor `escalatedAt` (`@noClone`). Answers whether it wrote. A frozen object,
 /// or one whose task part the identity does not read, is left as it is.
 ///
 /// After a create or an attach the identity may have the right to create the task but not to
 /// write it: then the carrier of `tasks` writes, if it reads the object, and else nothing is
 /// written.
-fn consequences(host: &dyn Host, id: &str, kind: &str, closing: bool) -> Result<bool, String> {
+fn consequences(
+    host: &dyn Host,
+    id: &str,
+    kind: &str,
+    closing: bool,
+    cloned: bool,
+) -> Result<bool, String> {
     let carrier;
     let host: &dyn Host = if matches!(kind, "create" | "attach")
         && !host.may(id, "write@tasks:Task").unwrap_or(false)
@@ -1081,8 +1103,12 @@ fn consequences(host: &dyn Host, id: &str, kind: &str, closing: bool) -> Result<
     let Some(task) = part(&view, TASK) else {
         return Ok(false);
     };
-    let closed = is_closed(task);
     let mut values = Map::new();
+    let reopen = cloned && text(task, "status") != Some("open");
+    if reopen {
+        values.insert("status".into(), json!("open"));
+    }
+    let closed = is_closed(task) && !reopen;
     if closing && closed && text(task, "doneAt").is_none() {
         values.insert("doneAt".into(), json!(stamp(host.now())));
     }
@@ -1090,7 +1116,7 @@ fn consequences(host: &dyn Host, id: &str, kind: &str, closing: bool) -> Result<
         values.insert("doneAt".into(), Value::Null);
     }
     // whom a task waited for is no longer true once it waits no more
-    if text(task, "status") != Some("waiting")
+    if (reopen || text(task, "status") != Some("waiting"))
         && task.get("waitingFor").is_some_and(|v| !v.is_null())
     {
         values.insert("waitingFor".into(), Value::Null);

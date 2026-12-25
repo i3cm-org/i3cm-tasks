@@ -199,7 +199,15 @@ the carrier:
   did not write of the task's run (`description`, `due`, `dueDate`, `deferredTo`, `followUpAt`,
   `plannedAt`, `doneAt`, `waitingFor`, `origin`, `recurrence`, `advancedAt`, `escalatedAt`) and
   opens a task brought back `done` or `cancelled` when the attach names no status. A role brought
-  back is cleared only when the module's own carrier attaches.
+  back is cleared only when the module's own carrier attaches;
+- **a clone** (since 0.8.0-alpha.4): the kernel runs the create hooks for the clone and for each
+  cloned subtask, with `op.op` = `"create"`, the values taken over in `op.types` and the parameter
+  `clonedFrom` (the object's own source). The step then sets a status other than `open` to
+  `open` (in the identity of the step, or as the module's account where the identity may create
+  but not write the task), clears `waitingFor` with it, and attaches the marker. The role a clone
+  takes over from its source is not held to who writes it (`tasks.role_reserved`): the clone
+  chooses no role. It is still held to the role's module being on the clone (`tasks.role_invalid`
+  when the caller could not read that module's type, so the clone left it out).
 
 **Where the carrier cannot read the object** (a room of another module that `tasks:system` holds
 no profile in, a hidden object) the marker is not kept: it stays as it is, the answer says

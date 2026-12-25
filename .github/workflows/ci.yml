@@ -22,7 +22,7 @@ jobs:
       rust-toolchain: stable
       typecat: true
       lint-command: node --test test/module.test.mjs   # the module declaration, read as text
-      kernel-ref: v0.13.0-alpha.3       # the kernel tag the module is built against
+      kernel-ref: feat/k6-clone         # the kernel ref the module is built against (the clone markers; back to a tag with 0.13.0-beta.1)
 
   release:
     needs: ci

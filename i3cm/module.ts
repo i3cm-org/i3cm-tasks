@@ -1,7 +1,8 @@
 import type { ProfileDef, OperationDef, HookDef, ScheduleDef, CarrierDef, FilterDef } from "@i3cm/lib";
 
 /** Mandatory module: delivered with the base and active in every tenant from its creation. */
-export const module = { name: "tasks", requires: ["base"], mandatory: true, version: "0.8.0-alpha.3", minKernel: "0.13.0-alpha.2" };
+export const module = { name: "tasks", requires: ["base"], mandatory: true, version: "0.8.0-alpha.4", minKernel: "0.13.0-beta.1",
+  kernelFeatures: ["clone"] };
 /** `tasks`: the module's room for tasks. `tasks-trays`: reserved for the rooms the module will keep
  *  per assignee and escalation target; this version places nothing there. */
 export const rooms: string[] = ["tasks", "tasks-trays"];
@@ -71,7 +72,9 @@ export const filters: Record<string, FilterDef> = {
  * detaches the task at another module's object, that a task with a role is not closed, no subtasks
  * at another module's object) and writes the step's consequences: `doneAt`, `waitingFor`, the
  * marker `tasks:Open`, and the next occurrence of a series when its current one is closed (the
- * owner of the generator gets it at once, unless the task carries a deadline). The transaction hook
+ * owner of the generator gets it at once, unless the task carries a deadline). For a clone (the
+ * kernel runs the create hooks with `clonedFrom` for the clone and each cloned subtask) it opens
+ * the copy: a closed or started task is set back to `open`. The transaction hook
  * `checkTasks` checks the rules on the end state of each order, reading only. A template entering
  * `@seriesRoot` gets a generator in the identity of whoever set the rule (`onSeriesStart`), which
  * runs `advance` hourly: it creates the next occurrence once the current one is closed (done or
@@ -101,8 +104,8 @@ export const operations: OperationDef[] = [
   { name: "unlinkRoleSeries", hookOnly: true },
   { name: "markOpenTasks", hookOnly: true },
 ];
-/** `onTaskStep` runs after each step: `create` (also attaching `tasks:Task`, for which the kernel
- *  runs the create hooks), `update`, `attach` and `detach` of any type of a task's object (so also
+/** `onTaskStep` runs after each step: `create` (also attaching `tasks:Task` and cloning a task, for
+ *  which the kernel runs the create hooks), `update`, `attach` and `detach` of any type of a task's object (so also
  *  detaching `tasks:Task`, and the marker it writes itself, which finds nothing left to do), and
  *  links at `parent` and `subtasks`. `checkTasks` runs once at the end of every order that changes
  *  tasks, on the end state, as the module's account. */

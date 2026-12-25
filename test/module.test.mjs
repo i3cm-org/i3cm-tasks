@@ -197,7 +197,7 @@ test("one hook runs after every step of a task, before an update and a detach, a
 
 test("the marker tasks:Open is a facet that holds its object open and moves with it", () => {
   const types = readFileSync(root + "i3cm/types/tasks.ts", "utf8");
-  assert.match(stripComments(types), /@ns\("tasks"\)\s*@requires\(Task\)\s*@noFreeze\s*@movesWithHost\s*export class Open \{\}/);
+  assert.match(stripComments(types), /@ns\("tasks"\)\s*@requires\(Task\)\s*@noFreeze\s*@movesWithHost\s*@noClone\s*export class Open \{\}/);
   // only the module's account attaches it; whoever may delete tasks deletes it with its object
   const profiles = block(moduleTs, "profiles");
   const system = profiles.match(/name:\s*"system"[\s\S]*?\] \},/);
@@ -213,13 +213,34 @@ test("the marker tasks:Open is a facet that holds its object open and moves with
   }
 });
 
-test("the module needs kernel 0.13.0-alpha.2", () => {
-  assert.match(stripComments(moduleTs), /minKernel:\s*"0\.13\.0-alpha\.2"/);
+test("the module needs kernel 0.13.0-beta.1 and its feature clone", () => {
+  assert.match(stripComments(moduleTs), /minKernel:\s*"0\.13\.0-beta\.1"/);
+  assert.match(stripComments(moduleTs), /kernelFeatures:\s*\["clone"\]/);
+});
+
+test("a clone leaves out the run of a task, its series links, the marker, the escalation and trays", () => {
+  const types = stripComments(readFileSync(root + "i3cm/types/tasks.ts", "utf8"));
+  assert.match(types, /import \{[^}]*\bnoClone\b[^}]*\} from "@i3cm\/lib"/);
+  for (const a of ["doneAt", "advancedAt", "escalatedAt"]) {
+    assert.match(types, new RegExp(`@noClone\\s+${a}\\?: DateTime;`), a);
+  }
+  for (const end of ["series", "current"]) {
+    assert.match(types, new RegExp(`@noClone\\s+${end}\\?: Ref<Task,`), end);
+  }
+  // only facets carry the type-level marker; deadlines come along with their task
+  for (const t of ["Open", "Escalation", "Tray"]) {
+    assert.match(types, new RegExp(`@requires\\([A-Za-z]+\\)[^\\n]*@noClone\\s*export class ${t}\\b`), t);
+  }
+  assert.doesNotMatch(types, /@noClone\s*export class (Task|Deadline)\b/);
+  // never on a part's link to its whole: a cloned subtask hangs at the clone of its whole
+  assert.doesNotMatch(types, /@noClone[^;]*\bparent\?/);
+  // nothing the module needs on a task to be created is left out
+  assert.doesNotMatch(types, /@noClone\s+\w+!:/);
 });
 
 test("tasks:Escalation records an escalation without references and goes with its task", () => {
   const types = stripComments(readFileSync(root + "i3cm/types/tasks.ts", "utf8"));
-  const m = types.match(/@ns\("tasks"\)\s*@requires\(Task\)\s*@movesWithHost\s*export class Escalation \{([^}]*)\}/);
+  const m = types.match(/@ns\("tasks"\)\s*@requires\(Task\)\s*@movesWithHost\s*@noClone\s*export class Escalation \{([^}]*)\}/);
   assert.ok(m, "tasks:Escalation is a facet of tasks:Task that moves with it");
   assert.match(m[1], /\bescalationAt!: DateTime;/);
   assert.match(m[1], /\bescalationTargets\?: string\[\];/);
