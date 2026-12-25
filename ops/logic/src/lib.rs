@@ -1008,10 +1008,25 @@ fn check_escalated_at_before(host: &dyn Host, params: &Value, id: &str) -> Resul
         .get(id)
         .ok()
         .and_then(|v| part(&v, TASK).and_then(|t| t.get("escalatedAt").cloned()));
-    if old.as_ref() == Some(new) || is_module_account(host) {
+    if old.as_ref().is_some_and(|old| same_instant(old, new)) || is_module_account(host) {
         return Ok(());
     }
     Err(escalated_at_reserved(id))
+}
+
+/// Whether two values of a `DateTime` attribute name the same instant: equal JSON, or two RFC 3339
+/// texts of one instant (`Z` and `+00:00`, another offset, other fractions of a second).
+fn same_instant(a: &Value, b: &Value) -> bool {
+    if a == b {
+        return true;
+    }
+    match (a.as_str(), b.as_str()) {
+        (Some(x), Some(y)) => matches!(
+            (DateTime::parse_from_rfc3339(x), DateTime::parse_from_rfc3339(y)),
+            (Ok(p), Ok(q)) if p == q
+        ),
+        _ => false,
+    }
 }
 
 /// `tasks:Task` was detached: the module's facets that need it go with it (the marker
@@ -2425,7 +2440,7 @@ impl Capped {
 }
 
 /// Schedule `escalate` (hourly, as the module's account `tasks:system`; any other identity is
-/// refused with `tasks.module_account_only`, 403, before anything is read): escalates overdue tasks and
+/// refused with `tasks.module_account_only`, 422, before anything is read): escalates overdue tasks and
 /// deadlines against us whose reminder date has come (`ESCALATE_TASKS`, `ESCALATE_DEADLINES`):
 /// attaches `tasks:Escalation` (when, to whom, why) and adds the targets of `escalateTo` to
 /// `assignees`. Each task is escalated once; detaching `tasks:Escalation` arms it again. A
@@ -2452,7 +2467,7 @@ pub fn escalate(host: &dyn Host) -> Result<Value, String> {
     if !is_module_account(host) {
         return Err(error_with(
             "tasks.module_account_only",
-            403,
+            422,
             "only the module's own account runs the escalation",
             "The schedule runs it every hour; it cannot be called with the rights of another account.",
             json!({}),

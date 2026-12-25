@@ -3,12 +3,11 @@
 Notable changes per version of the `tasks` module, newest first. i3cm is not stable before 1.0;
 read the entry of every version you skip.
 
-## 0.8.0-alpha.2 — escalation as a record, one transaction per task (unreleased)
+## 0.8.0-alpha.2 — escalation as a record, one transaction per task (2026-12-25)
 
 Needs kernel 0.13.0-alpha.2 or later with explicit transactions for module code (WIT
 `i3cm:module@0.13.0`, feature `module-transactions`); 0.13.0-alpha.1 is not enough. `minKernel` is
-now `"0.13.0-alpha.2"`: kernels from 0.13.0-alpha.2 on compare pre-releases, so the former
-`"0.13.0"` would refuse every 0.13.0 pre-release. The component is built against the WIT of kernel
+now `"0.13.0-alpha.2"`, so that a kernel that compares pre-releases refuses 0.13.0-alpha.1. The component is built against the WIT of kernel
 tag v0.13.0-alpha.3.
 
 - The calendar page is titled "Task calendar" (German "Aufgabenkalender") through a translated title, so it is told apart from a calendar of appointments.
@@ -36,7 +35,7 @@ tag v0.13.0-alpha.3.
   generator of a series whose rule is still set. Requests, schedules and calls from module code now get
   `module.hook_only` (400).
 - `escalate` runs only as the module's account: a request or a call by any other identity is
-  refused with `tasks.module_account_only` (403) before anything is read. Before, it escalated what
+  refused with `tasks.module_account_only` (422) before anything is read. Before, it escalated what
   the caller could read and write. It is marked `impersonates: ["system"]` to tell that identity.
 - Errors name only what the caller reads itself: `type` of `tasks.part_not_allowed` and
   `tasks.subtask_not_allowed` and `modules` of `tasks.part_reserved` leave out types only the
@@ -47,7 +46,9 @@ tag v0.13.0-alpha.3.
   identity of the step, no longer as the module's account.
 - Only the module's account writes the record: an update of `tasks:Escalation` by anyone else is
   refused (`tasks.escalation_reserved`, 422), and so is setting `escalatedAt` to a value
-  (`tasks.escalated_at_reserved`, 422; the value it has passes, checked before the update);
+  (`tasks.escalated_at_reserved`, 422; the value it has passes, also as another RFC 3339 text of
+  the same instant, checked before the update); sending `tasks:Escalation` back unchanged is
+  refused too, so clients that write whole objects back leave it out;
   detaching the record and clearing `escalatedAt` stay open.
 - `escalate` escalates each task in a transaction of its own (begin, one order, end): a task the
   kernel refuses (a lock, a right, a rule) is named in `failed` and stays as it was; the others go

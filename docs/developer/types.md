@@ -261,7 +261,8 @@ adds the targets to `assignees` ([operations](operations.md#escalate)).
   (`tasks:worker`, so that whoever may write or delete a task may still write or delete the whole
   object — `may(id, "write")` asks every type of the object, as `adoptSeries` does —
   and may detach the record to arm the escalation again); only the module's account has `create`.
-  An update of the record by anyone else is refused (`tasks.escalation_reserved`).
+  An update of the record by anyone else is refused (`tasks.escalation_reserved`), even one that
+  sends it back unchanged: a client that writes whole objects back leaves `tasks:Escalation` out.
 - **With the task.** It goes when `tasks:Task` is detached, and with the object when it is
   deleted. It does not hold its object open: a closed, escalated task freezes as any other.
 - **Copies.** A copy of a task should start without the record; the kernel has no marker for types

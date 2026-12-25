@@ -3887,7 +3887,7 @@ fn only_the_modules_account_runs_the_escalation() {
         let e = err(k.request(who, "escalate", &json!({})));
         assert_eq!(
             (e["error_id"].clone(), e["status"].clone()),
-            (json!("tasks.module_account_only"), json!(403)),
+            (json!("tasks.module_account_only"), json!(422)),
             "{who}"
         );
     }
@@ -8399,6 +8399,12 @@ fn work_with_the_role_or_escalated_at_sent_back_unchanged_passes() {
         "status": "in_progress", "role": "ext:owner", "escalatedAt": "2026-11-20T08:00:00Z" } } }]);
     k.who("worker").order(&op).unwrap();
     assert_eq!(k.attr("req", "status"), "in_progress");
+    // the same instant in another RFC 3339 text passes too
+    for same in ["2026-11-20T08:00:00+00:00", "2026-11-20T09:00:00.000+01:00"] {
+        let op =
+            json!([{ "op": "update", "id": "req", "types": { TASK: { "escalatedAt": same } } }]);
+        k.who("worker").order(&op).unwrap();
+    }
     // a changed value is still refused
     let op = json!([{ "op": "update", "id": "req", "types": { TASK: { "escalatedAt": "2026-11-21T08:00:00Z" } } }]);
     let e = k.who("worker").order(&op).unwrap_err();
