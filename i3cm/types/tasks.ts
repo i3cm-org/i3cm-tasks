@@ -19,9 +19,11 @@ import { Carrier, Person, Room } from "@i3cm/base";
  *
  * A clone of a task (the kernel's `clone`) is new work: the module opens it (`status` `open`) and
  * it takes over neither `doneAt`, `advancedAt` and `escalatedAt`, nor the links of a series, nor
- * an escalation. Its subtasks are cloned with it and opened too.
+ * an escalation. Its subtasks are cloned with it and opened too. A task attached to another
+ * module's object is left out when that object is cloned (`@noClone` on the type).
  */
 @ns("tasks")
+@noClone
 export class Task {
   @indexed subject!: string;
   description?: Text<"MD" | "HTML">;

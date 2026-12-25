@@ -227,11 +227,13 @@ test("a clone leaves out the run of a task, its series links, the marker, the es
   for (const end of ["series", "current"]) {
     assert.match(types, new RegExp(`@noClone\\s+${end}\\?: Ref<Task,`), end);
   }
-  // only facets carry the type-level marker; deadlines come along with their task
+  // the facets carry the type-level marker; deadlines come along with their task
   for (const t of ["Open", "Escalation", "Tray"]) {
     assert.match(types, new RegExp(`@requires\\([A-Za-z]+\\)[^\\n]*@noClone\\s*export class ${t}\\b`), t);
   }
-  assert.doesNotMatch(types, /@noClone\s*export class (Task|Deadline)\b/);
+  // a task is left out when another module's object it hangs at is cloned
+  assert.match(types, /@ns\("tasks"\)\s*@noClone\s*export class Task\b/);
+  assert.doesNotMatch(types, /@noClone\s*export class Deadline\b/);
   // never on a part's link to its whole: a cloned subtask hangs at the clone of its whole
   assert.doesNotMatch(types, /@noClone[^;]*\bparent\?/);
   // nothing the module needs on a task to be created is left out

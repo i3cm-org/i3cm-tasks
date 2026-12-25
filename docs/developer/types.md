@@ -58,7 +58,9 @@ with its subtasks at every level cloned along and hanging at the clone. A clone 
 - a clone of an occurrence is a single task; a clone of a template is the template of a series of
   its own (its rule comes along, its occurrences do not), run by whoever cloned it.
 
-A clone of a subtask hangs at the same parent. Cloning needs the right to create every type taken
+A task attached to another module's object is not cloned with that object: `tasks:Task` carries
+`@noClone`, and the kernel leaves the type out when the object also carries a type of another
+module without that marker. A clone of a subtask hangs at the same parent. Cloning needs the right to create every type taken
 over in the target room. The module needs no hook of its own: the kernel runs the create hooks
 with `clonedFrom` ([operations](operations.md#ontaskstep-object-hook)).
 

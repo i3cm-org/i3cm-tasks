@@ -21,9 +21,9 @@ kernel's `clone` operation and the markers `@noClone`.
 - A clone takes the `role` of its source over without being held to who writes it
   (`tasks.role_reserved`); it is still refused with `tasks.role_invalid` when the role's module
   did not come along (a type the caller cannot read).
-- Known limit: a task attached to another module's object still comes along when that object is
-  cloned (opened, with its role). Leaving it out needs `@noClone` on `tasks:Task`, which the
-  kernel accepts only on facets so far.
+- `@noClone` on `tasks:Task`: a task attached to another module's object is left out when that
+  object is cloned (the kernel drops the type when the object carries a type of another module
+  without `@noClone`). A task on its own, and a task tree, clones as described above.
 
 ## 0.8.0-alpha.3 (2026-12-25) — closed trees are frozen after 30 days, deleting a template dissolves its series
 
