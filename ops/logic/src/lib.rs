@@ -3436,7 +3436,11 @@ pub const READ_BUDGET: usize = 5000;
 pub const HELD_FILTER: &str = "@tasks:held";
 /// Errors with which a kernel refuses the named filter in a query; then the scan goes over all
 /// tasks. The exact IDs are to be confirmed by the kernel.
-pub const FILTER_REFUSALS: [&str; 2] = ["query.path_not_allowed", "query.filter_unknown"];
+pub const FILTER_REFUSALS: [&str; 3] = [
+    "query.path_not_allowed",
+    "query.filter_unknown",
+    "filter.unknown",
+];
 /// Cost of deleting the two rooms of a holder that no longer exists.
 pub const ROOM_PAIR_COST: usize = 10;
 /// Most orphaned rooms one run of `repairTrays` deletes.

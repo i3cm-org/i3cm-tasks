@@ -3,7 +3,7 @@
 Notable changes per version of the `tasks` module, newest first. i3cm is not stable before 1.0;
 read the entry of every version you skip.
 
-## 0.8.0-alpha.3 (unreleased) — closed trees are frozen after 30 days, deleting a template dissolves its series
+## 0.8.0-alpha.3 (2026-12-25) — closed trees are frozen after 30 days, deleting a template dissolves its series
 
 Needs kernel 0.13.0-alpha.2 or later, as 0.8.0-alpha.2.
 
