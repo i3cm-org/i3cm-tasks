@@ -3,6 +3,30 @@
 Notable changes per version of the `tasks` module, newest first. i3cm is not stable before 1.0;
 read the entry of every version you skip.
 
+## 0.8.0-alpha.4 (unreleased) — the upgrade converts old escalations in transactions
+
+Needs kernel 0.13.0-alpha.2 or later, as 0.8.0-alpha.3. The faster path below needs a kernel that
+runs the module's own hooks in requests of transactions the module opens in its lifecycle hooks;
+on a kernel that refuses them the package works as 0.8.0-alpha.3 did.
+
+- New lifecycle hook `migrateEscalations` (`activate`, `upgrade`, as `tasks:system`, after
+  `unlinkRoleSeries` and `markOpenTasks`): converts tasks escalated by a version before
+  0.8.0-alpha.2 (`escalatedAt`) into `tasks:Escalation` during the upgrade, as the hourly
+  `escalate` does: in transactions of up to 300 tasks, each converted completely or not at all,
+  within the kernel's sections of a lifecycle hook. Its first call writes nothing (and ends at once
+  when nothing is to do); it stops after 40 calls or 5 minutes, when a call converts nothing, and on
+  any refusal, naming the reason in `deferred`; the hourly run converts what is left, as before.
+  It never fails the upgrade. On a kernel that refuses the module's transactions while its
+  lifecycle hooks run (`module.upgrade_pending`) it writes nothing and leaves all to the hourly run.
+- `unlinkRoleSeries` unlinks each task in a transaction of its own: a task the kernel refuses is
+  named in `failed` and no longer holds the upgrade back. On a kernel that refuses such
+  transactions in a lifecycle hook, or on which none opens, it unlinks in the order of the section
+  as before (`mode: "order"`). A frozen task is counted in `frozen` and not written. The answer has
+  `frozen` and `mode` beside `unlinked` and `failed`.
+- The migration of the hourly run stops at once on `module.upgrade_pending` (`migration.refused`,
+  the error id in `stopped`) instead of trying the section's tasks one by one.
+- No change to the types.
+
 ## 0.8.0-alpha.3 (2026-12-25) — closed trees are frozen after 30 days, deleting a template dissolves its series
 
 Needs kernel 0.13.0-alpha.2 or later, as 0.8.0-alpha.2.

@@ -140,6 +140,7 @@ impl Guest for Tasks {
             "onSeriesEnd" => tasks_logic::on_series_end(&host, &params),
             "unlinkRoleSeries" => tasks_logic::unlink_role_series(&host, &params),
             "markOpenTasks" => tasks_logic::mark_open_tasks(&host, &params),
+            "migrateEscalations" => tasks_logic::migrate_escalations_hook(&host, &params),
             other => Err(tasks_logic::error_with(
                 "tasks.unknown_operation",
                 404,

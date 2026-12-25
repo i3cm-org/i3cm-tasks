@@ -117,7 +117,7 @@ test("every operation a hook runs is for hooks only, only onTaskStep, onTaskDele
   assert.ok(scheduled.has("escalate"), "the schedule runs escalate");
   assert.ok(scheduled.has("freezeClosed"), "the schedule runs freezeClosed");
   for (const name of scheduled) hooked.delete(name);
-  for (const name of ["onTaskStep", "checkTasks", "onSeriesStart", "onSeriesEnd", "unlinkRoleSeries", "markOpenTasks", "onTaskDelete"]) {
+  for (const name of ["onTaskStep", "checkTasks", "onSeriesStart", "onSeriesEnd", "unlinkRoleSeries", "markOpenTasks", "migrateEscalations", "onTaskDelete"]) {
     assert.ok(hooked.has(name), `${name} is run by a hook`);
   }
   for (const name of hooked) {
@@ -210,6 +210,14 @@ test("the marker tasks:Open is a facet that holds its object open and moves with
   const hooks = block(moduleTs, "hooks");
   for (const on of ["activate", "upgrade"]) {
     assert.match(hooks, new RegExp(`\\{\\s*on:\\s*"${on}",\\s*op:\\s*"markOpenTasks"\\s*\\}`), on);
+  }
+});
+
+test("the upgrade converts escalatedAt of earlier versions last, after the other lifecycle hooks", () => {
+  const hooks = block(moduleTs, "hooks");
+  for (const on of ["activate", "upgrade"]) {
+    const order = [...hooks.matchAll(new RegExp(`\\{\\s*on:\\s*"${on}",\\s*op:\\s*"([^"]+)"\\s*\\}`, "g"))].map((m) => m[1]);
+    assert.deepEqual(order, ["unlinkRoleSeries", "markOpenTasks", "migrateEscalations"], on);
   }
 });
 
