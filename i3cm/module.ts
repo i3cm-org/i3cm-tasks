@@ -1,7 +1,7 @@
 import type { ProfileDef, OperationDef, HookDef, ScheduleDef, CarrierDef, FilterDef } from "@i3cm/lib";
 
 /** Mandatory module: delivered with the base and active in every tenant from its creation. */
-export const module = { name: "tasks", requires: ["base"], mandatory: true, version: "0.8.0-alpha.2", minKernel: "0.13.0-alpha.2" };
+export const module = { name: "tasks", requires: ["base"], mandatory: true, version: "0.8.0-alpha.3", minKernel: "0.13.0-alpha.2" };
 /** `tasks`: the module's room for tasks. `tasks-trays`: reserved for the rooms the module will keep
  *  per assignee and escalation target; this version places nothing there. */
 export const rooms: string[] = ["tasks", "tasks-trays"];
@@ -11,18 +11,28 @@ export const color = { start: 1 };
  * Profiles carry no conditions and no minus rights (the kernel refuses both). Rights at `root` cover
  * every room. Workers neither place nor remove tasks: rooms are not moved by hand. The marker
  * `tasks:Open` and the record `tasks:Escalation` are read and written (as part of writing the whole
- * object) by whoever works on tasks, and deleted by whoever may delete tasks (the kernel asks
- * `delete` on every type of an object it deletes; detaching the escalation arms it again); only the
- * module's account attaches them. `write` on the record is there for `may(id, "write")`, which
- * asks every type of the object; `onTaskStep` refuses an update of the record by anyone but the
- * module's account.
+ * object) by whoever works on tasks; only the module's account attaches them. `write` on the record
+ * is there for `may(id, "write")`, which asks every type of the object; `onTaskStep` refuses an
+ * update of the record by anyone but the module's account.
+ *
+ * `delete` of the workers and `freeze` of the module's account are given only at the module's own
+ * rooms `tasks` and `tasks-trays`, never at `root`: deleting or freezing a whole object may be
+ * decided by a right on one of its types at its room, so a right on the module's types at `root`
+ * must not reach every object a task hangs on. `read`, `write` and `create` stay at `root`. A task
+ * in another room is deleted (and its record detached to arm the escalation again) by someone with
+ * a right at that room. The module's account keeps `create` and `delete` on the marker and the
+ * record at `root`: it attaches and detaches them at tasks in any room (detaching a type needs
+ * `delete` on it). A right on the module's types never deletes another module's object: the hook
+ * `onTaskDelete` refuses that (`tasks.delete_reserved`).
  */
 export const profiles: ProfileDef[] = [
   { name: "reader", rights: [
     { sign: "+", art: ["read"], types: ["tasks:Task", "tasks:Deadline", "tasks:Open", "tasks:Escalation"], room: "root" } ] },
   { name: "worker", includes: ["tasks:reader"], rights: [
-    { sign: "+", art: ["write", "create", "delete"], types: ["tasks:Task", "tasks:Deadline"], room: "root" },
-    { sign: "+", art: ["write", "delete"], types: ["tasks:Open", "tasks:Escalation"], room: "root" } ] },
+    { sign: "+", art: ["write", "create"], types: ["tasks:Task", "tasks:Deadline"], room: "root" },
+    { sign: "+", art: ["write"], types: ["tasks:Open", "tasks:Escalation"], room: "root" },
+    { sign: "+", art: ["delete"], types: ["tasks:Task", "tasks:Deadline", "tasks:Open", "tasks:Escalation"], room: "tasks" },
+    { sign: "+", art: ["delete"], types: ["tasks:Task", "tasks:Deadline", "tasks:Open", "tasks:Escalation"], room: "tasks-trays" } ] },
   /** Acts at tray rooms once the module keeps them; gives nothing before. */
   { name: "assignee", rights: [
     { sign: "+", art: ["read", "write"], types: ["tasks:Task", "tasks:Deadline", "tasks:Open", "tasks:Escalation"], room: "tasks-trays" } ] },
@@ -31,19 +41,28 @@ export const profiles: ProfileDef[] = [
     { sign: "+", art: ["read"], types: ["tasks:Task", "tasks:Deadline", "tasks:Open", "tasks:Escalation"], room: "tasks-trays" } ] },
   /** Only for the module's account: what the worker may, reading carriers to escalate to them,
    *  reading which module a carrier belongs to (`base:Registered`), so that only a module's carrier
-   *  sets the role of its objects, attaching and detaching the marker `tasks:Open`, and attaching the
-   *  record `tasks:Escalation` when it escalates. */
+   *  sets the role of its objects, attaching and detaching the marker `tasks:Open`, attaching the
+   *  record `tasks:Escalation` when it escalates, and freezing closed trees of tasks (`freeze` on
+   *  the types a closed task of the module's own carries; the kernel asks it on each explicit type
+   *  of the object, and the right on the top task covers its subtasks; only in the module's rooms,
+   *  see above). */
   { name: "system", includes: ["tasks:worker"], rights: [
     { sign: "+", art: ["read"], types: ["base:Carrier", "base:Registered"], room: "root" },
-    { sign: "+", art: ["create", "delete"], types: ["tasks:Open", "tasks:Escalation"], room: "root" } ] },
+    { sign: "+", art: ["create", "delete"], types: ["tasks:Open", "tasks:Escalation"], room: "root" },
+    { sign: "+", art: ["freeze"], types: ["tasks:Task", "tasks:Deadline", "tasks:Escalation"], room: "tasks" },
+    { sign: "+", art: ["freeze"], types: ["tasks:Task", "tasks:Deadline", "tasks:Escalation"], room: "tasks-trays" } ] },
 ];
-/** The module's own account: escalates. */
+/** The module's own account: escalates and freezes closed trees of tasks. */
 export const carriers: CarrierDef[] = [ { name: "system", profiles: ["system"] } ];
 /** `seriesRoot`: templates of series, tasks with a recurrence rule (occurrences carry none). */
 export const filters: Record<string, FilterDef> = {
   seriesRoot: { type: "tasks:Task", where: "recurrence.exists()" },
   /** Tasks that are not closed (neither done nor cancelled). */
   open: { type: "tasks:Task", where: "status != 'done' and status != 'cancelled'" },
+  /** Candidates of `freezeClosed`: top tasks (no parent) without a role, closed at least 30 days
+   *  ago (a task created closed counts from its creation), not frozen. A named filter, because a
+   *  query may follow the reference end `parent` only through a named filter alone. */
+  freezeCandidates: { type: "tasks:Task", where: "parent.empty() and role.empty() and (status = 'done' or status = 'cancelled') and (doneAt <= now() - 30 days or (doneAt.empty() and _createdAt <= now() - 30 days)) and _frozen = false" },
 };
 /**
  * Code in ops/. `complete` marks a task done. The object hook `onTaskStep` runs after every step of
@@ -60,7 +79,10 @@ export const filters: Record<string, FilterDef> = {
  * someone take over a series. `escalate` escalates overdue tasks and deadlines against us whose
  * reminder date has come, each in a transaction of its own: it attaches `tasks:Escalation` and adds
  * `escalateTo` to the assignees. Before that it turns tasks an earlier version escalated
- * (`escalatedAt`) into the new form, in sections of one transaction each.
+ * (`escalatedAt`) into the new form, in sections of one transaction each. `freezeClosed` freezes
+ * every whole tree of tasks closed for 30 days, each in a transaction of its own. `onTaskDelete`
+ * refuses deleting another module's object on a task's rights alone, and dissolves a series whose
+ * template is deleted: it unlinks `series` at the occurrences, with the deleter's rights.
  */
 export const operations: OperationDef[] = [
   { name: "complete" }, { name: "advance" }, { name: "adoptSeries" },
@@ -69,6 +91,13 @@ export const operations: OperationDef[] = [
   /** The schedule's operation: it refuses any identity but the module's account. It impersonates
    *  the account only to tell whether it already runs as it. */
   { name: "escalate", impersonates: ["system"] },
+  /** The hourly schedule's operation: like `escalate`, it refuses any identity but the module's
+   *  account and impersonates it only to tell whether it already runs as it. */
+  { name: "freezeClosed", impersonates: ["system"] },
+  /** Before a delete it reads the object and the deleter's account also as the module's account
+   *  (whose types the object carries, whose carrier deletes); it writes only in the deleter's
+   *  identity. */
+  { name: "onTaskDelete", hookOnly: true, impersonates: ["system"] },
   { name: "unlinkRoleSeries", hookOnly: true },
   { name: "markOpenTasks", hookOnly: true },
 ];
@@ -90,6 +119,13 @@ export const hooks: HookDef[] = [
   { type: "tasks:Task", on: "update", phase: "before", op: "onTaskStep" },
   { type: "tasks:Task", on: "detach", phase: "before", op: "onTaskStep" },
   { type: "tasks:Task", phase: "transaction", on: ["create", "update", "attach", "detach", "link", "part"], op: "checkTasks" },
+  /** Before deleting an object that carries a task: deleting an object that carries types of other
+   *  modules needs the right to delete one of those (or that module's carrier); a task's rights
+   *  alone never delete another module's object. After a task is deleted, in the identity of the
+   *  order: deleting a template unlinks `series` at the occurrences the deleter may write, so the
+   *  series dissolves. */
+  { type: "tasks:Task", on: "delete", phase: "before", op: "onTaskDelete" },
+  { type: "tasks:Task", on: "delete", phase: "after", op: "onTaskDelete" },
   { filter: "@seriesRoot", on: "enter", op: "onSeriesStart" },
   { filter: "@seriesRoot", on: "leave", op: "onSeriesEnd" },
   /** Lifecycle, as the carrier: removes series links of tasks with a role that versions before
@@ -103,6 +139,6 @@ export const hooks: HookDef[] = [
   { on: "activate", op: "markOpenTasks" },
   { on: "upgrade", op: "markOpenTasks" },
 ];
-/** Runs as the module's account (`carriers`); `escalate` also turns `escalatedAt` of earlier
- *  versions into `tasks:Escalation`. */
-export const schedules: ScheduleDef[] = [ { op: "escalate", rrule: "FREQ=HOURLY" } ];
+/** Run as the module's account (`carriers`); `escalate` also turns `escalatedAt` of earlier
+ *  versions into `tasks:Escalation`; `freezeClosed` freezes trees of tasks closed for 30 days. */
+export const schedules: ScheduleDef[] = [ { op: "escalate", rrule: "FREQ=HOURLY" }, { op: "freezeClosed", rrule: "FREQ=HOURLY" } ];

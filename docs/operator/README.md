@@ -225,6 +225,7 @@ several main containers. Each run is an order of module code with the kernel's l
 | Generator | Runs as | Rule | What a run does |
 |---|---|---|---|
 | `schedule:escalate` | `tasks:system` | hourly | escalates open overdue tasks and due deadlines against us |
+| `schedule:freezeClosed` | `tasks:system` | hourly | freezes trees of tasks closed for 30 days, one transaction per tree (since 0.8.0-alpha.3) |
 | `series:<template id>`, one per series | the owner of the series | hourly | creates the next occurrence once the current one is closed (done or cancelled) |
 
 **Load of `escalate`.** Two paged queries per tenant and hour (100 hits per page) on indexed attributes
@@ -233,6 +234,16 @@ writes up to a cost budget of 400 (a task costs 1 plus 1 per target it links) an
 than 2,000 candidates; the rest follow in the next run
 ([operations.md](../developer/operations.md#escalate)). A task is escalated once, so the work per
 run is the number of tasks that became overdue since the last run, not the number of open tasks.
+
+**Load of `freezeClosed`.** One paged query per tenant and hour (500 hits per page, up to 5,000
+candidates) for closed top tasks, through the named filter `@tasks:freezeCandidates`; per candidate, one `may` call and one read per task of its tree (at
+most 200), and one transaction for each tree it freezes. It begins no tree, and stops reading one,
+after 4 s of the call; the next hour goes on, starting a twenty-fourth of the list further on. A
+tree costs about 130 ms, so a run freezes about 30 trees, some 700 a day. After an upgrade to
+0.8.0-alpha.3 the first runs work off the stock of trees closed for more than 30 days in such
+pieces. Trees it skips (an open or recently closed subtask, a running series) are read again in
+later runs and named in the
+run's answer ([operations.md](../developer/operations.md#freezeclosed)).
 
 **Load of the series generators.** One generator per series template, so their number grows with the
 number of series in a tenant. A run reads the template and its current occurrence and writes nothing

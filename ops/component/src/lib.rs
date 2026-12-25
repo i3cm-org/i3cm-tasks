@@ -132,6 +132,8 @@ impl Guest for Tasks {
             "onTaskStep" => tasks_logic::on_task_step(&host, &params),
             "checkTasks" => tasks_logic::check_tasks(&host, &params),
             "escalate" => tasks_logic::escalate(&host),
+            "freezeClosed" => tasks_logic::freeze_closed(&host),
+            "onTaskDelete" => tasks_logic::on_task_delete(&host, &params),
             "advance" => tasks_logic::advance(&host, &params),
             "adoptSeries" => tasks_logic::adopt_series(&host, &params),
             "onSeriesStart" => tasks_logic::on_series_start(&host, &params),

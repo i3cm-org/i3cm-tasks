@@ -37,5 +37,9 @@ clone templates on a calendar, but they know fewer rule parts than recurring tas
 
 ## Consequences
 
+*(Refined in [0015](0015-closed-trees-freeze-and-templates-dissolve.md): the template of a running
+series and its current occurrence are not frozen with the closed stock until the series ended, and
+deleting the template unlinks `series` at its occurrences, which stay as single tasks.)*
+
 Late work does not multiply. Only rules the module can run are accepted, and a refused rule names the
 part. Times are UTC, so a series keeps its UTC time of day across daylight saving changes.

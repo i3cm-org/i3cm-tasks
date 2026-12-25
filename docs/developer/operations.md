@@ -11,6 +11,8 @@ code is in the kernel's
 | `adoptSeries` | callers | `adopt_series` |
 | `advance` | the generator of each series, hourly | `advance` |
 | `escalate` | the schedule, hourly, as `tasks:system` only (`impersonates: ["system"]`, to tell that identity) | `escalate` |
+| `freezeClosed` | the schedule, hourly, as `tasks:system` only (`impersonates: ["system"]`, to tell that identity) | `freeze_closed` |
+| `onTaskDelete` | object hook only (`hookOnly`, `impersonates: ["system"]`, to read the object and the deleter's account also as the module's account): `tasks:Task`, phases `before` and `after`, on `delete` | `on_task_delete` |
 | `onTaskStep` | object hook only (`hookOnly`, `impersonates: ["system"]`): `tasks:Task`, phase `after`, on `create`, `update`, `attach`, `detach`, and `link` at the ends `parent` and `subtasks`; phase `before` on `update` and `detach` (only reads) | `on_task_step` |
 | `checkTasks` | transaction hook only (`hookOnly`): `tasks:Task`, phase `transaction`, on `create`, `update`, `attach`, `detach`, `link` and `part` | `check_tasks` |
 | `onSeriesStart` | filter hook only (`hookOnly`): `@seriesRoot`, `enter` | `on_series_start` |
@@ -20,24 +22,27 @@ code is in the kernel's
 
 Every operation runs as one order in the identity of whoever runs it (caller, order of the hook,
 generator owner, or the carrier for the schedule and the lifecycle hooks). Calling an operation needs no right of its own;
-each read and write inside is checked against that identity. Only `onTaskStep` and `escalate`
-are marked `impersonates` (for the carrier `tasks:system`): `onTaskStep` writes the module's own
-derived values as the carrier, `escalate` only tells whether it runs as the carrier;
+each read and write inside is checked against that identity. Only `onTaskStep`, `onTaskDelete`,
+`escalate` and `freezeClosed` are marked `impersonates` (for the carrier `tasks:system`):
+`onTaskStep` writes the module's own derived values as the carrier, `onTaskDelete` only reads as
+the carrier (whose types an object carries, whose carrier deletes) and writes in the deleter's
+identity, `escalate` and `freezeClosed` only tell whether they run as the carrier;
 `checkTasks` runs as that carrier anyway, as the kernel runs every transaction hook. None is a
 data source (`dataSource`).
 
-- `onTaskStep`, `checkTasks`, `onSeriesStart`, `onSeriesEnd`, `unlinkRoleSeries` and
-  `markOpenTasks` are marked `hookOnly`: only their hooks run them. A request, a schedule or a call
+- `onTaskStep`, `checkTasks`, `onSeriesStart`, `onSeriesEnd`, `onTaskDelete`, `unlinkRoleSeries`
+  and `markOpenTasks` are marked `hookOnly`: only their hooks run them. A request, a schedule or a call
   from module code is refused by the kernel with `module.hook_only` (400) before it runs, and
   `GET /v1/modules` leaves it out. To complete a task from outside, call `complete` or set
   `status` to `done`; to cancel it, set `status` to `cancelled`.
-- `escalate` is the schedule's operation; the kernel lets a schedule run no `hookOnly` operation,
-  so it is not marked. Any identity but the module's account `tasks:system` is refused with
-  `tasks.module_account_only` (422) before anything is read.
+- `escalate` and `freezeClosed` are the schedules' operations; the kernel lets a schedule run no
+  `hookOnly` operation, so they are not marked. Any identity but the module's account
+  `tasks:system` is refused with `tasks.module_account_only` (422) before anything is read.
 
 **Rights.** Whoever acts, acts with their own rights. Hook handlers are `hookOnly`. The module's
 account writes only derived values of the module's own types (`doneAt`, `waitingFor`, the marker
-`tasks:Open`, the record `tasks:Escalation`). Where a right is missing, the module does not make up
+`tasks:Open`, the record `tasks:Escalation`) and freezes only trees of the module's own tasks
+(`freezeClosed`). Where a right is missing, the module does not make up
 for it: the step is refused or the value is left as it is. Errors tell the caller only what it
 reads itself; what the module's account reads besides serves the decision, not the answer.
 - No operation moves a task under another parent or into another room. A subtask is hung under its
@@ -265,6 +270,72 @@ order that set the rule.
 
 When a task leaves `@seriesRoot` (rule emptied, or task deleted): removes the generator found by
 its name. Answer `{"changed": true | false}`.
+
+### `onTaskDelete` (object hook)
+
+**Before deleting an object that carries `tasks:Task`**, on the state before the delete, in the
+identity of the order: a task's rights alone never delete another module's object. The check rests
+on the right to delete, never on `write` (which is `false` on a frozen object whatever the rights),
+so a frozen object is judged like any other.
+
+- Whoever may delete the object as a whole (`may(id, "delete")`: the right on every explicit type
+  the object carries, also types the deleter cannot see; the kernel asks the same of a delete)
+  deletes it. A frozen task of the module's own is deleted by whoever may delete it.
+- Otherwise, an object that carries no type of another module (outside `tasks` and the kernel's
+  `base`), as the deleter or the module's account sees it, and none the deleter cannot see, is left
+  to the kernel, which answers for the missing right itself (`rights.denied`).
+- A type the deleter cannot see is found without reading it: the deleter holds `delete` on every
+  type it sees (`may(id, "delete@<type>")`), but not on the object as a whole. A block on the object
+  makes the whole `false` as well and is answered the same way; the kernel would refuse such a
+  delete too.
+- An object that carries another module's type is deleted by an identity that may delete one of
+  the other types it sees (`may(id, "delete@<type>")`, `base` types not counted), or by the carrier
+  of another module whose type the object carries. The module's own account `tasks:system` is no
+  such carrier: its rights on tasks never delete another module's object either. Anyone else gets
+  `tasks.delete_reserved` (422, `params`: `id`, `modules` with only the modules the deleter sees).
+  Where the deleter sees none of them, what holds the delete back is a type on the object the
+  deleter cannot see (another module's or the kernel's, such as `base:Person` without the right
+  to read it): `params` then carry `hidden: true`, and the message says so.
+- A part of a frozen whole deleted on its own is left to the kernel, which refuses it
+  (`object.frozen`).
+- Detaching `tasks:Task` (which runs the type's `delete` hooks too) is not checked here but by
+  `onTaskStep` (`tasks.part_reserved`).
+- So the check refuses only deletes the kernel would refuse as well, and says why.
+- Deleting a top task deletes the subtasks under it with it, as parts of the whole, at every level.
+  That includes old subtasks on another module's object, from before subtasks there were refused;
+  parts deleted with a whole run no hooks of their own, so the check does not see them.
+
+**After a task is deleted**, in the identity of the order. When a template is deleted, the module
+unlinks its occurrences from the series where the deleter may write them; the kernel ends the
+remaining links with the template (deleting an object ends its references at both ends). The hook
+reads the occurrences the template still shows and appends an `unlink` of `series`
+(`{"op": "unlink", "id": <occurrence>, "end": "series"}`) for each one that still shows the link,
+is not frozen and that the deleter may write (`write@tasks:Task`), in orders of 100. Where the
+kernel has ended the links already, it sends nothing. The occurrences stay as tasks of their own;
+the generator is removed by `onSeriesEnd` (the template leaves `@seriesRoot`), and a run of
+`advance` that finds no template removes it as well. There is no separate step "dissolve a series".
+
+- The hook never stands in the way of the delete (the kernel itself still may, see below): an end,
+  an occurrence or a right it cannot read is passed over; a frozen occurrence, and one the deleter may not write, is left as it is and
+  named in `left`.
+- It looks at no more than 200 occurrences per delete (`UNLINK_MAX`); the rest are counted in
+  `more`. Where deleting ends all references, the kernel ends their links with the template.
+- It sends only unlinkings the kernel's own checks clear; the delete locks the occurrences itself
+  (an operation locks both ends of the references it changes). Where someone else holds a lock on
+  an occurrence, the kernel refuses the delete of the template as a whole (409 `lock.held`, with
+  the `id` of the locked occurrence) before the hook runs: delete it again once the lock is gone.
+  An unlinking refused all the same fails the order, as any refused order of a hook does.
+- On kernels where references protect their target, the check runs on the end state of the order,
+  after the delete hooks: the unlinking frees the template, while occurrences the deleter may not
+  write (or beyond `UNLINK_MAX`) keep holding it and the delete is refused. A dry run of the order
+  (hooks run with it) shows the exact outcome; a list of blockers taken before the order names
+  every occurrence, as it sees the state before the hooks.
+- Detaching `tasks:Task` (which runs the type's `delete` hooks as well) changes nothing:
+  `{"changed": false}`.
+- A template deleted along with its parent task (as a part of the whole) runs no hook of its own
+  (the kernel runs delete hooks only for the object the order names); the kernel ends its links.
+
+Answer `{"changed", "unlinked": [ids], "left": [ids], "more"?}`.
 
 ### `advance`
 
@@ -503,11 +574,24 @@ already only loses `escalatedAt`.
   the call (`MIGRATE_DONE_MS`, `migrate_until`): beginning at 0 s, until 4.5 s; at 4 s, until
   6.5 s. Then a section ends; the end checks each task (`checkTasks`) in the other half.
   The next run goes on: a converted task no longer matches the condition.
-- A section the kernel refuses is rolled back (counted in `discarded`) and stays in the old form.
-  Its tasks are then tried one per transaction for at most 1 s (`MIGRATE_ALONE_MS`, and never past
-  7 s of the call), so one task the kernel refuses holds back no other; that task is named in
-  `migration.failed` and tried again by the next run. A task the module's account may not write
-  (`not_writable`), or whose `escalatedAt` is no time (`unreadable`), is named in
+- One task the kernel refuses holds back no other, and is named at once in `migration.failed`
+  (tried again by the next run):
+  - A task locked by someone else (`lock.held`, or another temporary conflict: `value.reserved`,
+    `order.retry`, `tenant.busy`) refuses only its order; the transaction stays open. The task the
+    error names (`params.id`) is left out and the rest of the order written again at once; when
+    the error names none, that order's tasks are written one order each, still in the section.
+    The section goes on at its usual speed. No order is sent once the migration's window is over,
+    retries included: the section then ends with what it wrote (each order wrote its tasks whole
+    or not at all), and the rest follows in the next run.
+  - An order the kernel refuses otherwise aborts the section: it is rolled back (counted in
+    `discarded`), the 25 tasks of that order are tried one per transaction (for at most 1 s,
+    `MIGRATE_ALONE_MS`, and never past 7 s of the call), and the section is written again from its
+    start without the refused task.
+  - A refused end discards the section as well: the task the error names is left out and the
+    section written again; when it names none, the section's tasks are tried one per transaction
+    as above.
+  A task refused this way is not tried again in the same run. A task the module's account may not
+  write (`not_writable`), or whose `escalatedAt` is no time (`unreadable`), is named in
   `migration.skipped`.
 - Frozen tasks keep `escalatedAt` for good. Until a task is converted, its `escalatedAt` counts as
   escalated: it is no candidate, and the view `escalated` shows both forms.
@@ -531,6 +615,86 @@ The carrier needs read and write on tasks (from `worker`), `create` on `tasks:Es
 `onTaskStep`). Run by any other identity (a request `POST /v1/modules/tasks/ops/escalate`, a call
 from module code), `escalate` is refused with `tasks.module_account_only` (422) before it reads or
 writes anything.
+
+## `freezeClosed`
+
+Schedule, `FREQ=HOURLY`, as the module's carrier `tasks:system` (no parameters). Closed tasks are
+frozen 30 days after they were closed (`FREEZE_AFTER_DAYS`); then they cannot be reopened or
+changed any more (open a new task instead), they are neither escalated nor continued as a series,
+and a reference from them holds nothing back from being deleted (see the kernel's
+[Freezing](https://github.com/i3cm-org/i3cm-base/blob/main/docs/developer/api.md#freezing)).
+
+**Only whole trees.** Candidates are top tasks (no `parent`) without a role, closed and not frozen,
+closed at least 30 days ago. The run queries them as the module's named filter
+`@tasks:freezeCandidates` (`FREEZE_FILTER`), declared in `i3cm/module.ts` as:
+
+```
+parent.empty() and role.empty() and (status = 'done' or status = 'cancelled')
+  and (doneAt <= now() - 30 days or (doneAt.empty() and _createdAt <= now() - 30 days))
+  and _frozen = false
+```
+
+The kernel takes a reference end such as `parent` in a query only through a named filter alone; the
+same text as a free `where` is refused (`query.path_not_allowed`). `doneAt` decides the 30 days, not the last change of the task; a task closed without `doneAt` (one
+created closed) counts as closed since it was created. Before
+freezing, the run reads the whole tree (the top task and its subtasks at every level) as the
+module's account and skips it, naming the reason and the task that holds it back (`task`, when it
+is not the top task):
+
+| `reason` | when |
+|---|---|
+| `open` | a task of the tree is not closed (or the top task was reopened since the query) |
+| `recent` | a task of the tree was closed less than 30 days ago |
+| `running_series` | a task of the tree is the template or the current occurrence of a series that has not ended, or an occurrence whose template the module's account cannot read. A series has ended when its template is frozen, its rule was cleared, or its current occurrence is closed and marked `advancedAt` (end of `COUNT` or `UNTIL`). The template of a running series is frozen only after the series ended; earlier occurrences are frozen as usual |
+| `role` | a subtask carries a role (a module's task is detached, not closed) |
+| `foreign` | the object of a task of the tree carries a type of another module, also one the module's account cannot see (it may write every type it sees, but not the object as a whole) |
+| `too_large` | the tree has more than 200 tasks (`FREEZE_TREE_MAX`) |
+| `not_freezable` | the kernel says the module's account may not freeze the top task (`may(id, "freeze")`: a right missing, a block, a part held open by a type marked `@noFreeze`). The account holds `freeze` only in the module's rooms `tasks` and `tasks-trays`, so a tree that lies only in other rooms is skipped with this reason |
+| `gone` | the task is gone since the query |
+
+A subtask is never frozen on its own: a tree with one open or recently closed task waits as a
+whole, and the next run finds it again. A subtask frozen earlier (by someone else) stays as it is
+and is not looked into. A tree frozen already is left alone.
+
+**One transaction per tree.** Each tree is frozen in a transaction of its own: begin, one order
+`{"op": "freeze", "id": <top task>}`, end. The kernel freezes the top task with all its parts.
+A tree the kernel refuses (a lock someone holds, a right) is rolled back, named in `failed` with
+the kernel's `error_id`, and found again by the next run; the other trees go on.
+
+- **The kernel's answer first.** For each candidate the run asks `may(id, "freeze")`; where the
+  kernel says no, the tree is still read to name the reason (an open subtask holds it open), and
+  only a tree that shows none is `not_freezable`.
+- **The start moves on.** The run lists up to 5,000 candidates (`FREEZE_SCAN_MAX`) and starts at a
+  point that moves on by a twenty-fourth of the list each hour (`FREEZE_ROTATION`), once round the
+  list a day, so trees held back
+  for good (a running series, another module's type, outside the module's rooms, too large) do not
+  take up every run. With more than 5,000 such trees the run may still not reach the rest.
+- **A deadline, not a budget.** The run begins no tree, and stops reading one, once 4 s of the call
+  have passed (`FREEZE_UNTIL_MS`), and answers `stopped: "deadline"`; the next run goes on with
+  what is left, found by the same condition. The runs after an upgrade thus freeze the old stock in
+  pieces, as many trees as fit into 4 s per hour. A tree costs about 130 ms on a real kernel (the
+  reads of the tree and a transaction of its own), so a run freezes about 30 trees, some 700 a day.
+  A tenant that closes more top tasks than that a day falls behind; the run's answer shows it
+  (`stopped: "deadline"` in every run).
+- A run whose transactions cannot be opened stops with that error id in `stopped`; a query the
+  kernel refuses ends the list with `stopped: "query"` and `queryFailed`; the candidates listed
+  before are still handled.
+- **Leftovers** are rolled back first, as in `escalate` (`leftovers`).
+
+Answer `{"frozen": [ids], "skipped": [{"id", "reason", "task"?}], "failed": [{"id", "error"}],
+"stopped": null | "deadline" | "query" | "<error_id>"}`; at most 50 entries per list, with
+`frozenCount`, `skippedCount` and `failedCount` when there were more; `queryFailed` and
+`leftovers` only when there is something to report.
+
+The carrier needs read on tasks (from `worker`) and `freeze` on `tasks:Task`, `tasks:Deadline` and
+`tasks:Escalation`: the kernel asks `freeze` on each explicit type of the object, and the right on
+the top task covers its subtasks. It holds `freeze` only in the module's rooms `tasks` and
+`tasks-trays`, never at `root` (where freezing a whole object may be decided by a right on one of
+its types at its room, a right at `root` would reach every object a task hangs on): trees in other
+rooms are skipped (`not_freezable`) and stay changeable until someone with a right there freezes
+them. It holds no `freeze` on types of other modules, so a task whose
+object carries one is skipped (`foreign`) and never frozen by this module. Run by any other identity,
+`freezeClosed` is refused with `tasks.module_account_only` (422) before it reads anything.
 
 ## `unlinkRoleSeries` (lifecycle hook)
 
@@ -601,7 +765,8 @@ It answers `{marked: [ids], frozen, failed: [{id, error}]}` for its section, wit
 | `tasks.role_invalid` | 422 | `role` is not a profile name of a module whose type the object carries (`params`: `id`, `role`) |
 | `tasks.role_not_allowed` | 422 | a task with a `role` has a rule, a parent, subtasks or a link of a series, or a subtask is hung under it (`params`: `id`, `with`; `parent` in the second case) |
 | `tasks.part_reserved` | 422 | `tasks:Task` attached to or detached from an object carrying another module's type by someone who may neither write the whole object nor runs as the carrier of one of those modules (`params`: `id`, `modules`); also `tasks:Task` detached from a task with a role of another module by anyone but that module's carrier (checked before the detach) |
-| `tasks.module_account_only` | 422 | `escalate` run by any identity but the module's account `tasks:system` |
+| `tasks.module_account_only` | 422 | `escalate` or `freezeClosed` run by any identity but the module's account `tasks:system` |
+| `tasks.delete_reserved` | 422 | an object that carries types of other modules deleted by an identity that may not delete it as a whole, may delete none of those types and is no carrier of those modules (`params`: `id`, `modules` the caller sees; `hidden: true` where the caller sees none of them, so a type it cannot see holds the delete back) |
 | `tasks.part_not_allowed` | 422 | the task part of another module's object was hung under a task (`params`: `id`, `type`, `parent`) |
 | `tasks.subtask_not_allowed` | 422 | a subtask was hung under the task of another module's object (`params`: `id`, `type`, `subtask`) |
 | `tasks.escalation_reserved` | 422 | `tasks:Escalation` updated by someone other than the module's account; detaching it stays open (`params`: `id`) |

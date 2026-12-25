@@ -155,7 +155,10 @@ Details for tenant administrators: [Interim version 0.6.0](docs/tenant-admin/REA
 An object frozen in the kernel cannot be changed any more. From 0.8.0-alpha.1 (kernel 0.13) an
 open task cannot be frozen at all: the module keeps the marker `tasks:Open` on every open task and
 every task with a role, and the kernel refuses to freeze an object, or a whole it is part of, while
-it carries one (`object.no_freeze`, 409). Close the task, or let its module detach it, first. Where
+it carries one (`object.no_freeze`, 409). Close the task, or let its module detach it, first. From
+0.8.0-alpha.3 the module freezes closed work itself: the hourly schedule `freezeClosed` freezes every
+whole tree of tasks closed for 30 days, never a subtask on its own and never the template or
+current occurrence of a running series ([operations](docs/developer/operations.md#freezeclosed)). Where
 the module's account cannot read a task (a room it holds no profile in, a hidden object) the
 marker is not kept ([operations](docs/developer/operations.md#ontaskstep-object-hook)). The module
 works around tasks frozen before, instead of failing on them:

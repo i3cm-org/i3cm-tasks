@@ -16,7 +16,8 @@ point at when they create work, and agents need one type to read and write.
    responsibility (`assignees`), dates and related objects (`concerns`).
 2. A project is a task with subtasks; a checklist is the ordered list of a task's subtasks. Subtasks
    point to their task with `parent`, a part-of reference: they live in the room of their task and are
-   deleted with it.
+   deleted with it. *(Refined in [0015](0015-closed-trees-freeze-and-templates-dissolve.md): they are
+   also frozen with it, a whole tree 30 days after all of it was closed, never on their own.)*
 3. A series is a task with a recurrence rule that later produces its occurrences
    ([0005](0005-series-advance-on-completion.md)).
 4. Responsibility goes to any carrier: a person account, a group or an agent account.

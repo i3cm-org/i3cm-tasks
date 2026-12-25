@@ -63,7 +63,8 @@ it in rooms derived from its data. The profiles `tasks:assignee` and `tasks:esca
   run is named.)* If the parent of a
   series' occurrences, or the template itself, is frozen, the series ends and this is reported. No new
   parts are added to a frozen whole. A hook on freezing may follow once tasks are actually frozen in
-  practice.
+  practice. *(Since 0.8.0-alpha.3 the module itself freezes trees closed for 30 days, and leaves
+  running series alone: [0015](0015-closed-trees-freeze-and-templates-dissolve.md).)*
 - **(c) Moving tasks.** This version has no operation to move tasks between rooms. Rights rooms are not
   the filing structure; moving between filing places is done by the modules that own them. A subtask is
   hung under its parent when it is created: a plain reference set in the create order, which needs
@@ -81,7 +82,11 @@ it in rooms derived from its data. The profiles `tasks:assignee` and `tasks:esca
   `advance` answers with an error.
 - **(e) Deleting an account or group that holds trays.** Deleting it ends its tray links without
   extra rights in those rooms; nothing blocks the deletion for that reason. Tray rooms left empty are
-  cleaned up by the daily repair.
+  cleaned up by the daily repair. *(Refined in
+  [0015](0015-closed-trees-freeze-and-templates-dissolve.md): open tasks that name the account or
+  group in `assignees` or `escalateTo` hold it back where the kernel counts references; closed tasks
+  only until they are frozen. The record of an escalation names its targets as text and holds nobody
+  back.)*
 - **(f) Rights passed to subtasks.** All kinds of rights on a whole — read, write, delete, freeze,
   derive and history — pass to its parts. The planned limit is four levels; the kernel confirms it when
   it ships object protection.

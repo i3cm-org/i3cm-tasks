@@ -3,6 +3,113 @@
 Notable changes per version of the `tasks` module, newest first. i3cm is not stable before 1.0;
 read the entry of every version you skip.
 
+## 0.8.0-alpha.3 (2026-12-25) — closed trees are frozen after 30 days, deleting a template dissolves its series
+
+Needs kernel 0.13.0-alpha.2 or later, as 0.8.0-alpha.2.
+
+- New hourly schedule `freezeClosed`, run as the module's account `tasks:system`: freezes every
+  whole tree of tasks closed for at least 30 days, a top task (no `parent`, no `role`) whose
+  subtasks at every level are all closed (done or cancelled) for as long. Closed counts from
+  `doneAt` alone (not from the last change); a task created closed (without `doneAt`) counts from
+  its creation. A subtask is never
+  frozen on its own; a tree with one open or recently closed task waits as a whole. Left alone: the
+  template and the current occurrence of a series that has not ended (also one whose template the
+  module's account cannot read), tasks with a role, tasks on objects that carry another module's
+  type (also one the module's account cannot see), frozen trees, trees of more than 200 tasks
+  (`too_large`). Each tree is frozen in a transaction of its own (one order `freeze` of the top
+  task; the kernel freezes its parts with it), so a refused tree holds back no other. The
+  candidates come from the new named filter `freezeCandidates` (a query may follow the reference
+  end `parent` only through a named filter alone). A run lists up to 5,000 candidates and starts
+  at a point that moves on by a twenty-fourth of the list each hour, so trees held back for good
+  do not take up every run. It begins no tree, and stops reading one, after 4 s of the call
+  (`stopped: "deadline"`); the next run goes on. A tree costs about 130 ms on a real kernel, so a
+  run freezes about 30 trees, some 700 a day. Answer `{frozen, skipped: [{id, reason, task?}], failed: [{id, error}],
+  stopped}`, with `leftovers` and `queryFailed` when there is something to report. Like
+  `escalate`, it refuses any identity but the module's account (`tasks.module_account_only`, 422).
+- A frozen task cannot be reopened or changed any more; open a new one. A reference from a frozen
+  task holds nothing back from being deleted.
+- New object hook `onTaskDelete` (`hookOnly`, after `delete` of `tasks:Task`, in the identity of
+  the order): when a template is deleted, the module unlinks its occurrences from the series where
+  the deleter may write them; the kernel ends the remaining links with the template. The hook only
+  unlinks what an occurrence still shows, looks at no more than 200 occurrences per delete (the
+  rest counted in `more`), passes over whatever it cannot read and never refuses the delete itself
+  (the kernel still refuses deleting a template as a whole while someone else holds a lock on one
+  of its occurrences: 409 `lock.held`, `id` of the occurrence); the
+  occurrences stay as single tasks, the generator goes with the template as before. On kernels
+  where references protect their target (checked on the end state of the order, after the delete
+  hooks), the unlinking frees the template; occurrences the deleter may not write keep holding it,
+  and a dry run of the order shows the outcome with the hooks.
+- Deleting an object that carries types of other modules (not `tasks`, not the kernel's `base`) is
+  refused unless the caller may delete the object as a whole, holds the right to delete one of
+  those types, or is the carrier of one of those modules (not the module's own account); a task's rights
+  alone never delete another module's object. The hook `onTaskDelete` checks it in phase `before`
+  (`tasks.delete_reserved`, 422, `params`: `id` and the modules the caller sees); a type the
+  caller cannot see counts as another module's, and where the caller sees none of the modules
+  (such as `base:Person` without the right to read it) the refusal says that a hidden type holds
+  the delete back (`hidden: true`). The check rests on the right to delete, not to
+  write, so frozen objects are judged like any other and a frozen task of the module's own is
+  deleted by whoever may delete it. Objects whose types all belong to `tasks` are unaffected. The
+  check refuses only deletes the kernel would refuse as well and says why; a part of a frozen whole
+  is left to the kernel (`object.frozen`). Deleting a top task deletes the subtasks hanging under
+  it with it, also old subtasks on another module's object (from before such subtasks were
+  refused); parts deleted with a whole run no hooks of their own. `onTaskDelete` is marked
+  `impersonates: ["system"]` to read the object and the caller's account also as the module's
+  account; it writes only in the caller's identity.
+- Profile `tasks:system`: new right `freeze` on `tasks:Task`, `tasks:Deadline` and
+  `tasks:Escalation`, the types a closed task of the module's own carries (the kernel asks `freeze`
+  on each explicit type of the object; the right on the top task covers its subtasks), only in the
+  module's rooms `tasks` and `tasks-trays`. No profile of the module gives `freeze` to anyone else.
+- Profile `tasks:worker`: `delete` on `tasks:Task`, `tasks:Deadline`, `tasks:Open` and
+  `tasks:Escalation` moves from `root` to the module's rooms `tasks` and `tasks-trays`; `read`,
+  `write` and `create` stay at `root`. Deleting or freezing a whole object may be decided by a
+  right on one of its types at its room, so a right on the module's types at `root` must not reach
+  every object a task hangs on. The module's account keeps `create` and `delete` on `tasks:Open`
+  and `tasks:Escalation` at `root`: it attaches and detaches the marker and the record at tasks in
+  any room. **Known gap** until the kernel has a right of its own for detaching a type: with these
+  rights at `root`, wherever a right on one type decides deleting a whole object, the module's
+  account reaches every open or escalated task in any room: the module's own plain tasks as well as
+  another module's object (for which the delete guard stops it). The module's code never deletes
+  such an object.
+- Migration of `escalatedAt` (in `escalate`): one locked task no longer holds back its section. A
+  temporary conflict (`lock.held`, `value.reserved`, `order.retry`, `tenant.busy`) refuses only its
+  order; the task the kernel names is left out at once, named in `migration.failed`, and the rest of
+  the order is written again in the same transaction (task by task when the kernel names no task),
+  so the section goes on at its speed. No order is sent past the migration's window, retries
+  included: the section then ends with what it wrote, and the rest follows in the next run. An order that aborts the section sends only its own 25 tasks
+  one by one and writes the section again without the refused one; a refused end that names a task
+  writes the section again without it. A refused task is not tried again in the same run. Before, a
+  single locked task discarded its whole section in every run, the one-by-one fallback got only a
+  few tasks through in its 1 s, often without reaching the locked task, and the migration crawled
+  until the lock was gone.
+- **Upgrade notes:**
+  - **The first runs freeze the old stock.** From the first day after the upgrade, every tree that
+    has been closed for 30 days is frozen, in pieces: as many trees as fit into 4 s per hourly run
+    (about 30), the rest in the following hours (`stopped: "deadline"` in the run's answer). Reopening such a
+    task is no longer possible afterwards. Before upgrading, reopen what must stay changeable, or
+    plan to open new tasks instead.
+  - What operators see: a new generator `schedule:freezeClosed` (hourly) as `tasks:system`; its run
+    log lists `frozen` ids, `skipped` trees with a reason (`open`, `recent`, `running_series`,
+    `role`, `foreign`, `too_large`, `not_freezable`, `gone`) and `failed` trees with the kernel's
+    error. Skipped trees are read again in later runs (the start of the run moves on hourly, so they do
+    not stop the others; beyond 5,000 candidates held back for good the run may still not reach
+    the rest); a growing `skippedCount` with `running_series` means many series whose closed
+    template waits for the series to end.
+  - Other modules that freeze tasks themselves may go on doing so; a tree frozen by someone else is
+    left alone.
+  - **Workers delete tasks only in the module's rooms.** A task in another room (beside a document,
+    in a project's room) is deleted, and its escalation record detached to arm it again, only by
+    someone with a right to delete at that room. Give such a right where people must delete tasks
+    there.
+  - **Freezing skips trees outside the module's rooms:** the module's account holds `freeze` only in
+    `tasks` and `tasks-trays`; a tree that lies only in other rooms is named in `skipped` with the
+    reason `not_freezable` in every run and stays changeable.
+  - Other modules: deleting your object that carries a task needs `delete` on one of your types on
+    it (or your carrier); `delete` on `tasks:Task` alone is refused with `tasks.delete_reserved`.
+  - Deleting a template: the module unlinks the occurrences from the series where the deleter may
+    write them; the kernel ends the remaining links with the template. On kernels where references
+    protect their target, occurrences the deleter may not write keep the template from being
+    deleted; a dry run of the order names them.
+
 ## 0.8.0-alpha.2 — escalation as a record, one transaction per task (2026-12-25)
 
 Needs kernel 0.13.0-alpha.2 or later with explicit transactions for module code (WIT
