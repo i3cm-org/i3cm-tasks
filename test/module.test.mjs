@@ -208,8 +208,8 @@ test("the marker tasks:Open is a facet that holds its object open and moves with
   }
 });
 
-test("the module needs kernel 0.13.0", () => {
-  assert.match(stripComments(moduleTs), /minKernel:\s*"0\.13\.0"/);
+test("the module needs kernel 0.13.0-alpha.2", () => {
+  assert.match(stripComments(moduleTs), /minKernel:\s*"0\.13\.0-alpha\.2"/);
 });
 
 test("tasks:Escalation records an escalation without references and goes with its task", () => {

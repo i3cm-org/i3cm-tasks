@@ -6,8 +6,10 @@ read the entry of every version you skip.
 ## 0.8.0-alpha.2 — escalation as a record, one transaction per task (unreleased)
 
 Needs kernel 0.13.0-alpha.2 or later with explicit transactions for module code (WIT
-`i3cm:module@0.13.0`, feature `module-transactions`); 0.13.0-alpha.1 is not enough, although
-`minKernel` (`"0.13.0"`) lets it load the package. The component is built against that WIT.
+`i3cm:module@0.13.0`, feature `module-transactions`); 0.13.0-alpha.1 is not enough. `minKernel` is
+now `"0.13.0-alpha.2"`: kernels from 0.13.0-alpha.2 on compare pre-releases, so the former
+`"0.13.0"` would refuse every 0.13.0 pre-release. The component is built against the WIT of kernel
+tag v0.13.0-alpha.3.
 
 - The calendar page is titled "Task calendar" (German "Aufgabenkalender") through a translated title, so it is told apart from a calendar of appointments.
 - New facet `tasks:Escalation` (`@requires(Task)`, `@movesWithHost`): `escalationAt` (when),

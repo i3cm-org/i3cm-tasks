@@ -1,6 +1,6 @@
 # i3cm-tasks
 
-**Version 0.8.0-alpha.1 needs kernel 0.13.0 or later.** As since 0.6.0, assigning a task or naming
+**Version 0.8.0-alpha.2 needs kernel 0.13.0-alpha.2 or later.** As since 0.6.0, assigning a task or naming
 an escalation target gives nobody access to it yet: people who work on their tasks only through
 `tasks:assignee` or `tasks:escalation` have no access through these profiles until trays come; see
 [Version 0.6.0](#version-060-what-it-does-not-do-yet) and the [CHANGELOG](CHANGELOG.md). Tasks

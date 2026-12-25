@@ -1,5 +1,5 @@
 // i3cm:module@0.13.0. Below this header, byte for byte: wit/module.wit of i3cm-org/i3cm-base
-// on the branch kern-0.13 at commit c69631120520, the WIT of kernel 0.13.0.
+// at tag v0.13.0-alpha.3, the WIT of kernel 0.13.0.
 // Replace it with the kernel's file of the tag a release builds against.
 
 package i3cm:module@0.13.0;
