@@ -381,9 +381,13 @@ struct Kernel {
     /// assumption of the kernel's rule; the record of an escalation must not count).
     refs_block_delete: bool,
     /// Deleting an object is refused at the end of the order while another object that is neither
-    /// frozen nor deleted refers to it (the kernel's rule as announced: a delete hook may still
-    /// unlink in the same order).
+    /// frozen nor deleted refers to it: kernels where references protect their target check this
+    /// on the end state of the order, after the delete hooks (so an after hook may still unlink).
+    /// Without it (and without `refs_block_delete`), deleting ends the object's references at both
+    /// ends, as the kernel documents.
     refs_block_at_end: bool,
+    /// Milliseconds each read of a task by id takes on the clock of a call.
+    get_ms: u64,
     /// The objects the running order deleted.
     deleted_in_order: RefCell<Vec<String>>,
     /// Opening a transaction is refused (`server.busy`).
@@ -821,6 +825,21 @@ impl Kernel {
 
     /// Freezes an object for good, with all its parts (the tasks below it through `parent`), as
     /// the kernel freezes a whole.
+    /// Whether `id` is frozen and a part (subtask) of a frozen whole.
+    fn part_of_frozen_whole(&self, id: &str) -> bool {
+        let objects = self.objects.borrow();
+        let Some(o) = objects.get(id) else {
+            return false;
+        };
+        o["frozen"] == json!(true)
+            && o["references"]["parent"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(Value::as_str)
+                .any(|p| objects.get(p).is_some_and(|w| w["frozen"] == json!(true)))
+    }
+
     fn freeze(&self, id: &str) {
         let mut objects = self.objects.borrow_mut();
         let mut todo = vec![id.to_string()];
@@ -1701,7 +1720,9 @@ impl<'a> As<'a> {
         if !k.objects.borrow().contains_key(id) || !k.can(self.who, "read", id, None) {
             return Err(not_found());
         }
-        if k.objects.borrow()[id]["frozen"] == json!(true) {
+        // a frozen object is deleted as a whole, as any other; a part of a frozen whole is not
+        // deleted on its own
+        if k.part_of_frozen_whole(id) {
             return Err(json!({ "error_id": "object.frozen", "params": { "id": id } }).to_string());
         }
         if !k.can(self.who, "delete", id, None) {
@@ -2155,6 +2176,19 @@ impl<'a> As<'a> {
                     k.deleted_in_order.borrow_mut().push(id.clone());
                     k.objects.borrow_mut().remove(&id);
                     k.placements.borrow_mut().remove(&id);
+                    // deleting an object ends its references at both ends (unless the test
+                    // models references that protect their target)
+                    if !k.refs_block_at_end && !k.refs_block_delete {
+                        for o in k.objects.borrow_mut().values_mut() {
+                            if let Some(ends) = o["references"].as_object_mut() {
+                                for l in ends.values_mut() {
+                                    if let Some(a) = l.as_array_mut() {
+                                        a.retain(|x| x != id.as_str());
+                                    }
+                                }
+                            }
+                        }
+                    }
                 }
                 other => {
                     return Err(
@@ -2210,6 +2244,13 @@ fn held_ends(t: &str) -> &'static [&'static str] {
 impl Host for As<'_> {
     fn get(&self, id: &str) -> Result<Value, String> {
         let k = self.k;
+        if k.objects
+            .borrow()
+            .get(id)
+            .is_some_and(|o| part(o, TASK).is_some())
+        {
+            k.clock.set(k.clock.get() + k.get_ms);
+        }
         k.reads.borrow_mut().push((self.who, id.to_string()));
         if !k.can(self.who, "read", id, None) {
             return Err(not_found());
@@ -2416,12 +2457,15 @@ impl Host for As<'_> {
             self.k.freeze(&id);
         }
         let mut hits: Vec<Value> = vec![];
+        // a query's hits cost no read time of their own
+        let clock = self.k.clock.get();
         for (id, raw) in candidates {
             let view = if self.k.objects.borrow().contains_key(&id) {
                 self.get(&id).ok()
             } else {
                 Some(raw)
             };
+            self.k.clock.set(clock);
             if let Some(v) = view {
                 hits.push(v);
                 if hits.len() > limit {
@@ -2594,7 +2638,22 @@ impl Host for As<'_> {
                 && self.k.open_part(id).is_none());
         }
         if !self.k.world {
-            assert_eq!(a, "write");
+            // without rooms, deleting is checked as a write
+            assert!(a == "write" || a == "delete", "{art}");
+        }
+        let frozen = self
+            .k
+            .objects
+            .borrow()
+            .get(id)
+            .is_some_and(|o| o["frozen"] == json!(true));
+        // as the kernel answers: on a frozen object `write` is false, `delete` follows the rights
+        // unless the object is a part of a frozen whole
+        if t.is_none() && frozen && a == "write" {
+            return Ok(false);
+        }
+        if a == "delete" && self.k.part_of_frozen_whole(id) {
+            return Ok(false);
         }
         Ok(self.k.can(self.who, a, id, t))
     }
@@ -9126,8 +9185,22 @@ fn the_modules_account_freezes_with_its_profile_only_in_the_modules_rooms() {
 
 // ---------- deleting a template dissolves its series ----------
 
-/// A series: template `s` with the occurrences `o1` (done) and `o2` (open, current); deleting is
-/// refused at the end of an order while a live object refers to what it deleted.
+/// A series: template `s` with the occurrences `o1` (done) and `o2` (open, current), in a kernel
+/// that ends the references of a deleted object at both ends, as documented.
+fn series_to_delete_plain() -> Kernel {
+    Kernel::with(vec![
+        template("s", Some("o2")),
+        occurrence(
+            "o1",
+            "s",
+            json!({ "subject": "o1", "status": "done", "doneAt": LATELY, "advancedAt": LATELY }),
+        ),
+        occurrence("o2", "s", json!({ "subject": "o2", "status": "open" })),
+    ])
+}
+
+/// The same series on a kernel where references protect their target: deleting is refused at the
+/// end of the order (after the delete hooks) while a live object refers to what it deleted.
 fn series_to_delete() -> Kernel {
     let mut k = Kernel::with(vec![
         template("s", Some("o2")),
@@ -9143,7 +9216,7 @@ fn series_to_delete() -> Kernel {
 }
 
 #[test]
-fn deleting_a_template_unlinks_its_occurrences_with_the_deleters_rights() {
+fn forward_compat_deleting_a_template_unlinks_its_occurrences_with_the_deleters_rights() {
     let k = series_to_delete();
     k.order_as("worker", &json!([{ "op": "delete", "id": "s" }]))
         .unwrap();
@@ -9170,7 +9243,7 @@ fn deleting_a_template_unlinks_its_occurrences_with_the_deleters_rights() {
 }
 
 #[test]
-fn an_occurrence_the_deleter_may_not_write_keeps_holding_the_template() {
+fn forward_compat_an_occurrence_the_deleter_may_not_write_keeps_holding_the_template() {
     let mut k = series_to_delete();
     k.unwritable = ["o1".to_string()].into();
     let e = err(k.order_as("worker", &json!([{ "op": "delete", "id": "s" }])));
@@ -9192,7 +9265,7 @@ fn an_occurrence_the_deleter_may_not_write_keeps_holding_the_template() {
 }
 
 #[test]
-fn a_frozen_occurrence_does_not_hold_the_template_and_keeps_its_reference() {
+fn forward_compat_a_frozen_occurrence_does_not_hold_the_template_and_keeps_its_reference() {
     let k = series_to_delete();
     k.freeze("o1");
     k.order_as("worker", &json!([{ "op": "delete", "id": "s" }]))
@@ -9352,4 +9425,247 @@ fn the_right_to_delete_the_other_type_or_that_modules_carrier_deletes_the_object
     let detach = json!({ "phase": "before", "on": "delete", "type": TASK, "id": "doc",
         "op": { "op": "detach", "id": "doc", "type": TASK } });
     assert!(k.hook("worker", "onTaskDelete", &detach).is_ok());
+}
+
+// ---------- deleting a template, with the kernel ending its links ----------
+
+#[test]
+fn the_kernel_ends_the_links_of_a_deleted_template_and_the_hook_sends_nothing() {
+    for unwritable in [false, true] {
+        let mut k = series_to_delete_plain();
+        if unwritable {
+            k.unwritable = ["o1".to_string()].into();
+        }
+        k.order_as("worker", &json!([{ "op": "delete", "id": "s" }]))
+            .unwrap();
+        assert!(!k.objects.borrow().contains_key("s"));
+        for o in ["o1", "o2"] {
+            assert_eq!(k.refs(o, "series"), json!([]), "{o}");
+        }
+        // the occurrences no longer show the link: no unlinking was sent
+        assert!(
+            !k.log
+                .borrow()
+                .iter()
+                .any(|(_, ops)| ops.to_string().contains("\"unlink\"")),
+            "unwritable: {unwritable}"
+        );
+    }
+}
+
+#[test]
+fn the_hook_after_a_delete_looks_at_a_bounded_number_of_occurrences() {
+    let n = UNLINK_MAX + 5;
+    let mut objects = vec![template("s", Some("o000"))];
+    for i in 0..n {
+        objects.push(occurrence(
+            &format!("o{i:03}"),
+            "s",
+            json!({ "subject": "o", "status": "done", "doneAt": LATELY, "advancedAt": LATELY }),
+        ));
+    }
+    let k = Kernel::with(objects);
+    let r = k
+        .hook(
+            "worker",
+            "onTaskDelete",
+            &json!({ "phase": "after", "on": "delete", "type": TASK, "id": "s", "op": { "op": "delete", "id": "s" } }),
+        )
+        .unwrap();
+    assert_eq!(r["unlinked"].as_array().unwrap().len(), UNLINK_MAX);
+    assert_eq!(r["more"], 5);
+}
+
+// ---------- the delete guard rests on `delete`, not `write` ----------
+
+#[test]
+fn a_frozen_task_of_the_modules_own_is_deleted_by_whoever_may_delete_it() {
+    let k = mail_world();
+    k.freeze("own");
+    // on a frozen object `write` is false whatever the rights: the guard does not rest on it
+    assert!(!k.who("worker").may("own", "write").unwrap());
+    delete_as(&k, "worker", "own").unwrap();
+    assert!(!k.objects.borrow().contains_key("own"));
+}
+
+#[test]
+fn a_frozen_object_of_another_module_stays_for_a_task_right_alone() {
+    let k = mail_world();
+    k.freeze("doc");
+    let e = err(delete_as(&k, "worker", "doc"));
+    assert_eq!(e["error_id"], "tasks.delete_reserved");
+    assert_eq!(e["params"], json!({ "id": "doc", "modules": [] }));
+    assert!(k.objects.borrow().contains_key("doc"));
+    // with the right to delete the other type it goes, frozen or not
+    k.assign("worker", "maildel", ROOT);
+    delete_as(&k, "worker", "doc").unwrap();
+    assert!(!k.objects.borrow().contains_key("doc"));
+}
+
+#[test]
+fn deleting_needs_no_write_and_a_hidden_type_is_found_without_it() {
+    // `reader` reads tasks and deletes them in the module's rooms, but writes nothing
+    let k = mail_world();
+    k.assign("reader", "deleter", ROOM_TASKS);
+    let e = err(delete_as(&k, "reader", "doc"));
+    assert_eq!(e["error_id"], "tasks.delete_reserved");
+    assert!(k.objects.borrow().contains_key("doc"));
+    delete_as(&k, "reader", "own").unwrap();
+    assert!(!k.objects.borrow().contains_key("own"));
+}
+
+#[test]
+fn a_part_of_a_frozen_whole_is_left_to_the_kernel() {
+    let k = mail_world();
+    k.add_task(
+        "own1",
+        ROOM_TASKS,
+        json!({ "subject": "own1", "status": "done", "doneAt": LONG_AGO }),
+        json!({ "parent": ["own"] }),
+    );
+    k.freeze("own");
+    assert!(is_frozen_in(&k, "own1"));
+    assert_eq!(err_id(delete_as(&k, "worker", "own1")), "object.frozen");
+}
+
+#[test]
+fn the_kernels_own_types_make_no_object_another_modules() {
+    // the right to delete a `base` type on the object does not stand for the other module's right
+    let mut k = mail_world();
+    k.profiles.insert(
+        "basedel",
+        vec![(vec!["read", "write", "delete"], vec!["base:Thing"])],
+    );
+    k.objects.borrow_mut().get_mut("doc").unwrap()["parts"]
+        .as_array_mut()
+        .unwrap()
+        .push(json!({ "type": "base:Thing", "attributes": {} }));
+    k.assign("worker", "basedel", ROOT);
+    let e = err(delete_as(&k, "worker", "doc"));
+    assert_eq!(e["error_id"], "tasks.delete_reserved");
+    // and `base` is named as no module
+    assert_eq!(e["params"]["modules"], json!([]));
+    assert!(k.objects.borrow().contains_key("doc"));
+}
+
+// ---------- freezing: hidden types, the moving start, the deadline in a tree ----------
+
+#[test]
+fn a_type_the_modules_account_cannot_see_keeps_the_tree_from_freezing() {
+    let k = world();
+    k.add_task(
+        "t",
+        ROOM_TASKS,
+        json!({ "subject": "t", "status": "done", "doneAt": LONG_AGO }),
+        json!({}),
+    );
+    k.add_task(
+        "t1",
+        ROOM_TASKS,
+        json!({ "subject": "t1", "status": "done", "doneAt": LONG_AGO }),
+        json!({ "parent": ["t"] }),
+    );
+    k.objects.borrow_mut().get_mut("t1").unwrap()["parts"]
+        .as_array_mut()
+        .unwrap()
+        .push(json!({ "type": "hr:Secret", "attributes": {} }));
+    let r = run_freeze(&k);
+    assert_eq!(r["frozen"], json!([]));
+    assert_eq!(
+        r["skipped"],
+        json!([{ "id": "t", "reason": "foreign", "task": "t1" }])
+    );
+    assert!(!is_frozen_in(&k, "t"));
+}
+
+#[test]
+fn the_start_of_a_run_moves_on_from_day_to_day() {
+    let ids: Vec<String> = (0..16).map(|i| format!("a{i:02}")).collect();
+    let mut k = Kernel::with(ids.iter().map(|id| done_task(id, LONG_AGO, None)).collect());
+    // three trees per run
+    k.tx_order_ms = 1500;
+    // the test's day is a multiple of FREEZE_ROTATION days: the run starts at the first
+    let day = k.who(SYSTEM).now().timestamp().div_euclid(86_400);
+    assert_eq!(day.rem_euclid(FREEZE_ROTATION), 0);
+    // a day later it starts a sixteenth of the list on
+    let next_day = k.who(SYSTEM).now() + Duration::days(1);
+    *k.today.borrow_mut() = Some(next_day);
+    let r = run_freeze(&k);
+    assert_eq!(r["frozen"], json!(["a01", "a02", "a03"]));
+    assert_eq!(r["stopped"], "deadline");
+    // trees held back for good at the start of the list (an open subtask each) do not take up
+    // every run: reads take time, and without moving on no run would get past them
+    let mut objects = vec![];
+    for i in 0..16 {
+        let id = format!("b{i:02}");
+        objects.push(done_task(&id, LONG_AGO, None));
+        if i < 8 {
+            let mut sub = task_view(
+                &format!("{id}x"),
+                json!({ "subject": "x", "status": "open" }),
+            );
+            sub["references"] = json!({ "parent": [id] });
+            objects.push(sub);
+        }
+    }
+    let mut k = Kernel::with(objects);
+    k.get_ms = 600;
+    let base = k.who(SYSTEM).now();
+    assert_eq!(run_freeze(&k)["frozen"], json!([]));
+    let mut frozen = vec![];
+    for d in 1..2 * FREEZE_ROTATION {
+        *k.today.borrow_mut() = Some(base + Duration::days(d));
+        let r = run_freeze(&k);
+        frozen.extend(r["frozen"].as_array().unwrap().iter().cloned());
+    }
+    assert_eq!(frozen.len(), 8, "{frozen:?}");
+}
+
+#[test]
+fn a_run_stops_inside_a_tree_at_the_deadline_and_leaves_nothing_open() {
+    let mut objects = vec![done_task("a", LONG_AGO, None)];
+    for i in 0..100 {
+        objects.push(done_task(&format!("a{i:03}"), LONG_AGO, Some("a")));
+    }
+    let mut k = Kernel::with(objects);
+    k.get_ms = 100;
+    let r = run_freeze(&k);
+    assert_eq!(r["stopped"], "deadline");
+    assert_eq!(r["frozen"], json!([]));
+    assert_eq!(r["skipped"], json!([]));
+    assert_eq!(k.txs_in("open"), 0);
+    assert!(!is_frozen_in(&k, "a"));
+    // a tree larger than FREEZE_TREE_MAX is skipped as a whole
+    let mut objects = vec![done_task("b", LONG_AGO, None)];
+    for i in 0..FREEZE_TREE_MAX {
+        objects.push(done_task(&format!("b{i:03}"), LONG_AGO, Some("b")));
+    }
+    let k = Kernel::with(objects);
+    let r = run_freeze(&k);
+    assert_eq!(r["skipped"], json!([{ "id": "b", "reason": "too_large" }]));
+}
+
+// ---------- the migration keeps its window ----------
+
+#[test]
+fn the_migration_sends_no_order_past_its_window_and_ends_what_it_wrote() {
+    let mut k = escalated_stock(MIGRATE_SECTION);
+    // a lock the kernel names no task for: the first batch goes task by task, and orders take long
+    k.refuse = [("e024".to_string(), "lock.held")].into();
+    k.refuse_anonymous = true;
+    k.tx_order_ms = 200;
+    let r = run_escalate(&k);
+    let m = &r["migration"];
+    let n = m["migrated"].as_u64().unwrap() as usize;
+    // the batch stopped at the window, before its 25 tasks were through
+    assert!(n < MIGRATE_BATCH - 1, "{m}");
+    assert_eq!(migrated(&k), n);
+    assert_eq!(k.txs_in("open"), 0);
+    assert_eq!(k.txs_in("committed"), 1);
+    assert_eq!(m["failed"], json!([]));
+    // the next run goes on
+    k.refuse.clear();
+    k.tx_order_ms = 0;
+    run_escalate(&k);
+    assert_eq!(migrated(&k), MIGRATE_SECTION);
 }

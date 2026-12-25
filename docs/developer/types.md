@@ -34,8 +34,8 @@ another module. A reference from a frozen task (`concerns`, `assignees`, `escala
 [operations](operations.md#freezeclosed).
 
 **Deleting another module's object** (since 0.8.0-alpha.3): deleting an object that carries types
-of other modules needs the right to delete one of those, or that module's carrier; a task's rights
-alone never delete another module's object (`tasks.delete_reserved`,
+of other modules needs the right to delete it as a whole or one of those types, or that module's
+carrier; a task's rights alone never delete another module's object (`tasks.delete_reserved`,
 [operations](operations.md#ontaskdelete-object-hook)).
 
 **Deleting a template** (since 0.8.0-alpha.3) dissolves its series: `onTaskDelete` unlinks

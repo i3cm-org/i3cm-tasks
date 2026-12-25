@@ -1642,14 +1642,25 @@ fn part_reserved(id: &str, modules: Value) -> String {
 }
 
 /// Whether the object carries a type the identity cannot see: it may write every type it sees, but
-/// not the whole object (`may(id, "write")` asks every type the object carries).
+/// not the whole object (`may(id, "write")` asks every type the object carries). Only for an
+/// object that is not frozen: on a frozen one `write` is `false` whatever the rights.
 fn has_hidden_type(host: &dyn Host, id: &str, view: &Value) -> bool {
+    hides_type_by(host, id, view, "write")
+}
+
+/// Whether the object carries a type the identity cannot see, judged by the art `art` (`write`,
+/// `delete`): the identity holds it on every type it sees (`may(id, "<art>@<type>")`), but not on
+/// the whole object (`may(id, art)`, which asks every explicit type the object carries). A block
+/// on the object or a part held back by a frozen whole makes the whole `false` as well, so `true`
+/// can also mean one of those; it never means a type is missing where the identity holds the art
+/// on every type of the object.
+fn hides_type_by(host: &dyn Host, id: &str, view: &Value, art: &str) -> bool {
     let seen = visible_types(view);
     !seen.is_empty()
-        && !host.may(id, "write").unwrap_or(false)
+        && !host.may(id, art).unwrap_or(false)
         && seen
             .iter()
-            .all(|t| host.may(id, &format!("write@{t}")).unwrap_or(false))
+            .all(|t| host.may(id, &format!("{art}@{t}")).unwrap_or(false))
 }
 
 /// The object `view` (as the identity reads it) with the types the module's account reads on it
@@ -2039,7 +2050,14 @@ pub fn adopt_series(host: &dyn Host, params: &Value) -> Result<Value, String> {
         ));
     };
     Rule::parse(rule).map_err(rule_error)?;
-    if !host.may(id, "write")? {
+    // on a frozen template `write` is false whatever the rights: the right on the type decides
+    // whether this identity may end its series
+    let art = if is_frozen(&view) {
+        format!("write@{TASK}")
+    } else {
+        "write".to_string()
+    };
+    if !host.may(id, &art)? {
         return Err(error_with(
             "tasks.adopt_needs_write",
             404,
@@ -2683,11 +2701,14 @@ type Items = Vec<(String, Vec<Value>)>;
 /// kernel names is left out (named in `failed`, not tried again in this run) and the rest written
 /// again at once; when the kernel names none, the batch goes task by task, still in `tx`. Answers
 /// the tasks written; an error that aborted the transaction comes back with the tasks of the batch
-/// that were not left out (all of them are lost with the transaction).
+/// that were not left out (all of them are lost with the transaction). No order is sent once the
+/// call has run `until`: what is written by then is answered (every order either wrote its tasks
+/// whole or nothing), the rest stays for the next run, and the section ends with what it holds.
 fn write_batch(
     host: &dyn Host,
     tx: &str,
     mut items: Items,
+    until: u64,
     m: &mut Migration,
     excluded: &mut std::collections::HashSet<String>,
 ) -> Result<Items, (String, Items)> {
@@ -2697,8 +2718,8 @@ fn write_batch(
         m.failed.push(json!({ "id": id, "error": error_id_of(e) }));
     };
     loop {
-        if items.is_empty() {
-            return Ok(items);
+        if items.is_empty() || host.elapsed_ms() >= until {
+            return Ok(vec![]);
         }
         let ops: Vec<Value> = items.iter().flat_map(|(_, o)| o.iter().cloned()).collect();
         let e = match order(ops) {
@@ -2715,6 +2736,9 @@ fn write_batch(
         // the kernel names no task: one order per task, in the same transaction
         let mut written = vec![];
         for (i, (id, ops)) in items.iter().enumerate() {
+            if host.elapsed_ms() >= until {
+                break;
+            }
             match order(ops.clone()) {
                 Ok(_) => written.push((id.clone(), ops.clone())),
                 Err(e) if is_temporary(&e) => fail(m, id, e),
@@ -2835,7 +2859,7 @@ fn migrate_escalations(host: &dyn Host) -> Migration {
                         }
                     },
                 };
-                match write_batch(host, &id, batch, &mut m, &mut excluded) {
+                match write_batch(host, &id, batch, until, &mut m, &mut excluded) {
                     Ok(written) => section.extend(written),
                     Err((_, items)) => {
                         aborted = Some(items);
@@ -2910,7 +2934,11 @@ pub const FREEZE_WHERE: &str = "parent.empty() and role.empty() and (status = 'd
 /// Milliseconds into a call after which `freezeClosed` begins no further tree.
 pub const FREEZE_UNTIL_MS: u64 = 4_000;
 /// Most tasks of one tree `freezeClosed` reads; a larger tree is skipped (`too_large`).
-pub const FREEZE_TREE_MAX: usize = 500;
+pub const FREEZE_TREE_MAX: usize = 200;
+/// Most candidates one run of `freezeClosed` lists before it begins freezing.
+pub const FREEZE_SCAN_MAX: usize = 5_000;
+/// Parts of the candidate list by which the start of a run moves on from day to day.
+pub const FREEZE_ROTATION: i64 = 16;
 
 /// When a closed task was closed: `doneAt`, or for a task without it (created closed) when it was
 /// created (`created_at` of the view).
@@ -2932,8 +2960,9 @@ fn holds_series(host: &dyn Host, view: &Value, id: &str) -> Result<bool, String>
     } else {
         match host.get(&template) {
             Ok(v) => v,
-            // the template is gone: so is the series
-            Err(e) if is_not_found(&e) => return Ok(false),
+            // deleting the template ends the link to it: one the occurrence still shows is a
+            // template the module's account cannot read, and counts as running
+            Err(e) if is_not_found(&e) => return Ok(true),
             Err(e) => return Err(e),
         }
     };
@@ -2966,17 +2995,24 @@ enum TreeCheck {
     Nothing,
     /// Why not, and the task of the tree that holds it back.
     Skip(&'static str, String),
+    /// The run's time is up before the tree was read through.
+    Deadline,
 }
 
 /// Checks the tree of the top task `top` before freezing it: every task in it is a task of the
 /// module's own (no type of another module on its object), carries no role, is closed and was
 /// closed at least `FREEZE_AFTER_DAYS` before `cutoff`, and keeps no running series going
-/// (`holds_series`). A subtask frozen earlier on its own stays as it is and is not looked into.
-/// Reasons: `gone`, `open`, `recent`, `role`, `foreign`, `running_series`, `too_large`.
+/// (`holds_series`). A type of another module counts as well where the module's account cannot see
+/// it (`has_hidden_type`). A subtask frozen earlier on its own stays as it is and is not looked
+/// into. Reasons: `gone`, `open`, `recent`, `role`, `foreign`, `running_series`, `too_large`; a
+/// tree not read through by `FREEZE_UNTIL_MS` is left for the next run (`Deadline`).
 fn check_tree(host: &dyn Host, top: &str, cutoff: DateTime<Utc>) -> Result<TreeCheck, String> {
     let mut todo = vec![top.to_string()];
     let mut read = 0;
     while let Some(id) = todo.pop() {
+        if host.elapsed_ms() >= FREEZE_UNTIL_MS {
+            return Ok(TreeCheck::Deadline);
+        }
         read += 1;
         if read > FREEZE_TREE_MAX {
             return Ok(TreeCheck::Skip("too_large", top.to_string()));
@@ -2995,7 +3031,7 @@ fn check_tree(host: &dyn Host, top: &str, cutoff: DateTime<Utc>) -> Result<TreeC
         let Some(task) = part(&view, TASK) else {
             return Ok(TreeCheck::Skip("gone", id));
         };
-        let skip = if foreign_type(&view).is_some() {
+        let skip = if foreign_type(&view).is_some() || has_hidden_type(host, &id, &view) {
             Some("foreign")
         } else if text(task, "role").is_some() {
             Some("role")
@@ -3021,12 +3057,15 @@ enum FreezeOutcome {
     Nothing,
     Skipped(Value),
     Frozen,
+    Deadline,
 }
 
-/// Freezes the tree of `top` in a transaction of its own, after `check_tree` and the kernel's own
-/// answer whether the module's account may freeze it (`may(top, "freeze")`: the right on each type
-/// of the object, no block, no part held open by a type marked `@noFreeze`). The kernel freezes
-/// the top task with all its parts.
+/// Freezes the tree of `top` in a transaction of its own, after the kernel's own answer whether
+/// the module's account may freeze it (`may(top, "freeze")`: the right on each type of the object,
+/// no block, no part held open by a type marked `@noFreeze`) and `check_tree`. Where the kernel says
+/// no, the tree is read all the same to name the reason (an open subtask holds it open); only
+/// where the tree shows none is it `not_freezable`. The kernel freezes the top task with all its
+/// parts.
 fn freeze_tree(
     host: &dyn Host,
     top: &str,
@@ -3039,16 +3078,26 @@ fn freeze_tree(
         }
         FreezeOutcome::Skipped(v)
     };
+    match host.may(top, "freeze") {
+        Ok(true) => {}
+        // frozen meanwhile, gone, held open by a part, or not the module's account's to freeze:
+        // the tree tells which, where it can
+        Ok(false) => {
+            return Ok(match check_tree(host, top, cutoff) {
+                Ok(TreeCheck::Nothing) => FreezeOutcome::Nothing,
+                Ok(TreeCheck::Skip(reason, task)) => skipped(reason, task),
+                Ok(TreeCheck::Deadline) => FreezeOutcome::Deadline,
+                Ok(TreeCheck::Freeze) | Err(_) => skipped("not_freezable", top.to_string()),
+            });
+        }
+        Err(e) if is_not_found(&e) => return Ok(skipped("gone", top.to_string())),
+        Err(e) => return Err(TxFailure::Write(e)),
+    }
     match check_tree(host, top, cutoff).map_err(TxFailure::Write)? {
         TreeCheck::Nothing => return Ok(FreezeOutcome::Nothing),
         TreeCheck::Skip(reason, task) => return Ok(skipped(reason, task)),
+        TreeCheck::Deadline => return Ok(FreezeOutcome::Deadline),
         TreeCheck::Freeze => {}
-    }
-    match host.may(top, "freeze") {
-        Ok(true) => {}
-        Ok(false) => return Ok(skipped("not_freezable", top.to_string())),
-        Err(e) if is_not_found(&e) => return Ok(skipped("gone", top.to_string())),
-        Err(e) => return Err(TxFailure::Write(e)),
     }
     write_alone(host, vec![json!({ "op": "freeze", "id": top })])?;
     Ok(FreezeOutcome::Frozen)
@@ -3065,11 +3114,13 @@ fn freeze_tree(
 /// Every tree is frozen in a transaction of its own (begin, one order `freeze`, end), so a tree
 /// the kernel refuses stays as it is and the others go on; it is named in `failed` and found again
 /// by the next run. What can be told before writing is skipped and named with its reason (and the
-/// task of the tree that holds it back, `task`). The run begins no tree after `FREEZE_UNTIL_MS`
-/// (`stopped: "deadline"`); the next run goes on, finding the rest by the same condition, so a
-/// large stock is frozen over several runs. A run whose transactions cannot be opened stops with
-/// that error id in `stopped`; a query the kernel refuses with `stopped: "query"` and
-/// `queryFailed`. First the run rolls back transactions an earlier run left open (`leftovers`).
+/// task of the tree that holds it back, `task`). The run lists up to `FREEZE_SCAN_MAX` candidates
+/// first and begins at a point that moves on by a `FREEZE_ROTATION`th of the list each day, so
+/// trees held back for good do not take up every run. It begins no tree after `FREEZE_UNTIL_MS`
+/// and stops reading a tree then (`stopped: "deadline"`); the next run goes on, finding the rest by
+/// the same condition, so a large stock is frozen over several runs. A run whose transactions
+/// cannot be opened stops with that error id in `stopped`; a query the kernel refuses with
+/// `stopped: "query"` and `queryFailed` (the candidates listed before it are still handled). First the run rolls back transactions an earlier run left open (`leftovers`).
 ///
 /// Answers `{frozen: [id, …], skipped: [{id, reason, task?}, …], failed: [{id, error}, …],
 /// stopped}`; `frozenCount`, `skippedCount` and `failedCount` when more than `REPORT_MAX` entries
@@ -3091,11 +3142,13 @@ pub fn freeze_closed(host: &dyn Host) -> Result<Value, String> {
     let mut failed = Capped::default();
     let mut stopped: Option<String> = None;
     let mut query_failed = None;
+    // the candidates first, ids only; a refused query ends the list where it was refused
+    let mut candidates: Vec<String> = vec![];
     let mut after = Value::Null;
-    'scan: loop {
+    loop {
         let page = match host.query(
             TASK,
-            &json!({ "where": FREEZE_WHERE, "after": after, "limit": 100 }),
+            &json!({ "where": FREEZE_WHERE, "after": after, "limit": 500 }),
         ) {
             Ok(p) => p,
             Err(e) => {
@@ -3104,30 +3157,37 @@ pub fn freeze_closed(host: &dyn Host) -> Result<Value, String> {
                 break;
             }
         };
-        for item in page["items"].as_array().into_iter().flatten() {
-            let Some(id) = item["id"].as_str() else {
-                continue;
-            };
-            if host.elapsed_ms() >= FREEZE_UNTIL_MS {
-                stopped = Some("deadline".into());
-                break 'scan;
-            }
-            match freeze_tree(host, id, cutoff) {
-                Ok(FreezeOutcome::Nothing) => {}
-                Ok(FreezeOutcome::Skipped(v)) => skipped.push(v),
-                Ok(FreezeOutcome::Frozen) => frozen.push(json!(id)),
-                Err(TxFailure::Write(e)) => {
-                    failed.push(json!({ "id": id, "error": error_id_of(e) }))
-                }
-                Err(TxFailure::Begin(e)) => {
-                    stopped = Some(error_id(&e).unwrap_or(e));
-                    break 'scan;
-                }
-            }
-        }
+        let ids = page["items"].as_array().into_iter().flatten();
+        candidates.extend(ids.filter_map(|i| i["id"].as_str().map(String::from)));
         after = page["next"].clone();
-        if after.is_null() {
+        if after.is_null() || candidates.len() >= FREEZE_SCAN_MAX {
             break;
+        }
+    }
+    // the start moves on by a part of the list each day, so that trees held back for good (a
+    // running series, another module's types, outside the module's rooms) never take up every run
+    let day = host.now().timestamp().div_euclid(86_400);
+    let start =
+        (day.rem_euclid(FREEZE_ROTATION) as usize * candidates.len()) / FREEZE_ROTATION as usize;
+    candidates.rotate_left(start);
+    for id in &candidates {
+        if host.elapsed_ms() >= FREEZE_UNTIL_MS {
+            stopped = Some("deadline".into());
+            break;
+        }
+        match freeze_tree(host, id, cutoff) {
+            Ok(FreezeOutcome::Nothing) => {}
+            Ok(FreezeOutcome::Skipped(v)) => skipped.push(v),
+            Ok(FreezeOutcome::Frozen) => frozen.push(json!(id)),
+            Ok(FreezeOutcome::Deadline) => {
+                stopped = Some("deadline".into());
+                break;
+            }
+            Err(TxFailure::Write(e)) => failed.push(json!({ "id": id, "error": error_id_of(e) })),
+            Err(TxFailure::Begin(e)) => {
+                stopped = Some(error_id(&e).unwrap_or(e));
+                break;
+            }
         }
     }
     let mut out = json!({ "stopped": stopped });
@@ -3145,38 +3205,34 @@ pub fn freeze_closed(host: &dyn Host) -> Result<Value, String> {
 
 // ---------- deleting ----------
 
-/// The namespaces of the types on the object outside `tasks`, `base` included, as `view` shows them.
-fn other_namespaces(view: &Value) -> Vec<&str> {
-    let mut out: Vec<&str> = visible_types(view)
-        .into_iter()
-        .filter(|t| !t.starts_with("tasks:"))
-        .filter_map(|t| t.split_once(':').map(|(ns, _)| ns))
-        .collect();
-    out.sort_unstable();
-    out.dedup();
-    out
-}
-
 /// `tasks.delete_reserved` (422) with the modules the caller may be told of.
 fn delete_reserved(id: &str, modules: Value) -> String {
     error_with(
         "tasks.delete_reserved",
         422,
-        "deleting an object that carries types of other modules needs the right to delete one of those types",
+        "deleting an object that carries types of other modules needs the right to delete those types",
         "A task's rights alone never delete another module's object: ask someone who may delete the object, or detach the task.",
         json!({ "id": id, "modules": modules }),
     )
 }
 
 /// Phase `before` of deleting an object that carries `tasks:Task`, on the state before the delete:
-/// the rights of a task alone never delete another module's object. An object whose types all
-/// belong to `tasks` is deleted by whoever may delete it. One that carries a type outside `tasks`
-/// (as the identity sees it, or as the module's account sees it besides; a type the identity
-/// cannot see counts as well, `has_hidden_type`) is deleted only by an identity that may delete one
-/// of the other types it sees (`may(id, "delete@<type>")`), or by the carrier of another module
-/// whose type the object carries (not the module's own account `tasks:system`); anyone else gets `tasks.delete_reserved` (naming only the modules the
-/// identity sees). Detaching `tasks:Task` (which runs the type's `delete` hooks too) is checked by
-/// `onTaskStep`, not here.
+/// the rights of a task alone never delete another module's object. Nothing here rests on `write`,
+/// which is `false` on a frozen object whatever the rights; a frozen object is deleted as any other.
+///
+/// - Whoever may delete the object as a whole (`may(id, "delete")`: the right on every explicit
+///   type it carries, seen or not, which is what the kernel itself asks of a delete) deletes it.
+/// - Otherwise, an object that carries no type of another module (not `tasks`, not `base`) as the
+///   identity or the module's account sees it, and none the identity cannot see (`hides_type_by`
+///   with `delete`), is left to the kernel, which answers for the missing right itself.
+/// - An object that carries one passes for the carrier of another module whose type it carries
+///   (not the module's own account `tasks:system`), and for an identity that may delete one of the
+///   other types it sees (`may(id, "delete@<type>")`); anyone else gets `tasks.delete_reserved`,
+///   naming only the modules the identity sees.
+///
+/// So the guard refuses only deletes the kernel would refuse as well, and answers why. A part of a
+/// frozen whole deleted on its own is left to the kernel (`object.frozen`). Detaching `tasks:Task`
+/// (which runs the type's `delete` hooks too) is checked by `onTaskStep`, not here.
 fn check_delete_before(host: &dyn Host, params: &Value) -> Result<(), String> {
     let (Some(id), Some("delete")) = (params["id"].as_str(), params["op"]["op"].as_str()) else {
         return Ok(());
@@ -3185,50 +3241,64 @@ fn check_delete_before(host: &dyn Host, params: &Value) -> Result<(), String> {
     let Ok(view) = host.get(id) else {
         return Ok(());
     };
-    let seen = visible_types(&view);
-    let others: Vec<&str> = seen
-        .iter()
-        .copied()
-        .filter(|t| !t.starts_with("tasks:"))
-        .collect();
-    let carried = carried_view(host, id, &view);
-    let unseen = visible_types(&carried).iter().any(|t| !seen.contains(t))
-        || has_hidden_type(host, id, &view);
-    if others.is_empty() && !unseen {
+    if host.may(id, "delete").unwrap_or(false) {
         return Ok(());
     }
-    // the carrier of another module on the object; never this module's own account, whose types
-    // every such object carries
-    if carrier_module(host)
-        .is_some_and(|m| m != "tasks" && other_namespaces(&carried).contains(&m.as_str()))
+    // a part of a frozen whole: the kernel refuses deleting it on its own
+    if is_frozen(&view)
+        && first_end(&view, "parent")
+            .and_then(|p| host.get(&p).ok())
+            .is_some_and(|p| is_frozen(&p))
     {
         return Ok(());
     }
-    for t in &others {
+    let carried = carried_view(host, id, &view);
+    let foreign = foreign_namespaces(&carried);
+    if foreign.is_empty() && !hides_type_by(host, id, &view, "delete") {
+        return Ok(());
+    }
+    // the carrier of another module on the object; never this module's own account, whose types
+    // every such object carries, nor the kernel's `base`
+    if carrier_module(host).is_some_and(|m| m != "tasks" && foreign.contains(&m.as_str())) {
+        return Ok(());
+    }
+    let others = visible_types(&view)
+        .into_iter()
+        .filter(|t| !t.starts_with("tasks:") && !t.starts_with("base:"));
+    for t in others {
         if host.may(id, &format!("delete@{t}")).unwrap_or(false) {
             return Ok(());
         }
     }
-    Err(delete_reserved(id, json!(other_namespaces(&view))))
+    Err(delete_reserved(id, json!(foreign_namespaces(&view))))
 }
 
 // ---------- deleting a template ----------
 
 /// Occurrences unlinked per order of `onTaskDelete`.
 const UNLINK_BATCH: usize = 100;
+/// Most occurrences `onTaskDelete` looks at per delete; the rest are counted in `more`.
+pub const UNLINK_MAX: usize = 200;
 
 /// Object hook `onTaskDelete`, in the identity of the order. Phase `before`: guards deleting an
 /// object that carries types of other modules (`check_delete_before`). Phase `after` (a task was
-/// deleted): deleting the
-/// template of a series dissolves the series. The hook appends to the order the unlinking of
-/// `series` at every occurrence the deleter may write, so that no occurrence holds the deleted
-/// template; the occurrences stay as tasks of their own. An occurrence the deleter may not write is
-/// left as it is and named in `left`: where the kernel counts its reference, it keeps holding the
-/// template, and the kernel's dry run of the delete names it. A frozen occurrence keeps its
-/// reference: a reference from a frozen object holds nothing back.
+/// deleted): when the template of a series is deleted, the module unlinks `series` at its
+/// occurrences where the deleter may write them, so that no occurrence holds the deleted template;
+/// the occurrences stay as tasks of their own. The kernel ends the remaining links with the
+/// template (deleting an object ends its references at both ends); the hook only unlinks what an
+/// occurrence still shows, so it is a no-op where the kernel has done so already.
+///
+/// The hook never stands in the way of the delete: an end, an occurrence or a right it cannot read
+/// is passed over, an occurrence frozen or one the deleter may not write is left (named in `left`;
+/// a frozen one keeps its reference), and at most `UNLINK_MAX` occurrences are looked at (the rest
+/// counted in `more`, ended by the kernel). It sends only unlinkings the kernel's own checks clear:
+/// the link is still there, the occurrence is not frozen, the deleter may write it, and the delete
+/// has locked it already (an operation locks both ends of the references it changes), so no lock of
+/// another account meets the hook. An unlinking refused all the same fails the order, as any
+/// refused order of a hook does; nothing further is sent then.
 /// The template's generator goes with the template: it leaves `@seriesRoot` (`onSeriesEnd`), and a
 /// run of `advance` that finds no template removes it as well. Detaching `tasks:Task` (which runs
-/// the type's `delete` hooks too) changes nothing here. Answers `{changed, unlinked, left}`.
+/// the type's `delete` hooks too) changes nothing here. Answers `{changed, unlinked, left, more?}`.
 pub fn on_task_delete(host: &dyn Host, params: &Value) -> Result<Value, String> {
     if params["phase"] == "before" {
         check_delete_before(host, params)?;
@@ -3240,40 +3310,52 @@ pub fn on_task_delete(host: &dyn Host, params: &Value) -> Result<Value, String> 
     ) else {
         return Ok(json!({ "changed": false }));
     };
-    let occurrences = match all_ends(host, id, "occurrences") {
-        Ok(o) => o,
-        // the kernel no longer shows the ends of the deleted object: nothing left to unlink
-        Err(e) if is_not_found(&e) => vec![],
-        Err(e) => return Err(e),
-    };
-    let mut unlink = vec![];
+    // the kernel no longer shows the ends of the deleted object: nothing left to unlink
+    let occurrences = all_ends(host, id, "occurrences").unwrap_or_default();
+    let mut todo = vec![];
     let mut left = vec![];
+    let mut more = 0;
     for occ in occurrences {
+        if todo.len() + left.len() >= UNLINK_MAX {
+            more += 1;
+            continue;
+        }
         // deleted in the same order, or not readable: nothing the deleter can do
-        let view = match host.get(&occ) {
-            Ok(v) => v,
-            Err(e) if is_not_found(&e) => continue,
-            Err(e) => return Err(e),
+        let Ok(view) = host.get(&occ) else {
+            continue;
         };
+        // the kernel ended the link with the template already
+        if first_end(&view, "series").as_deref() != Some(id) {
+            continue;
+        }
         // a reference from a frozen object holds nothing back, and cannot be ended
         if is_frozen(&view) {
+            left.push(occ);
             continue;
         }
         match host.may(&occ, &format!("write@{TASK}")) {
-            Ok(true) => unlink.push(occ),
-            Ok(false) => left.push(occ),
-            Err(e) if is_not_found(&e) => {}
-            Err(e) => return Err(e),
+            Ok(true) => todo.push(occ),
+            _ => left.push(occ),
         }
     }
-    for chunk in unlink.chunks(UNLINK_BATCH) {
+    let mut unlinked = vec![];
+    for chunk in todo.chunks(UNLINK_BATCH) {
         let ops: Vec<Value> = chunk
             .iter()
             .map(|o| json!({ "op": "unlink", "id": o, "end": "series" }))
             .collect();
-        host.order(&json!(ops))?;
+        if host.order(&json!(ops)).is_err() {
+            // the kernel fails the order with its own error; nothing more is sent
+            left.extend(chunk.iter().cloned());
+            break;
+        }
+        unlinked.extend(chunk.iter().cloned());
     }
-    Ok(json!({ "changed": !unlink.is_empty(), "unlinked": unlink, "left": left }))
+    let mut out = json!({ "changed": !unlinked.is_empty(), "unlinked": unlinked, "left": left });
+    if more > 0 {
+        out["more"] = json!(more);
+    }
+    Ok(out)
 }
 
 /// The type parts of the next occurrence: `subject` and `description` (not the rule, which stays on

@@ -155,7 +155,7 @@ carries it over to the next occurrence.
 | Limit | Value | Source |
 |---|---|---|
 | Escalation per run | no task begun after 4 s of the call (the rest in the next run) | `ESCALATE_UNTIL_MS` in `ops/logic/src/lib.rs` |
-| Freezing per run | no tree begun after 4 s of the call; trees of more than 500 tasks are skipped | `FREEZE_UNTIL_MS`, `FREEZE_TREE_MAX` in `ops/logic/src/lib.rs` |
+| Freezing per run | no tree begun after 4 s of the call; trees of more than 200 tasks are skipped; up to 5,000 candidates per run, the start moving on daily | `FREEZE_UNTIL_MS`, `FREEZE_TREE_MAX` in `ops/logic/src/lib.rs` |
 | Migration of `escalatedAt` per section | 300 tasks in one transaction, orders of 25, written for half of the time left until 9 s of the call; tasks of a refused section one by one for at most 1 s | `MIGRATE_SECTION`, `MIGRATE_BATCH`, `MIGRATE_DONE_MS`, `MIGRATE_ALONE_MS` |
 | Delay of a pending next occurrence | up to one hour (generator rule `FREQ=HOURLY`) | `GENERATOR_RULE` |
 | Search for the next date of a rule | 1,000 periods; none found ends the series | `Rule::next_after` |

@@ -235,9 +235,10 @@ than 2,000 candidates; the rest follow in the next run
 ([operations.md](../developer/operations.md#escalate)). A task is escalated once, so the work per
 run is the number of tasks that became overdue since the last run, not the number of open tasks.
 
-**Load of `freezeClosed`.** One paged query per tenant and day (100 hits per page) for closed top
-tasks; per candidate, one read per task of its tree, and one transaction for each tree it freezes.
-It begins no tree after 4 s of the call; the next day goes on. After an upgrade to 0.8.0-alpha.3 the
+**Load of `freezeClosed`.** One paged query per tenant and day (500 hits per page, up to 5,000
+candidates) for closed top tasks; per candidate, one `may` call and one read per task of its tree (at
+most 200), and one transaction for each tree it freezes. It begins no tree, and stops reading one,
+after 4 s of the call; the next day goes on, starting a sixteenth of the list further on. After an upgrade to 0.8.0-alpha.3 the
 first runs work off the stock of trees closed for more than 30 days in such pieces. Trees it skips
 (an open or recently closed subtask, a running series) are read again each day and named in the
 run's answer ([operations.md](../developer/operations.md#freezeclosed)).

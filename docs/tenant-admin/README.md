@@ -185,8 +185,9 @@ date. The supported rules are listed under [supported rules](../developer/operat
   cause, then resume it with `POST /v1/generators/{id}/resume` (missed runs are not made up), or let
   someone adopt the series.
 - **Ending a series.** Empty the rule on the template or delete the template; an `UNTIL` or `COUNT` in
-  the rule ends it as well. Deleting the template (since 0.8.0-alpha.3) also unlinks the occurrences
-  the deleting person may write; they stay as single tasks. Freezing the template, or the parent task of the current occurrence,
+  the rule ends it as well. Deleting the template (since 0.8.0-alpha.3) unlinks the occurrences from
+  the series where the deleting person may write them, and the kernel ends the remaining links with
+  the template; they stay as single tasks. Freezing the template, or the parent task of the current occurrence,
   ends it too: the generator is removed, and completing says `"frozen": true`
   ([frozen series](../developer/operations.md#frozen-series)).
 - **Where the next occurrence goes (0.6.0).** In a room of the completed occurrence that the person
