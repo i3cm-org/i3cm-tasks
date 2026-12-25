@@ -2930,15 +2930,21 @@ pub const FREEZE_AFTER_DAYS: i64 = 30;
 /// Candidates of `freezeClosed`: top tasks (no parent) without a role, closed, not frozen, closed
 /// at least `FREEZE_AFTER_DAYS` ago. A task closed without `doneAt` (one created closed) counts as
 /// closed since it was created. Whether the whole tree is closed is checked in code (`check_tree`).
+/// This is the wording of the named filter `freezeCandidates` in `i3cm/module.ts`; the run queries
+/// that filter (`FREEZE_FILTER`), never this text: the kernel refuses a reference end such as
+/// `parent` in a free query (`query.path_not_allowed`), but takes it in a named filter alone.
 pub const FREEZE_WHERE: &str = "parent.empty() and role.empty() and (status = 'done' or status = 'cancelled') and (doneAt <= now() - 30 days or (doneAt.empty() and _createdAt <= now() - 30 days)) and _frozen = false";
 /// Milliseconds into a call after which `freezeClosed` begins no further tree.
 pub const FREEZE_UNTIL_MS: u64 = 4_000;
+/// The named filter `freezeClosed` queries for its candidates (`FREEZE_WHERE`).
+pub const FREEZE_FILTER: &str = "@tasks:freezeCandidates";
 /// Most tasks of one tree `freezeClosed` reads; a larger tree is skipped (`too_large`).
 pub const FREEZE_TREE_MAX: usize = 200;
 /// Most candidates one run of `freezeClosed` lists before it begins freezing.
 pub const FREEZE_SCAN_MAX: usize = 5_000;
-/// Parts of the candidate list by which the start of a run moves on from day to day.
-pub const FREEZE_ROTATION: i64 = 16;
+/// Parts of the candidate list by which the start of a run moves on from hour to hour: with the
+/// hourly schedule the start goes once round the list each day.
+pub const FREEZE_ROTATION: i64 = 24;
 
 /// When a closed task was closed: `doneAt`, or for a task without it (created closed) when it was
 /// created (`created_at` of the view).
@@ -3103,9 +3109,10 @@ fn freeze_tree(
     Ok(FreezeOutcome::Frozen)
 }
 
-/// Schedule `freezeClosed` (daily, as the module's account `tasks:system`; any other identity is
+/// Schedule `freezeClosed` (hourly, as the module's account `tasks:system`; any other identity is
 /// refused with `tasks.module_account_only`, 422, before anything is read): freezes every whole
-/// tree of tasks that has been closed for `FREEZE_AFTER_DAYS`: a top task (`FREEZE_WHERE`) whose
+/// tree of tasks that has been closed for `FREEZE_AFTER_DAYS`: a top task (`FREEZE_WHERE`, queried
+/// as the named filter `FREEZE_FILTER`) whose
 /// subtasks, at every level, are closed as long (`check_tree`). A subtask is never frozen on its
 /// own; a tree with one open or recently closed task waits as a whole. Left alone: a tree that
 /// keeps a running series going (its template or current occurrence), tasks with a role (a
@@ -3115,7 +3122,7 @@ fn freeze_tree(
 /// the kernel refuses stays as it is and the others go on; it is named in `failed` and found again
 /// by the next run. What can be told before writing is skipped and named with its reason (and the
 /// task of the tree that holds it back, `task`). The run lists up to `FREEZE_SCAN_MAX` candidates
-/// first and begins at a point that moves on by a `FREEZE_ROTATION`th of the list each day, so
+/// first and begins at a point that moves on by a `FREEZE_ROTATION`th of the list each hour, so
 /// trees held back for good do not take up every run. It begins no tree after `FREEZE_UNTIL_MS`
 /// and stops reading a tree then (`stopped: "deadline"`); the next run goes on, finding the rest by
 /// the same condition, so a large stock is frozen over several runs. A run whose transactions
@@ -3131,7 +3138,7 @@ pub fn freeze_closed(host: &dyn Host) -> Result<Value, String> {
             "tasks.module_account_only",
             422,
             "only the module's own account freezes closed tasks",
-            "The schedule runs it every day; it cannot be called with the rights of another account.",
+            "The schedule runs it every hour; it cannot be called with the rights of another account.",
             json!({}),
         ));
     }
@@ -3148,7 +3155,7 @@ pub fn freeze_closed(host: &dyn Host) -> Result<Value, String> {
     loop {
         let page = match host.query(
             TASK,
-            &json!({ "where": FREEZE_WHERE, "after": after, "limit": 500 }),
+            &json!({ "where": FREEZE_FILTER, "after": after, "limit": 500 }),
         ) {
             Ok(p) => p,
             Err(e) => {
@@ -3164,11 +3171,11 @@ pub fn freeze_closed(host: &dyn Host) -> Result<Value, String> {
             break;
         }
     }
-    // the start moves on by a part of the list each day, so that trees held back for good (a
+    // the start moves on by a part of the list each hour, so that trees held back for good (a
     // running series, another module's types, outside the module's rooms) never take up every run
-    let day = host.now().timestamp().div_euclid(86_400);
+    let hour = host.now().timestamp().div_euclid(3_600);
     let start =
-        (day.rem_euclid(FREEZE_ROTATION) as usize * candidates.len()) / FREEZE_ROTATION as usize;
+        (hour.rem_euclid(FREEZE_ROTATION) as usize * candidates.len()) / FREEZE_ROTATION as usize;
     candidates.rotate_left(start);
     for id in &candidates {
         if host.elapsed_ms() >= FREEZE_UNTIL_MS {
@@ -3205,8 +3212,19 @@ pub fn freeze_closed(host: &dyn Host) -> Result<Value, String> {
 
 // ---------- deleting ----------
 
-/// `tasks.delete_reserved` (422) with the modules the caller may be told of.
-fn delete_reserved(id: &str, modules: Value) -> String {
+/// `tasks.delete_reserved` (422) with the modules the caller may be told of. Where the caller sees
+/// none of them, what holds the delete back is a type on the object the caller cannot see (another
+/// module's or the kernel's): the error says so (`hidden: true`) instead of naming no module.
+fn delete_reserved(id: &str, modules: Vec<&str>) -> String {
+    if modules.is_empty() {
+        return error_with(
+            "tasks.delete_reserved",
+            422,
+            "the object carries a type you cannot see; deleting it needs the right to delete every type it carries",
+            "Ask someone who may delete the object as a whole, or detach the task.",
+            json!({ "id": id, "modules": modules, "hidden": true }),
+        );
+    }
     error_with(
         "tasks.delete_reserved",
         422,
@@ -3228,7 +3246,7 @@ fn delete_reserved(id: &str, modules: Value) -> String {
 /// - An object that carries one passes for the carrier of another module whose type it carries
 ///   (not the module's own account `tasks:system`), and for an identity that may delete one of the
 ///   other types it sees (`may(id, "delete@<type>")`); anyone else gets `tasks.delete_reserved`,
-///   naming only the modules the identity sees.
+///   naming only the modules the identity sees, and `hidden: true` where it sees none of them.
 ///
 /// So the guard refuses only deletes the kernel would refuse as well, and answers why. A part of a
 /// frozen whole deleted on its own is left to the kernel (`object.frozen`). Detaching `tasks:Task`
@@ -3270,7 +3288,7 @@ fn check_delete_before(host: &dyn Host, params: &Value) -> Result<(), String> {
             return Ok(());
         }
     }
-    Err(delete_reserved(id, json!(foreign_namespaces(&view))))
+    Err(delete_reserved(id, foreign_namespaces(&view)))
 }
 
 // ---------- deleting a template ----------

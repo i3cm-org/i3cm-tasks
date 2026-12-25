@@ -210,6 +210,78 @@ const TASK_NAMES: [&str; 25] = [
 const DEADLINE_NAMES: [&str; 4] = ["direction", "reminderAt", "effect", "basis"];
 const ESCALATION_NAMES: [&str; 3] = ["escalationAt", "escalationTargets", "escalationReason"];
 
+/// Reference ends of the types the module queries, as `i3cm/types/tasks.ts` declares them, and
+/// the ends other types hold towards them.
+const REFERENCE_ENDS: [&str; 18] = [
+    "assignees",
+    "editor",
+    "parent",
+    "subtasks",
+    "series",
+    "occurrences",
+    "current",
+    "currentOf",
+    "concerns",
+    "escalateTo",
+    "assignedTasks",
+    "escalationTasks",
+    "taskEdits",
+    "relatedTasks",
+    "taskRoom",
+    "watchRoom",
+    "taskRoomOf",
+    "watchRoomOf",
+];
+
+/// Whether a free `where` (anything but one named filter alone) follows a reference end, which
+/// the kernel refuses in a query (`query.path_not_allowed`), also as `exists()` or `empty()`.
+/// The one step to `%me` the kernel allows (`<end> = %me`) is let through; `_room` is a step too.
+fn follows_reference(wh: &str) -> bool {
+    let wh = wh.trim();
+    if wh.starts_with('@') && !wh.contains(char::is_whitespace) {
+        return false;
+    }
+    let chars: Vec<char> = wh.chars().collect();
+    let mut i = 0;
+    let mut quoted = false;
+    while i < chars.len() {
+        let c = chars[i];
+        if c == '\'' {
+            quoted = !quoted;
+            i += 1;
+            continue;
+        }
+        if quoted || !(c.is_ascii_alphanumeric() || c == '_') {
+            i += 1;
+            continue;
+        }
+        let start = i;
+        while i < chars.len() && (chars[i].is_ascii_alphanumeric() || chars[i] == '_') {
+            i += 1;
+        }
+        // a later step of a path or a method (`empty`, `exists`): its first step decides
+        if start > 0 && chars[start - 1] == '.' {
+            continue;
+        }
+        let name: String = chars[start..i].iter().collect();
+        if name == "_room" {
+            return true;
+        }
+        if REFERENCE_ENDS.contains(&name.as_str()) {
+            let rest: String = chars[i..].iter().collect::<String>();
+            let to_me = rest.trim_start().strip_prefix('=').is_some_and(|r| {
+                r.trim_start()
+                    .strip_prefix("%me")
+                    .is_some_and(|r| !r.starts_with(|c: char| c.is_alphanumeric() || c == '.'))
+            });
+            if !to_me {
+                return true;
+            }
+        }
+    }
+    false
+}
+
 /// The first name in filter `wh` the kernel cannot resolve on type `t`, as it resolves names: the
 /// type's own, its host's (`@requires`) and those of the types attachable to it. `tasks:Task` has
 /// the facets `tasks:Deadline`, `tasks:Open` and `tasks:Escalation`; `tasks:Deadline` has its own
@@ -2315,8 +2387,9 @@ impl Host for As<'_> {
     /// Stands in for the kernel's `where`. The escalation filters: open, not escalated, marked
     /// `eligible` (the time condition), and for deadlines only those against us. `@held`: tasks
     /// that name a holder; `status.exists()`: all tasks; `traySince.exists()` at `base:Carrier`:
-    /// holders with a tray. A filter that follows a reference is refused as the kernel refuses it.
-    /// Only what the identity may read.
+    /// holders with a tray. `@tasks:freezeCandidates`: as `FREEZE_WHERE` declares it. A free filter
+    /// that follows a reference end is refused as the kernel refuses it (`follows_reference`); a
+    /// named filter alone may follow references. Only what the identity may read.
     fn query(&self, t: &str, filter: &Value) -> Result<Value, String> {
         let limit = filter["limit"].as_u64().unwrap_or(100) as usize;
         let after = filter["after"].as_str().unwrap_or("").to_string();
@@ -2325,18 +2398,7 @@ impl Host for As<'_> {
             .query_log
             .borrow_mut()
             .push((t.to_string(), wh.clone(), filter["after"].clone()));
-        if [
-            "assignedTasks",
-            "escalationTasks",
-            "assignees.",
-            "escalateTo.",
-            "taskRoomOf",
-            "watchRoomOf",
-            "_room",
-        ]
-        .iter()
-        .any(|p| wh.contains(p))
-        {
+        if follows_reference(&wh) {
             return Err(
                 json!({ "error_id": "query.path_not_allowed", "params": { "where": wh } })
                     .to_string(),
@@ -2377,7 +2439,7 @@ impl Host for As<'_> {
             ESCALATE_TASKS,
             MARK_FILTER,
             LEGACY_ESCALATED,
-            FREEZE_WHERE,
+            FREEZE_FILTER,
         ]
         .contains(&wh.as_str());
         let cutoff = self.now() - Duration::days(FREEZE_AFTER_DAYS);
@@ -2403,7 +2465,7 @@ impl Host for As<'_> {
                     o["frozen"] != json!(true)
                         && part(o, TASK).is_some_and(|t| t.get("escalatedAt").is_some())
                 }
-                FREEZE_WHERE => {
+                FREEZE_FILTER => {
                     let task = part(o, TASK).cloned().unwrap_or_default();
                     let since = time(task.get("doneAt")).or_else(|| {
                         task.get("doneAt")
@@ -8871,6 +8933,20 @@ fn run_freeze(k: &Kernel) -> Value {
     k.request(SYSTEM, "freezeClosed", &json!({})).unwrap()
 }
 
+/// The entries of a run's list in a fixed order: the start of a run moves on from hour to hour.
+fn sorted(v: &Value) -> Value {
+    let mut list = v.as_array().cloned().unwrap_or_default();
+    list.sort_by_key(|x| x.to_string());
+    Value::Array(list)
+}
+
+/// Midnight UTC of the tests' day: a run then starts at the first candidate.
+fn midnight() -> DateTime<Utc> {
+    DateTime::parse_from_rfc3339("2026-11-27T00:00:00Z")
+        .unwrap()
+        .with_timezone(&Utc)
+}
+
 fn is_frozen_in(k: &Kernel, id: &str) -> bool {
     k.obj(id)["frozen"] == json!(true)
 }
@@ -8943,7 +9019,7 @@ fn thirty_days_count_from_done_at_or_for_a_task_created_closed_from_its_creation
         sub_created_lately,
     ]);
     let r = run_freeze(&k);
-    assert_eq!(r["frozen"], json!(["e", "g", "i"]));
+    assert_eq!(sorted(&r["frozen"]), json!(["e", "g", "i"]));
     assert_eq!(
         r["skipped"],
         json!([{ "id": "j", "reason": "recent", "task": "j1" }])
@@ -9016,9 +9092,9 @@ fn the_template_and_current_occurrence_of_a_running_series_wait_until_it_ends() 
         without_occurrence,
     ]);
     let r = run_freeze(&k);
-    assert_eq!(r["frozen"], json!(["s1", "u", "u2", "v"]));
+    assert_eq!(sorted(&r["frozen"]), json!(["s1", "u", "u2", "v"]));
     assert_eq!(
-        r["skipped"],
+        sorted(&r["skipped"]),
         json!([
             { "id": "s", "reason": "running_series" },
             { "id": "w", "reason": "running_series" },
@@ -9058,7 +9134,7 @@ fn tasks_with_a_role_and_tasks_of_another_modules_object_are_not_frozen() {
     assert_eq!(r["frozen"], json!([]));
     // a top task with a role is no candidate at all
     assert_eq!(
-        r["skipped"],
+        sorted(&r["skipped"]),
         json!([{ "id": "p", "reason": "role", "task": "p1" }, { "id": "q", "reason": "foreign" }])
     );
     assert_eq!(k.writes(), 0);
@@ -9094,6 +9170,7 @@ fn the_freezing_stops_before_the_deadline_and_the_next_run_goes_on() {
     );
     // a tree takes 1.5 s: trees begin at 0, 1.5 and 3 s, the fourth would begin at 4.5 s
     k.tx_order_ms = 1500;
+    *k.today.borrow_mut() = Some(midnight());
     let r = run_freeze(&k);
     assert_eq!(r["frozen"], json!(["a", "b", "c"]));
     assert_eq!(r["stopped"], "deadline");
@@ -9372,13 +9449,13 @@ fn a_tasks_rights_alone_never_delete_another_modules_object() {
             (json!("tasks.delete_reserved"), json!(422)),
             "read: {read}"
         );
-        // the modules are named only to who sees them
-        let modules = if read { json!(["mail"]) } else { json!([]) };
-        assert_eq!(
-            e["params"],
-            json!({ "id": "doc", "modules": modules }),
-            "read: {read}"
-        );
+        // the modules are named only to who sees them; who sees none is told of a hidden type
+        let params = if read {
+            json!({ "id": "doc", "modules": ["mail"] })
+        } else {
+            json!({ "id": "doc", "modules": [], "hidden": true })
+        };
+        assert_eq!(e["params"], params, "read: {read}");
         assert!(k.objects.borrow().contains_key("doc"));
     }
 }
@@ -9494,7 +9571,10 @@ fn a_frozen_object_of_another_module_stays_for_a_task_right_alone() {
     k.freeze("doc");
     let e = err(delete_as(&k, "worker", "doc"));
     assert_eq!(e["error_id"], "tasks.delete_reserved");
-    assert_eq!(e["params"], json!({ "id": "doc", "modules": [] }));
+    assert_eq!(
+        e["params"],
+        json!({ "id": "doc", "modules": [], "hidden": true })
+    );
     assert!(k.objects.borrow().contains_key("doc"));
     // with the right to delete the other type it goes, frozen or not
     k.assign("worker", "maildel", ROOT);
@@ -9548,6 +9628,82 @@ fn the_kernels_own_types_make_no_object_another_modules() {
     assert!(k.objects.borrow().contains_key("doc"));
 }
 
+#[test]
+fn a_type_the_deleter_cannot_see_is_named_as_hidden_not_as_another_modules() {
+    // a kernel type the worker may not read on a task of the module's own
+    let k = mail_world();
+    k.objects.borrow_mut().get_mut("own").unwrap()["parts"]
+        .as_array_mut()
+        .unwrap()
+        .push(json!({ "type": "base:Person", "attributes": {} }));
+    let e = err(delete_as(&k, "worker", "own"));
+    assert_eq!(e["error_id"], "tasks.delete_reserved");
+    assert_eq!(e["status"], 422);
+    assert_eq!(
+        e["params"],
+        json!({ "id": "own", "modules": [], "hidden": true })
+    );
+    assert!(
+        e["description"].as_str().unwrap().contains("cannot see"),
+        "{e}"
+    );
+    assert!(k.objects.borrow().contains_key("own"));
+    // a type of another module the deleter sees names that module, and no hidden type
+    let k = mail_world();
+    k.assign("worker", "mailread", ROOT);
+    let e = err(delete_as(&k, "worker", "doc"));
+    assert_eq!(e["params"].get("hidden"), None);
+    assert!(
+        !e["description"].as_str().unwrap().contains("cannot see"),
+        "{e}"
+    );
+}
+
+// ---------- free queries follow no reference end ----------
+
+#[test]
+fn free_queries_follow_no_reference_end_and_freezing_uses_the_named_filter() {
+    let k = world();
+    let s = k.who(SYSTEM);
+    // the kernel refuses reference ends in a free query, also as `empty()` or `exists()`
+    for wh in [
+        FREEZE_WHERE,
+        "parent.empty()",
+        "series.empty() and status = 'done'",
+        "subtasks.exists()",
+        "_room.name = 'x'",
+    ] {
+        assert_eq!(
+            err_id(s.query(TASK, &json!({ "where": wh }))),
+            "query.path_not_allowed",
+            "{wh}"
+        );
+    }
+    // the free filters of the module follow none; a named filter alone may
+    for wh in [ESCALATE_TASKS, LEGACY_ESCALATED, MARK_FILTER] {
+        assert!(!follows_reference(wh), "{wh}");
+    }
+    assert!(!follows_reference(ESCALATE_DEADLINES));
+    assert!(!follows_reference(FREEZE_FILTER));
+    assert!(!follows_reference("assignees = %me"));
+    assert!(follows_reference("assignees = %me and parent.empty()"));
+    assert!(s.query(TASK, &json!({ "where": FREEZE_FILTER })).is_ok());
+    // a run queries the named filter, never the text
+    k.add_task(
+        "t",
+        ROOM_TASKS,
+        json!({ "subject": "t", "status": "done", "doneAt": LONG_AGO }),
+        json!({}),
+    );
+    k.query_log.borrow_mut().clear();
+    let r = run_freeze(&k);
+    assert_eq!(r["frozen"], json!(["t"]));
+    assert_eq!(r.get("queryFailed"), None);
+    let log = k.query_log.borrow();
+    assert!(log.iter().any(|(_, w, _)| w == FREEZE_FILTER));
+    assert!(log.iter().all(|(_, w, _)| w != FREEZE_WHERE));
+}
+
 // ---------- freezing: hidden types, the moving start, the deadline in a tree ----------
 
 #[test]
@@ -9579,20 +9735,30 @@ fn a_type_the_modules_account_cannot_see_keeps_the_tree_from_freezing() {
 }
 
 #[test]
-fn the_start_of_a_run_moves_on_from_day_to_day() {
-    let ids: Vec<String> = (0..16).map(|i| format!("a{i:02}")).collect();
+fn the_start_of_a_run_moves_on_from_hour_to_hour() {
+    let n = FREEZE_ROTATION as usize;
+    let ids: Vec<String> = (0..n).map(|i| format!("a{i:02}")).collect();
     let mut k = Kernel::with(ids.iter().map(|id| done_task(id, LONG_AGO, None)).collect());
     // three trees per run
     k.tx_order_ms = 1500;
-    // the test's day is a multiple of FREEZE_ROTATION days: the run starts at the first
-    let day = k.who(SYSTEM).now().timestamp().div_euclid(86_400);
-    assert_eq!(day.rem_euclid(FREEZE_ROTATION), 0);
-    // a day later it starts a sixteenth of the list on
-    let next_day = k.who(SYSTEM).now() + Duration::days(1);
-    *k.today.borrow_mut() = Some(next_day);
+    // at midnight UTC the hour is a multiple of FREEZE_ROTATION hours: the run starts at the first
+    let midnight = midnight();
+    assert_eq!(
+        midnight
+            .timestamp()
+            .div_euclid(3_600)
+            .rem_euclid(FREEZE_ROTATION),
+        0
+    );
+    // an hour later it starts a FREEZE_ROTATIONth of the list on
+    *k.today.borrow_mut() = Some(midnight + Duration::hours(1));
     let r = run_freeze(&k);
     assert_eq!(r["frozen"], json!(["a01", "a02", "a03"]));
     assert_eq!(r["stopped"], "deadline");
+    // the next hour goes on from there, past what the last run froze
+    *k.today.borrow_mut() = Some(midnight + Duration::hours(2));
+    let r = run_freeze(&k);
+    assert_eq!(r["frozen"], json!(["a04", "a05", "a06"]));
     // trees held back for good at the start of the list (an open subtask each) do not take up
     // every run: reads take time, and without moving on no run would get past them
     let mut objects = vec![];
@@ -9610,11 +9776,12 @@ fn the_start_of_a_run_moves_on_from_day_to_day() {
     }
     let mut k = Kernel::with(objects);
     k.get_ms = 600;
-    let base = k.who(SYSTEM).now();
+    *k.today.borrow_mut() = Some(midnight);
     assert_eq!(run_freeze(&k)["frozen"], json!([]));
     let mut frozen = vec![];
-    for d in 1..2 * FREEZE_ROTATION {
-        *k.today.borrow_mut() = Some(base + Duration::days(d));
+    // within one day of hourly runs
+    for h in 1..FREEZE_ROTATION {
+        *k.today.borrow_mut() = Some(midnight + Duration::hours(h));
         let r = run_freeze(&k);
         frozen.extend(r["frozen"].as_array().unwrap().iter().cloned());
     }

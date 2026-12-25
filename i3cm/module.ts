@@ -59,6 +59,10 @@ export const filters: Record<string, FilterDef> = {
   seriesRoot: { type: "tasks:Task", where: "recurrence.exists()" },
   /** Tasks that are not closed (neither done nor cancelled). */
   open: { type: "tasks:Task", where: "status != 'done' and status != 'cancelled'" },
+  /** Candidates of `freezeClosed`: top tasks (no parent) without a role, closed at least 30 days
+   *  ago (a task created closed counts from its creation), not frozen. A named filter, because a
+   *  query may follow the reference end `parent` only through a named filter alone. */
+  freezeCandidates: { type: "tasks:Task", where: "parent.empty() and role.empty() and (status = 'done' or status = 'cancelled') and (doneAt <= now() - 30 days or (doneAt.empty() and _createdAt <= now() - 30 days)) and _frozen = false" },
 };
 /**
  * Code in ops/. `complete` marks a task done. The object hook `onTaskStep` runs after every step of
@@ -87,7 +91,7 @@ export const operations: OperationDef[] = [
   /** The schedule's operation: it refuses any identity but the module's account. It impersonates
    *  the account only to tell whether it already runs as it. */
   { name: "escalate", impersonates: ["system"] },
-  /** The daily schedule's operation: like `escalate`, it refuses any identity but the module's
+  /** The hourly schedule's operation: like `escalate`, it refuses any identity but the module's
    *  account and impersonates it only to tell whether it already runs as it. */
   { name: "freezeClosed", impersonates: ["system"] },
   /** Before a delete it reads the object and the deleter's account also as the module's account
@@ -137,4 +141,4 @@ export const hooks: HookDef[] = [
 ];
 /** Run as the module's account (`carriers`); `escalate` also turns `escalatedAt` of earlier
  *  versions into `tasks:Escalation`; `freezeClosed` freezes trees of tasks closed for 30 days. */
-export const schedules: ScheduleDef[] = [ { op: "escalate", rrule: "FREQ=HOURLY" }, { op: "freezeClosed", rrule: "FREQ=DAILY" } ];
+export const schedules: ScheduleDef[] = [ { op: "escalate", rrule: "FREQ=HOURLY" }, { op: "freezeClosed", rrule: "FREQ=HOURLY" } ];

@@ -24,7 +24,7 @@ for), is not escalated, gets `doneAt`, and a series goes on with its next occurr
 cases. Setting a closed task back to `open`, `in_progress` or `waiting` opens it again and clears
 `doneAt`.
 
-**Frozen after 30 days** (since 0.8.0-alpha.3). The daily schedule `freezeClosed` freezes every
+**Frozen after 30 days** (since 0.8.0-alpha.3). The hourly schedule `freezeClosed` freezes every
 whole tree of tasks (a top task with all its subtasks) once all of it has been closed for 30 days:
 counted from `doneAt`, for a task created closed from its creation. From then on the tree can no
 longer be reopened or changed; open a new task instead. Left alone: the template and the current

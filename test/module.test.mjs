@@ -287,9 +287,9 @@ test("node attributes name only names of the node's type, its supertypes or its 
   assert.ok(known("Deadline").has("status"));
 });
 
-test("closed trees are frozen daily by the module's account, with freeze only on the module's own types", () => {
+test("closed trees are frozen hourly by the module's account, with freeze only on the module's own types", () => {
   const schedules = /^export\s+const\s+schedules\b.*$/m.exec(stripComments(moduleTs))[0];
-  assert.match(schedules, /\{\s*op:\s*"freezeClosed",\s*rrule:\s*"FREQ=DAILY"\s*\}/);
+  assert.match(schedules, /\{\s*op:\s*"freezeClosed",\s*rrule:\s*"FREQ=HOURLY"\s*\}/);
   const profiles = block(moduleTs, "profiles");
   const rights = (name) => profiles.match(new RegExp(`name:\\s*"${name}"[\\s\\S]*?\\] \\},`))[0];
   const freeze = [...rights("system").matchAll(/\{[^{}]*"freeze"[^{}]*\}/g)].map((m) => m[0]);
@@ -299,6 +299,18 @@ test("closed trees are frozen daily by the module's account, with freeze only on
   }
   // nobody else is given freeze by this module
   for (const name of ["reader", "worker", "assignee", "escalation"]) assert.doesNotMatch(rights(name), /"freeze"/, name);
+});
+
+test("the candidates of freezeClosed are the named filter freezeCandidates, worded as the code's FREEZE_WHERE", () => {
+  const lib = readFileSync(root + "ops/logic/src/lib.rs", "utf8");
+  const where = /pub const FREEZE_WHERE: &str =\s*"([^"]+)";/.exec(lib)[1];
+  assert.match(lib, /pub const FREEZE_FILTER: &str = "@tasks:freezeCandidates";/);
+  const filters = block(moduleTs, "filters");
+  const m = /freezeCandidates:\s*\{\s*type:\s*"tasks:Task",\s*where:\s*"([^"]+)"\s*\}/.exec(filters);
+  assert.ok(m, "freezeCandidates is declared on tasks:Task");
+  assert.equal(m[1], where);
+  // a filter with time and reference paths serves no events: no hook binds it
+  assert.doesNotMatch(block(moduleTs, "hooks"), /@freezeCandidates|@tasks:freezeCandidates/);
 });
 
 test("deleting a task runs onTaskDelete before and after the delete", () => {

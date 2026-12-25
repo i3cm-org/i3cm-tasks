@@ -140,10 +140,10 @@ others go on. The run begins no task after 4 s of its 10 s; the rest follows in 
 After that, with the rest of the call, the run turns the `escalatedAt` of earlier versions into
 the record, in sections of one transaction each.
 
-**Freezing.** Every day `freezeClosed` runs as `tasks:system` and freezes each whole tree of tasks
+**Freezing.** Every hour `freezeClosed` runs as `tasks:system` and freezes each whole tree of tasks
 closed for 30 days (a top task with all its subtasks), one transaction per tree, never a subtask on
 its own and never the template or current occurrence of a running series, a task with a role, or a
-task on another module's object. The run begins no tree after 4 s; the next day goes on.
+task on another module's object. The run begins no tree after 4 s; the next hour goes on.
 
 **Deadlines.** A deadline is not an object of its own: `tasks:Deadline` is attached to a task
 (`@requires(Task)`). Its date is the task's `due`. The views `deadlines` and `deadlineReminders`
@@ -155,7 +155,7 @@ carries it over to the next occurrence.
 | Limit | Value | Source |
 |---|---|---|
 | Escalation per run | no task begun after 4 s of the call (the rest in the next run) | `ESCALATE_UNTIL_MS` in `ops/logic/src/lib.rs` |
-| Freezing per run | no tree begun after 4 s of the call; trees of more than 200 tasks are skipped; up to 5,000 candidates per run, the start moving on daily | `FREEZE_UNTIL_MS`, `FREEZE_TREE_MAX` in `ops/logic/src/lib.rs` |
+| Freezing per run | no tree begun after 4 s of the call; trees of more than 200 tasks are skipped; up to 5,000 candidates per hourly run, the start moving on each hour | `FREEZE_UNTIL_MS`, `FREEZE_TREE_MAX` in `ops/logic/src/lib.rs` |
 | Migration of `escalatedAt` per section | 300 tasks in one transaction, orders of 25, written for half of the time left until 9 s of the call; tasks of a refused section one by one for at most 1 s | `MIGRATE_SECTION`, `MIGRATE_BATCH`, `MIGRATE_DONE_MS`, `MIGRATE_ALONE_MS` |
 | Delay of a pending next occurrence | up to one hour (generator rule `FREQ=HOURLY`) | `GENERATOR_RULE` |
 | Search for the next date of a rule | 1,000 periods; none found ends the series | `Rule::next_after` |
