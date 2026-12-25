@@ -255,3 +255,5 @@ tasks-calendar-kind-due = Due
 tasks-calendar-kind-planned = Appointment
 tasks-calendar-kind-resubmission = Resubmission
 tasks-calendar-kind-followUp = Follow up
+
+tasks-page-main = Task calendar

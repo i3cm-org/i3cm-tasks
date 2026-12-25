@@ -9,6 +9,7 @@ Needs kernel 0.13.0-alpha.2 or later with explicit transactions for module code 
 `i3cm:module@0.13.0`, feature `module-transactions`); 0.13.0-alpha.1 is not enough, although
 `minKernel` (`"0.13.0"`) lets it load the package. The component is built against that WIT.
 
+- The calendar page is titled "Task calendar" (German "Aufgabenkalender") through a translated title, so it is told apart from a calendar of appointments.
 - New facet `tasks:Escalation` (`@requires(Task)`, `@movesWithHost`): `escalationAt` (when),
   `escalationTargets` (the IDs of `escalateTo` at that time, as text) and `escalationReason`
   (`overdue` or `reminder`; `reminder` only for a task with a deadline facet). The prefix keeps the

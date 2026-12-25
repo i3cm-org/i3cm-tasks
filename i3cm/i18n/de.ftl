@@ -255,3 +255,5 @@ tasks-calendar-kind-due = Fällig
 tasks-calendar-kind-planned = Geplant
 tasks-calendar-kind-resubmission = Wiedervorlage
 tasks-calendar-kind-followUp = Nachfassen
+
+tasks-page-main = Aufgabenkalender
