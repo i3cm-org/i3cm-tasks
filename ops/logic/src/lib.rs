@@ -2970,9 +2970,11 @@ fn migrate_escalations(host: &dyn Host) -> Migration {
 
 /// Most sections the lifecycle hook `migrateEscalations` works in; what is left then follows in
 /// the hourly run. While the hook runs, the module answers nothing else in the tenant.
-pub const UPGRADE_MIGRATE_SECTIONS: u64 = 40;
-/// Seconds after its first call after which `migrateEscalations` begins no further section.
-pub const UPGRADE_MIGRATE_SECONDS: i64 = 300;
+pub const UPGRADE_MIGRATE_SECTIONS: u64 = 12;
+/// Seconds after its first call after which `migrateEscalations` begins no further section. Well
+/// inside the five minutes the kernel gives the whole run of lifecycle hooks, which the hooks
+/// before this one share.
+pub const UPGRADE_MIGRATE_SECONDS: i64 = 120;
 
 /// Whether a task an earlier version escalated is left (`LEGACY_ESCALATED`), as the handle sees it.
 fn legacy_left(host: &dyn Host) -> Result<bool, String> {

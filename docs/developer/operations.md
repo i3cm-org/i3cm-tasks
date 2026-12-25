@@ -777,7 +777,7 @@ module answers again instead of after some hourly runs.
 - Each further call converts for the time of one call (the window of the hourly run: orders until
   half of what is left until 9 s, the ends of the sections in the other half) and answers `more`
   while tasks of the old form are left and the call converted some.
-- It leaves the rest to the hourly run, named in `deferred`, after 40 calls or 5 minutes from the
+- It leaves the rest to the hourly run, named in `deferred`, after 12 calls or 2 minutes from the
   first (`budget`), when a call converts nothing (`no_progress`: only tasks the account may not
   write or that the kernel refused are left), when no transaction opens or a query is refused (the
   error id), and on a kernel that refuses the module's transactions while its lifecycle hooks run

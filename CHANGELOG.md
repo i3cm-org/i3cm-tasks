@@ -14,7 +14,7 @@ on a kernel that refuses them the package works as 0.8.0-alpha.3 did.
   0.8.0-alpha.2 (`escalatedAt`) into `tasks:Escalation` during the upgrade, as the hourly
   `escalate` does: in transactions of up to 300 tasks, each converted completely or not at all,
   within the kernel's sections of a lifecycle hook. Its first call writes nothing (and ends at once
-  when nothing is to do); it stops after 40 calls or 5 minutes, when a call converts nothing, and on
+  when nothing is to do); it stops after 12 calls or 2 minutes, when a call converts nothing, and on
   any refusal, naming the reason in `deferred`; the hourly run converts what is left, as before.
   It never fails the upgrade. On a kernel that refuses the module's transactions while its
   lifecycle hooks run (`module.upgrade_pending`) it writes nothing and leaves all to the hourly run.
