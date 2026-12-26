@@ -54,9 +54,30 @@ with its subtasks at every level cloned along and hanging at the clone. A clone 
 - taken over: everything else, among it `subject`, `description`, the dates (`due`, `dueDate`,
   `deferredTo`, `followUpAt`, `plannedAt`; a clone of an overdue task is overdue at once), `origin`,
   `recurrence`, `role`, `assignees`, `escalateTo`, `editor`, `concerns` and a deadline
-  (`tasks:Deadline`);
+  (`tasks:Deadline`); the kernel leaves out links to objects the caller cannot read, so a clone
+  starts without the assignees and escalation targets its caller cannot see
+  ([operations](operations.md#ontaskstep-object-hook));
 - a clone of an occurrence is a single task; a clone of a template is the template of a series of
   its own (its rule comes along, its occurrences do not), run by whoever cloned it.
+
+**Search and mixed lists** (since 0.8.0-alpha.5). `tasks:Task` has a default view, so tasks count
+in the kernel's search (`GET /v1/search`) and show in its mixed lists with an icon, the subject
+as the name and the status as the description:
+
+- full text (`@searchable`): `subject` with weight A (it is the display name as well),
+  `description` with C, `waitingFor` with D;
+- icon `i3cm/ui/icons/task.svg`, by status `task-waiting.svg`, `task-done.svg` and
+  `task-cancelled.svg` (`open` and `in_progress` keep the plain icon);
+- views to open a task in: `mine`, `open`, `projects` and `roles`, each only where the view
+  would show the task;
+- `@iconWeight(0)`, the lowest weight: a task attached to another module's object shows after
+  that object's own entry whenever the object's type names a weight above 0 (the kernel's types weigh 100
+  to 600); a host type without a weight weighs 0 too, and then the type names decide.
+- A closed task (`done`, `cancelled`) offers no view in its entry, unless it is a top-level task
+  with subtasks (`projects` shows those in any status); otherwise it opens by its link.
+
+The facets of a task (`tasks:Deadline`, `tasks:Open`, `tasks:Escalation`) and `tasks:Tray` have
+no default view: the facets show as part of their task, the tray not at all.
 
 A task attached to another module's object is not cloned with that object: `tasks:Task` carries
 `@noClone`, and the kernel leaves the type out when the object also carries a type of another

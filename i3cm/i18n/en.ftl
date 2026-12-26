@@ -1,5 +1,12 @@
 tasks-Task-name = { $subject }
 tasks-Task-description = Task
+tasks-Task--view-description = Task, { $status ->
+        [in_progress] **in progress**
+        [waiting] **waiting**
+        [done] done
+        [cancelled] cancelled
+       *[open] **open**
+    }
 tasks-Deadline-name = Deadline
 tasks-Deadline-description = Weighted deadline
 tasks-Open-name = Open

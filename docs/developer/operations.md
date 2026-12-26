@@ -211,6 +211,11 @@ the carrier:
   where the caller cannot read it; a clone whose role differs from its source's, or whose source
   neither reads, is checked as any other write of the role. It is still held to the role's module being on the clone (`tasks.role_invalid`
   when the caller could not read that module's type, so the clone left it out).
+  A clone holds only what its caller can see: the kernel leaves out link targets the caller cannot
+  read, so a clone made by someone who cannot read some of the source's assignees or escalation
+  targets (`assignees`, `escalateTo`) starts without them. This is intended: the clone is the new
+  work of whoever cloned it, and it cannot copy whom its caller cannot see. The step adds nothing
+  back; add them in the same order or later, with the right to read them.
 
 **Where the carrier cannot read the object** (a room of another module that `tasks:system` holds
 no profile in, a hidden object) the marker is not kept: it stays as it is, the answer says

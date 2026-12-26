@@ -1,5 +1,12 @@
 tasks-Task-name = { $subject }
 tasks-Task-description = Aufgabe
+tasks-Task--view-description = Aufgabe, { $status ->
+        [in_progress] **in Bearbeitung**
+        [waiting] **wartet**
+        [done] erledigt
+        [cancelled] abgebrochen
+       *[open] **offen**
+    }
 tasks-Deadline-name = Frist
 tasks-Deadline-description = Frist mit Gewicht
 tasks-Open-name = Offen
