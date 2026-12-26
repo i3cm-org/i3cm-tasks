@@ -15,8 +15,10 @@ Needs kernel 0.13.0-beta.1 or later with the features `clone` and `blockers`, as
   (`tasks-Task--view-description`, English and German); the views `mine`, `open`, `projects` and
   `roles` to open a task in.
 - `@searchable`: `subject` (weight A), `description` (C), `waitingFor` (D).
-- `@iconWeight(100)`: a task attached to another module's object shows after that object's own
-  entry when that type weighs more.
+- `@iconWeight(0)`, the lowest weight: a task attached to another module's object shows after
+  that object's own entry whenever that type names a weight; at equal weights the type names
+  decide.
+- A closed task offers no view in its entry: the views show open tasks. It opens by its link.
 - The kernel rebuilds a tenant's search index after a module was upgraded; until it is done the
   search answers `rebuilding: true` and may miss tasks.
 - Docs: a clone holds only what its caller can see. The kernel leaves out link targets the caller

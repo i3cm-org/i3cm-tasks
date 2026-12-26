@@ -24,8 +24,9 @@ import { Carrier, Person, Room } from "@i3cm/base";
  *
  * Search and mixed lists: the default view makes tasks count in the kernel's search; the subject
  * (also the display name), the description and whom the task waits for go into the full-text
- * index. The icon follows the status. The weight 100 puts a task's entry after the entries of the
- * object it is attached to, which as a rule weigh more (the kernel's own types weigh 100 to 600).
+ * index. The icon follows the status. The weight 0, the lowest, puts a task's entry after the entries of
+ * the object it is attached to whenever that type names any weight; at equal weights the type
+ * names decide. A closed task offers no view (the views show open tasks); it opens by its link.
  */
 @ns("tasks")
 @defaultView({
@@ -33,7 +34,7 @@ import { Carrier, Person, Room } from "@i3cm/base";
   iconRule: { attr: "status", map: { done: "task-done.svg", cancelled: "task-cancelled.svg", waiting: "task-waiting.svg" } },
   views: ["tasks:mine", "tasks:open", "tasks:projects", "tasks:roles"],
 })
-@iconWeight(100)
+@iconWeight(0)
 @noClone
 export class Task {
   @indexed @searchable("A") subject!: string;

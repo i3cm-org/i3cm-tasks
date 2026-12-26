@@ -70,9 +70,11 @@ as the name and the status as the description:
   `task-cancelled.svg` (`open` and `in_progress` keep the plain icon);
 - views to open a task in: `mine`, `open`, `projects` and `roles`, each only where the view
   would show the task;
-- `@iconWeight(100)`: a task attached to another module's object shows after that object's own
-  entry when the object's type weighs more (the kernel's types weigh 100 to 600; equal weights go
-  by type name). A host type without a weight (0) shows after the task.
+- `@iconWeight(0)`, the lowest weight: a task attached to another module's object shows after
+  that object's own entry whenever the object's type names a weight (the kernel's types weigh 100
+  to 600); a host type without a weight weighs 0 too, and then the type names decide.
+- A closed task (`done`, `cancelled`) offers no view in its entry, since the views show open
+  tasks; it opens by its link.
 
 The facets `tasks:Deadline`, `tasks:Open`, `tasks:Escalation` and `tasks:Tray` have no default
 view: they show as part of their task, or not at all.
