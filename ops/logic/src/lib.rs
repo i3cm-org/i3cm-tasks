@@ -2612,8 +2612,15 @@ struct Migration {
     discarded: usize,
     skipped: Capped,
     failed: Capped,
-    /// Set when no transaction could be opened.
+    /// Set when no transaction could be opened, or when the kernel refuses the module's
+    /// transactions here (`refused`).
     stopped: Option<String>,
+    /// The kernel refuses the module's own transactions where the migration runs: a lifecycle hook
+    /// on a kernel that holds back the module's hooks in them (`LIFECYCLE_REFUSALS`). Nothing of
+    /// the refused section stays; the hourly run goes on.
+    refused: bool,
+    /// The error id of a query the kernel refused, which ended the run.
+    query_refused: Option<Value>,
 }
 
 impl Migration {
@@ -2623,6 +2630,7 @@ impl Migration {
             && self.skipped.is_empty()
             && self.failed.is_empty()
             && self.stopped.is_none()
+            && !self.refused
     }
 
     fn answer(&self) -> Value {
@@ -2630,12 +2638,35 @@ impl Migration {
             "discarded": self.discarded });
         self.skipped.put(&mut out, "skipped");
         self.failed.put(&mut out, "failed");
+        if self.refused {
+            out["refused"] = json!(true);
+        }
         out
     }
 
     fn stop(&mut self, e: String) {
         self.stopped = Some(error_id(&e).unwrap_or(e));
     }
+
+    /// Stops the run when `e` is a refusal of the module's transactions as such; `true` then.
+    fn refuse(&mut self, e: &str) -> bool {
+        if !is_refused_here(e) {
+            return false;
+        }
+        self.refused = true;
+        self.stop(e.to_string());
+        true
+    }
+}
+
+/// Errors with which a kernel refuses the module's own transactions as such, not one task: while a
+/// module's lifecycle hooks run, a kernel may hold back the module's hooks in requests of its
+/// transactions (an order of a task runs `onTaskStep`, the end runs `checkTasks`). Whatever runs
+/// into one stops at once and leaves the work to a path without them.
+pub const LIFECYCLE_REFUSALS: [&str; 1] = ["module.upgrade_pending"];
+
+fn is_refused_here(e: &str) -> bool {
+    error_id(e).is_some_and(|id| LIFECYCLE_REFUSALS.contains(&id.as_str()))
 }
 
 /// One task of the migration, ready to be written, or why it is left as it is.
@@ -2795,6 +2826,9 @@ fn migrate_alone(
         match write_alone(host, ops) {
             Ok(()) => m.migrated += 1,
             Err(TxFailure::Write(e)) => {
+                if m.refuse(&e) {
+                    return false;
+                }
                 excluded.insert(id.clone());
                 m.failed.push(json!({ "id": id, "error": error_id_of(e) }));
             }
@@ -2827,9 +2861,10 @@ fn migrate_alone(
 /// for good. A task the module's account may not write, or whose `escalatedAt` is no time, is named
 /// in `skipped`. A query the kernel refuses ends the run; what the open section wrote still ends.
 ///
-/// It runs in the hourly schedule, not in the module's `upgrade` hook: while the hooks of an
-/// upgrade run, the kernel refuses orders of the module's transactions that would run the
-/// module's own hooks (`module.upgrade_pending`), and every write of a task does.
+/// It runs in the hourly schedule and, after an upgrade, in the lifecycle hook `migrateEscalations`
+/// (`migrate_escalations_hook`). A kernel that refuses the module's transactions where it runs
+/// (`LIFECYCLE_REFUSALS`: the refused order or end has written nothing) stops it at once with
+/// `refused` set and the error in `stopped`; the hourly run then does the work.
 fn migrate_escalations(host: &dyn Host) -> Migration {
     let mut m = Migration::default();
     let mut after = Value::Null;
@@ -2841,7 +2876,7 @@ fn migrate_escalations(host: &dyn Host) -> Migration {
         // opened with the first order: a run with nothing to migrate opens none
         let mut tx: Option<String> = None;
         let mut section: Items = vec![];
-        let mut aborted: Option<Items> = None;
+        let mut aborted: Option<(String, Items)> = None;
         let mut query_refused = None;
         let mut exhausted = false;
         while section.len() < MIGRATE_SECTION && host.elapsed_ms() < until {
@@ -2887,8 +2922,8 @@ fn migrate_escalations(host: &dyn Host) -> Migration {
                 };
                 match write_batch(host, &id, batch, until, &mut m, &mut excluded) {
                     Ok(written) => section.extend(written),
-                    Err((_, items)) => {
-                        aborted = Some(items);
+                    Err(failure) => {
+                        aborted = Some(failure);
                         break;
                     }
                 }
@@ -2900,14 +2935,18 @@ fn migrate_escalations(host: &dyn Host) -> Migration {
         let Some(tx) = tx else {
             if let Some(e) = query_refused {
                 // the query was refused before anything was written
+                m.query_refused = Some(error_id_of(e.clone()));
                 m.failed.push(json!({ "error": error_id_of(e) }));
             }
             return m;
         };
         m.sections += 1;
-        if let Some(items) = aborted {
+        if let Some((e, items)) = aborted {
             // an aborted transaction answers `tx.not_open`, which changes nothing
             let _ = host.rollback_transaction(&tx);
+            if m.refuse(&e) {
+                return m;
+            }
             m.discarded += 1;
             // the tasks of the refused order one by one; the section again without them
             if !migrate_alone(host, items, &mut m, &mut excluded) {
@@ -2919,6 +2958,9 @@ fn migrate_escalations(host: &dyn Host) -> Migration {
         match tx_end(host, &tx) {
             Ok(()) => m.migrated += section.len(),
             Err(TxFailure::Write(e) | TxFailure::Begin(e)) => {
+                if m.refuse(&e) {
+                    return m;
+                }
                 m.discarded += 1;
                 let named = error_object(&e).filter(|id| section.iter().any(|(i, _)| i == id));
                 match named {
@@ -2939,6 +2981,7 @@ fn migrate_escalations(host: &dyn Host) -> Migration {
             }
         }
         if let Some(e) = query_refused {
+            m.query_refused = Some(error_id_of(e.clone()));
             m.failed.push(json!({ "error": error_id_of(e) }));
             return m;
         }
@@ -2947,6 +2990,94 @@ fn migrate_escalations(host: &dyn Host) -> Migration {
         }
     }
     m
+}
+
+// ---------- the migration in the upgrade ----------
+
+/// Most sections the lifecycle hook `migrateEscalations` works in; what is left then follows in
+/// the hourly run. While the hook runs, the module answers nothing else in the tenant.
+pub const UPGRADE_MIGRATE_SECTIONS: u64 = 12;
+/// Seconds after its first call after which `migrateEscalations` begins no further section. Well
+/// inside the five minutes the kernel gives the whole run of lifecycle hooks, which the hooks
+/// before this one share.
+pub const UPGRADE_MIGRATE_SECONDS: i64 = 120;
+
+/// Whether a task an earlier version escalated is left (`LEGACY_ESCALATED`), as the handle sees it.
+fn legacy_left(host: &dyn Host) -> Result<bool, String> {
+    let page = host.query(TASK, &json!({ "where": LEGACY_ESCALATED, "limit": 1 }))?;
+    Ok(page["items"].as_array().is_some_and(|a| !a.is_empty()))
+}
+
+/// The answer of `migrateEscalations` that leaves the rest to the hourly run, and why.
+fn deferred(mut out: Value, why: Value) -> Value {
+    out["deferred"] = why;
+    out
+}
+
+/// Lifecycle hooks `activate` and `upgrade` (`migrateEscalations`, as the carrier): turns tasks an
+/// earlier version escalated (`escalatedAt`) into the new form during the upgrade, so that the
+/// view `escalated` shows one form as soon as the module answers again. It writes what the hourly
+/// run writes (`migrate_escalations`), in transactions of up to `MIGRATE_SECTION` tasks, each
+/// converted completely or not at all, and within the kernel's sections of a lifecycle hook:
+///
+/// - The first call writes nothing. When no task of the old form is left it ends at once;
+///   otherwise it answers `more`, so that the kernel commits what the hooks before it wrote and
+///   calls it again in an order of its own, which holds no task the transactions would wait for.
+/// - Each further call writes transactions for the time of one call, as one hourly run does, and
+///   answers `more` while tasks of the old form are left and the call converted some.
+/// - It ends without converting everything, leaving the rest to the hourly run (`deferred`): after
+///   `UPGRADE_MIGRATE_SECTIONS` calls or `UPGRADE_MIGRATE_SECONDS` from the first one (`budget`),
+///   when a call converted nothing (`no_progress`: tasks the account may not write, or that the
+///   kernel refused), when no transaction opens (its error id), when a query is refused (its error
+///   id), and when the kernel refuses the module's transactions in a lifecycle hook (the error id,
+///   such as `module.upgrade_pending`; the refused section wrote nothing). The hook never fails
+///   the upgrade.
+///
+/// Works on the assumption that the kernel runs the module's own hooks in requests of transactions
+/// the module opens in its lifecycle hooks; a kernel that refuses them is detected by its refusal,
+/// so the package also works there and the hourly run converts the tasks as before.
+///
+/// Answers `{migration: {migrated, sections, discarded, skipped, failed, refused?}}` for the
+/// section, with `more: true` and `state: {since}` while it goes on, `deferred` when it leaves
+/// the rest, `{migration: "none"}` when nothing is to do, and `leftovers` when it rolled back open
+/// transactions.
+pub fn migrate_escalations_hook(host: &dyn Host, params: &Value) -> Result<Value, String> {
+    let Some(section) = params["section"].as_u64() else {
+        return Ok(match legacy_left(host) {
+            Ok(false) => json!({ "migration": "none" }),
+            Ok(true) => json!({ "more": true, "state": { "since": stamp(host.now()) } }),
+            Err(e) => deferred(json!({}), error_id_of(e)),
+        });
+    };
+    let state = &params["state"];
+    let since = time(state.get("since")).unwrap_or_else(|| host.now());
+    if section > UPGRADE_MIGRATE_SECTIONS
+        || host.now() - since > Duration::seconds(UPGRADE_MIGRATE_SECONDS)
+    {
+        return Ok(deferred(json!({}), json!("budget")));
+    }
+    let leftovers = roll_back_leftovers(host);
+    let m = migrate_escalations(host);
+    let mut out = json!({ "migration": m.answer() });
+    if leftovers > 0 {
+        out["leftovers"] = json!(leftovers);
+    }
+    if let Some(stopped) = &m.stopped {
+        return Ok(deferred(out, json!(stopped)));
+    }
+    if let Some(why) = &m.query_refused {
+        return Ok(deferred(out, why.clone()));
+    }
+    match legacy_left(host) {
+        Ok(false) => Ok(out),
+        Ok(true) if m.migrated > 0 => {
+            out["more"] = json!(true);
+            out["state"] = json!({ "since": stamp(since) });
+            Ok(out)
+        }
+        Ok(true) => Ok(deferred(out, json!("no_progress"))),
+        Err(e) => Ok(deferred(out, error_id_of(e))),
+    }
 }
 
 // ---------- freezing closed trees ----------
@@ -4146,15 +4277,21 @@ fn version_key(text: &str) -> Option<(u64, u64, u64, u64)> {
 ///   last one. A section ends after `ROLE_SERIES_PAGES` pages, `ROLE_SERIES_READS` tasks with a
 ///   role or `ROLE_SERIES_ORDERS` orders, whichever comes first, with `after` the last task it
 ///   finished; a section run twice finds nothing left to do.
-/// - A task the hook cannot read is named in `failed` (with the error) and left as it is. An
-///   unlinking the kernel refuses (such as `lock.held`) fails the whole section even though the
-///   hook catches it: the kernel (up to 0.12.8 at least) fails the outer order with any refused
-///   inner one. The sync then stays undone until the cause is gone and starts again at that task.
-///   Links to a task the carrier cannot see are not found and stay; `checkTasks` does not see them
-///   either.
+/// - Each task is unlinked in a transaction of its own (`write_alone`), so a task the kernel
+///   refuses (such as `lock.held`) is named in `failed` and holds back neither the others nor the
+///   upgrade. A frozen task is left out and counted in `frozen`: it cannot change any more.
+/// - A kernel that refuses the module's transactions in a lifecycle hook (`LIFECYCLE_REFUSALS`),
+///   or on which no transaction opens, gets the unlinking in the open order of the section
+///   instead, for this task and the rest of the run (`state.direct`, answered as `mode: "order"`).
+///   There an unlinking the kernel refuses fails the whole section even though the hook catches
+///   it: the kernel fails the outer order with any refused inner one. The sync then stays undone
+///   until the cause is gone and starts again at that task. A task the open order already wrote
+///   (`tx.written_in_order`) is unlinked in the open order as well.
+/// - A task the hook cannot read is named in `failed` (with the error) and left as it is. Links to
+///   a task the carrier cannot see are not found and stay; `checkTasks` does not see them either.
 ///
-/// Answers `{unlinked: [{id, ends}], failed: [{id, error}]}` for the section, with `more` and
-/// `state` while tasks are left.
+/// Answers `{unlinked: [{id, ends}], failed: [{id, error}], frozen, mode}` for the section, with
+/// `more` and `state` while tasks are left.
 pub fn unlink_role_series(host: &dyn Host, params: &Value) -> Result<Value, String> {
     if params["on"] == "upgrade"
         && params["from"]
@@ -4165,9 +4302,29 @@ pub fn unlink_role_series(host: &dyn Host, params: &Value) -> Result<Value, Stri
         return Ok(json!({ "skipped": "current" }));
     }
     let mut after = state_after(params).map(Value::from).unwrap_or(Value::Null);
+    let mut direct = params["state"]["direct"] == json!(true);
     let mut unlinked = vec![];
     let mut failed = vec![];
+    let mut frozen = 0;
     let (mut reads, mut orders) = (0, 0);
+    let answer = |more: bool,
+                  after: &Value,
+                  direct: bool,
+                  unlinked: Vec<Value>,
+                  failed: Vec<Value>,
+                  frozen: usize| {
+        let mode = if direct { "order" } else { "transaction" };
+        let mut out = json!({ "unlinked": unlinked, "failed": failed, "frozen": frozen,
+            "mode": mode });
+        if more {
+            out["more"] = json!(true);
+            out["state"] = json!({ "after": after });
+            if direct {
+                out["state"]["direct"] = json!(true);
+            }
+        }
+        out
+    };
     for _ in 0..ROLE_SERIES_PAGES {
         let page = host.query(TASK, &json!({ "where": "", "after": after, "limit": 100 }))?;
         for item in page["items"].as_array().into_iter().flatten() {
@@ -4179,8 +4336,7 @@ pub fn unlink_role_series(host: &dyn Host, params: &Value) -> Result<Value, Stri
                 continue;
             }
             if reads >= ROLE_SERIES_READS || orders >= ROLE_SERIES_ORDERS {
-                return Ok(json!({ "more": true, "state": { "after": after },
-                    "unlinked": unlinked, "failed": failed }));
+                return Ok(answer(true, &after, direct, unlinked, failed, frozen));
             }
             reads += 1;
             let found = host.get(id).and_then(|view| {
@@ -4190,10 +4346,15 @@ pub fn unlink_role_series(host: &dyn Host, params: &Value) -> Result<Value, Stri
                         ends.push(end);
                     }
                 }
-                Ok(ends)
+                Ok((ends, is_frozen(&view)))
             });
             let ends = match found {
-                Ok(ends) => ends,
+                Ok((ends, true)) if !ends.is_empty() => {
+                    frozen += 1;
+                    after = json!(id);
+                    continue;
+                }
+                Ok((ends, _)) => ends,
                 Err(e) => {
                     failed.push(json!({ "id": id, "error": error_id_of(e) }));
                     after = json!(id);
@@ -4209,18 +4370,42 @@ pub fn unlink_role_series(host: &dyn Host, params: &Value) -> Result<Value, Stri
                 .iter()
                 .map(|end| json!({ "op": "unlink", "id": id, "end": end }))
                 .collect();
-            match host.order(&Value::Array(ops)) {
-                Ok(_) => unlinked.push(json!({ "id": id, "ends": ends })),
-                Err(e) => failed.push(json!({ "id": id, "error": error_id_of(e) })),
+            let mut in_order = direct;
+            if !direct {
+                match write_alone(host, ops.clone()) {
+                    Ok(()) => unlinked.push(json!({ "id": id, "ends": ends })),
+                    Err(TxFailure::Begin(_)) => {
+                        direct = true;
+                        in_order = true;
+                    }
+                    Err(TxFailure::Write(e)) if is_refused_here(&e) => {
+                        direct = true;
+                        in_order = true;
+                    }
+                    Err(TxFailure::Write(e))
+                        if error_id(&e).as_deref() == Some("tx.written_in_order") =>
+                    {
+                        in_order = true;
+                    }
+                    Err(TxFailure::Write(e)) => {
+                        failed.push(json!({ "id": id, "error": error_id_of(e) }))
+                    }
+                }
+            }
+            if in_order {
+                match host.order(&Value::Array(ops)) {
+                    Ok(_) => unlinked.push(json!({ "id": id, "ends": ends })),
+                    Err(e) => failed.push(json!({ "id": id, "error": error_id_of(e) })),
+                }
             }
             after = json!(id);
         }
         if page["next"].is_null() {
-            return Ok(json!({ "unlinked": unlinked, "failed": failed }));
+            return Ok(answer(false, &after, direct, unlinked, failed, frozen));
         }
         after = page["next"].clone();
     }
-    Ok(json!({ "more": true, "state": { "after": after }, "unlinked": unlinked, "failed": failed }))
+    Ok(answer(true, &after, direct, unlinked, failed, frozen))
 }
 
 /// Pages of 100 tasks one section of `markOpenTasks` reads at most, and orders it writes at most.

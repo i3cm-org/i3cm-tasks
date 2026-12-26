@@ -3,7 +3,7 @@
 Notable changes per version of the `tasks` module, newest first. i3cm is not stable before 1.0;
 read the entry of every version you skip.
 
-## 0.8.0-alpha.4 (unreleased) — a cloned task starts open, without the run of its source
+## 0.8.0-alpha.4 (unreleased) — a cloned task starts open, the upgrade converts old escalations in transactions
 
 Needs kernel 0.13.0-beta.1 or later with the feature `clone` (`kernelFeatures: ["clone"]`): the
 kernel's `clone` operation and the markers `@noClone`.
@@ -24,6 +24,26 @@ kernel's `clone` operation and the markers `@noClone`.
 - `@noClone` on `tasks:Task`: a task attached to another module's object is left out when that
   object is cloned (the kernel drops the type when the object carries a type of another module
   without `@noClone`). A task on its own, and a task tree, clones as described above.
+The faster upgrade below needs a kernel that runs the module's own hooks in requests of
+transactions the module opens in its lifecycle hooks; on a kernel that refuses them the upgrade
+works as in 0.8.0-alpha.3.
+
+- New lifecycle hook `migrateEscalations` (`activate`, `upgrade`, as `tasks:system`, after
+  `unlinkRoleSeries` and `markOpenTasks`): converts tasks escalated by a version before
+  0.8.0-alpha.2 (`escalatedAt`) into `tasks:Escalation` during the upgrade, as the hourly
+  `escalate` does: in transactions of up to 300 tasks, each converted completely or not at all,
+  within the kernel's sections of a lifecycle hook. Its first call writes nothing (and ends at once
+  when nothing is to do); it stops after 12 calls or 2 minutes, when a call converts nothing, and on
+  any refusal, naming the reason in `deferred`; the hourly run converts what is left, as before.
+  It never fails the upgrade. On a kernel that refuses the module's transactions while its
+  lifecycle hooks run (`module.upgrade_pending`) it writes nothing and leaves all to the hourly run.
+- `unlinkRoleSeries` unlinks each task in a transaction of its own: a task the kernel refuses is
+  named in `failed` and no longer holds the upgrade back. On a kernel that refuses such
+  transactions in a lifecycle hook, or on which none opens, it unlinks in the order of the section
+  as before (`mode: "order"`). A frozen task is counted in `frozen` and not written. The answer has
+  `frozen` and `mode` beside `unlinked` and `failed`.
+- The migration of the hourly run stops at once on `module.upgrade_pending` (`migration.refused`,
+  the error id in `stopped`) instead of trying the section's tasks one by one.
 
 ## 0.8.0-alpha.3 (2026-12-25) — closed trees are frozen after 30 days, deleting a template dissolves its series
 

@@ -103,6 +103,7 @@ export const operations: OperationDef[] = [
   { name: "onTaskDelete", hookOnly: true, impersonates: ["system"] },
   { name: "unlinkRoleSeries", hookOnly: true },
   { name: "markOpenTasks", hookOnly: true },
+  { name: "migrateEscalations", hookOnly: true },
 ];
 /** `onTaskStep` runs after each step: `create` (also attaching `tasks:Task` and cloning a task, for
  *  which the kernel runs the create hooks), `update`, `attach` and `detach` of any type of a task's object (so also
@@ -132,15 +133,20 @@ export const hooks: HookDef[] = [
   { filter: "@seriesRoot", on: "enter", op: "onSeriesStart" },
   { filter: "@seriesRoot", on: "leave", op: "onSeriesEnd" },
   /** Lifecycle, as the carrier: removes series links of tasks with a role that versions before
-   *  0.7.0-alpha.10 let someone write (in sections; an upgrade from 0.7.0-alpha.11 on ends at once).
-   *  Both lifecycle hooks work in the kernel's sections, not in transactions of the module's own:
-   *  while they run, the kernel refuses requests of such transactions that run the module's hooks. */
+   *  0.7.0-alpha.10 let someone write (in sections; an upgrade from 0.7.0-alpha.11 on ends at once),
+   *  one transaction of its own per task, or in the section's order on a kernel that refuses such
+   *  transactions in a lifecycle hook. */
   { on: "activate", op: "unlinkRoleSeries" },
   { on: "upgrade", op: "unlinkRoleSeries" },
   /** Lifecycle, as the carrier: attaches the marker tasks:Open to open tasks and tasks with a role
    *  of versions before 0.8.0-alpha.1 (in sections; an upgrade from 0.8.0-alpha.1 on ends at once). */
   { on: "activate", op: "markOpenTasks" },
   { on: "upgrade", op: "markOpenTasks" },
+  /** Lifecycle, as the carrier, last: turns escalatedAt of earlier versions into tasks:Escalation in
+   *  transactions of a few hundred tasks, within a time budget; what it leaves (also everything on a
+   *  kernel that refuses the module's transactions in a lifecycle hook) the hourly escalate does. */
+  { on: "activate", op: "migrateEscalations" },
+  { on: "upgrade", op: "migrateEscalations" },
 ];
 /** Run as the module's account (`carriers`); `escalate` also turns `escalatedAt` of earlier
  *  versions into `tasks:Escalation`; `freezeClosed` freezes trees of tasks closed for 30 days. */

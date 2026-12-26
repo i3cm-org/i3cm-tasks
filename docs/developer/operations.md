@@ -19,6 +19,7 @@ code is in the kernel's
 | `onSeriesEnd` | filter hook only (`hookOnly`): `@seriesRoot`, `leave` | `on_series_end` |
 | `unlinkRoleSeries` | lifecycle hook only (`hookOnly`): `activate` and `upgrade`, as `tasks:system` | `unlink_role_series` |
 | `markOpenTasks` | lifecycle hook only (`hookOnly`): `activate` and `upgrade`, as `tasks:system` | `mark_open_tasks` |
+| `migrateEscalations` | lifecycle hook only (`hookOnly`): `activate` and `upgrade`, as `tasks:system`, after the other two | `migrate_escalations_hook` |
 
 Every operation runs as one order in the identity of whoever runs it (caller, order of the hook,
 generator owner, or the carrier for the schedule and the lifecycle hooks). Calling an operation needs no right of its own;
@@ -30,8 +31,8 @@ identity, `escalate` and `freezeClosed` only tell whether they run as the carrie
 `checkTasks` runs as that carrier anyway, as the kernel runs every transaction hook. None is a
 data source (`dataSource`).
 
-- `onTaskStep`, `checkTasks`, `onSeriesStart`, `onSeriesEnd`, `onTaskDelete`, `unlinkRoleSeries`
-  and `markOpenTasks` are marked `hookOnly`: only their hooks run them. A request, a schedule or a call
+- `onTaskStep`, `checkTasks`, `onSeriesStart`, `onSeriesEnd`, `onTaskDelete`, `unlinkRoleSeries`,
+  `markOpenTasks` and `migrateEscalations` are marked `hookOnly`: only their hooks run them. A request, a schedule or a call
   from module code is refused by the kernel with `module.hook_only` (400) before it runs, and
   `GET /v1/modules` leaves it out. To complete a task from outside, call `complete` or set
   `status` to `done`; to cancel it, set `status` to `cancelled`.
@@ -606,9 +607,12 @@ already only loses `escalatedAt`.
 - Each converted task runs `onTaskStep` as an update by the module's account, with its usual
   consequences: a `doneAt` left on an open task and a `waitingFor` left on a task that waits no
   more are cleared, by the module's account.
-- This runs in the schedule, not in the `upgrade` hook: while the lifecycle hooks of a new version
-  run, the kernel refuses requests of the module's own transactions that would run the module's
-  hooks (`module.upgrade_pending`), and every write of a task runs them.
+- The same conversion runs first in the lifecycle hook
+  [`migrateEscalations`](#migrateescalations-lifecycle-hook) of the upgrade; the schedule converts
+  what the hook left. On a kernel that refuses requests of the module's own transactions while its
+  lifecycle hooks run (`module.upgrade_pending`: every write of a task runs the module's hooks),
+  the schedule does all of it. A refusal with `module.upgrade_pending` stops the migration at once
+  (`migration.refused`, the error id in `stopped`); the refused section wrote nothing.
 
 Answer `{"escalated": [ids], "skipped": [{"id", "reason"}], "failed": [{"id", "error"}],
 "stopped": null | "deadline" | "query" | "<error_id>"}`. `skipped` and `failed` hold at most 50
@@ -707,10 +711,10 @@ object carries one is skipped (`foreign`) and never frozen by this module. Run b
 ## `unlinkRoleSeries` (lifecycle hook)
 
 Since 0.7.0-alpha.11. Runs once per tenant when the module is activated or a new version of it
-arrives, as `tasks:system`, inside the order of the module sync. Like `markOpenTasks` it works in
-the kernel's sections of a lifecycle hook, not in transactions of its own: while the lifecycle
-hooks run, the kernel refuses requests of the module's transactions that would run the module's
-hooks (see [`escalate`](#escalate)). Up to 0.7.0-alpha.9 a task with a
+arrives, as `tasks:system`, inside the order of the module sync, in the kernel's sections of a
+lifecycle hook. Since 0.8.0-alpha.4 it unlinks each task in a transaction of its own; on a kernel
+that refuses such transactions while the lifecycle hooks run (`module.upgrade_pending`), or on
+which none opens, it unlinks in the order of the section as before. Up to 0.7.0-alpha.9 a task with a
 `role` could be linked with a series by hand; from 0.7.0-alpha.10 the module refuses every change
 of such a task. The hook removes these links:
 
@@ -720,21 +724,26 @@ of such a task. The hook removes these links:
 - otherwise it reads the tasks in sections that stay well within the kernel's time limit (at most
   500 tasks, 200 tasks with a role and 10 orders each; the kernel commits each section and calls
   the hook again with `state`), and for each task with a `role` unlinks the ends `series`,
-  `occurrences`, `current` and `currentOf` in an order of its own. The tasks at the other end stay
-  as they are (an occurrence loses its `series`). A section that runs twice finds nothing left;
-- a task the hook cannot read is named in `failed` with its error and left as it is. An unlinking
-  the kernel refuses (such as `lock.held` for a locked task) fails the whole section, although the
-  hook catches it: the kernel fails the outer order with any refused inner one. The module sync
-  then stays undone (the module answers `module.upgrade_pending`) until the cause is gone, and
-  the next sync goes on with that section;
-- a frozen task keeps its links (the kernel leaves out writes on frozen objects in a lifecycle
-  hook) and may still be named in `unlinked`; the sync's `frozenSkipped` names it. It cannot be
-  changed anyway;
+  `occurrences`, `current` and `currentOf` in a transaction of its own (begin, one order, end).
+  The tasks at the other end stay as they are (an occurrence loses its `series`). A section that
+  runs twice finds nothing left;
+- an unlinking the kernel refuses (such as `lock.held` for a locked task) is named in `failed`
+  and holds back neither the other tasks nor the upgrade; the task keeps its links;
+- the first refusal of the transactions as such (`module.upgrade_pending`), or a transaction that
+  does not open, switches the hook to the order of the section for that task and the rest of the
+  run (`mode: "order"`, handed on as `state.direct`); so does a task the order of the sync already
+  wrote (`tx.written_in_order`), for that task alone. There an unlinking the kernel refuses fails
+  the whole section, although the hook catches it: the kernel fails the outer order with any
+  refused inner one. The module sync then stays undone (the module answers
+  `module.upgrade_pending`) until the cause is gone, and the next sync goes on with that section;
+- a task the hook cannot read is named in `failed` with its error and left as it is;
+- a frozen task keeps its links and is counted in `frozen`. It cannot be changed anyway;
 - a link to a task the carrier cannot see (hidden) is not found and stays; `checkTasks` does not
   see it either, so the task can still be changed.
 
-It answers `{unlinked: [{id, ends}], failed: [{id, error}]}` for its section, with `more: true`
-and `state: {after}` while tasks are left. Tasks without a role are not touched, series included.
+It answers `{unlinked: [{id, ends}], failed: [{id, error}], frozen, mode}` for its section
+(`mode` `transaction` or `order`), with `more: true` and `state: {after, direct?}` while tasks are
+left. Tasks without a role are not touched, series included.
 
 ## `markOpenTasks` (lifecycle hook)
 
@@ -758,6 +767,35 @@ marker.
 
 It answers `{marked: [ids], frozen, failed: [{id, error}]}` for its section, with `more: true` and
 `state: {after}` while tasks are left.
+
+## `migrateEscalations` (lifecycle hook)
+
+Since 0.8.0-alpha.4. Runs when the module is activated or a new version of it arrives, as
+`tasks:system`, after `unlinkRoleSeries` and `markOpenTasks`. It converts tasks a version before
+0.8.0-alpha.2 escalated (`escalatedAt`) into `tasks:Escalation` exactly as the hourly
+[`escalate`](#escalate) does ("The old form": same conditions, sections of one transaction of up
+to 300 tasks in orders of 25, each section converted completely or not at all, the same handling
+of refused tasks), but during the upgrade, so the view `escalated` shows one form as soon as the
+module answers again instead of after some hourly runs.
+
+- The first call writes nothing: with no task of the old form left it ends at once (`{migration:
+  "none"}`, also on a new tenant); otherwise it answers `more`, so that the kernel commits what the
+  hooks before it wrote and calls it again in an order of its own that holds no task a
+  transaction would have to wait for.
+- Each further call converts for the time of one call (the window of the hourly run: orders until
+  half of what is left until 9 s, the ends of the sections in the other half) and answers `more`
+  while tasks of the old form are left and the call converted some.
+- It leaves the rest to the hourly run, named in `deferred`, after 12 calls or 2 minutes from the
+  first (`budget`), when a call converts nothing (`no_progress`: only tasks the account may not
+  write or that the kernel refused are left), when no transaction opens or a query is refused (the
+  error id), and on a kernel that refuses the module's transactions while its lifecycle hooks run
+  (`module.upgrade_pending`; the refused section wrote nothing, `migration.refused` is `true`). The
+  hook never fails the upgrade. While it runs the module answers nothing else in the tenant, which
+  is why its time is bounded.
+- Open transactions of the module's account older than 15 s are rolled back first (`leftovers`).
+
+It answers `{migration: {migrated, sections, discarded, skipped, failed, refused?}}` for its call,
+with `more: true` and `state: {since}` while it goes on and `deferred` when it leaves the rest.
 
 ## Errors
 

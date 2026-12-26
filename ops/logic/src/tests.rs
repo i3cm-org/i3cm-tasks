@@ -54,7 +54,13 @@ struct Ctx {
     read_only: bool,
 }
 
-const OPS: [Ctx; 15] = [
+const OPS: [Ctx; 16] = [
+    Ctx {
+        op: "migrateEscalations",
+        hook_only: true,
+        impersonates: false,
+        read_only: false,
+    },
     Ctx {
         op: "freezeClosed",
         hook_only: false,
@@ -472,6 +478,17 @@ struct Kernel {
     /// (clone, source, values taken over) of every object the last `clone` operation made, the
     /// clone first, then its parts.
     clones: RefCell<Vec<(String, String, Value)>>,
+    /// Requests and ends of the module's transactions that run its task hooks are refused with
+    /// `module.upgrade_pending` and abort the transaction, as a kernel does while the module's
+    /// lifecycle hooks run and it holds back the module's hooks outside their order.
+    refuse_tx_hooks: bool,
+}
+
+/// The refusal of a kernel that holds back the module's hooks while its lifecycle hooks run.
+fn upgrade_pending() -> String {
+    json!({ "error_id": "module.upgrade_pending", "status": 409,
+        "params": { "module": "tasks", "hook": "tasks:onTaskStep" } })
+    .to_string()
 }
 
 /// Facets a clone leaves out: marked `@noClone` (the marker is `@noFreeze` as well).
@@ -1439,6 +1456,7 @@ fn dispatch(h: &As, op: &str, params: &Value) -> Result<Value, String> {
         "onSeriesEnd" => on_series_end(h, params),
         "unlinkRoleSeries" => unlink_role_series(h, params),
         "markOpenTasks" => mark_open_tasks(h, params),
+        "migrateEscalations" => migrate_escalations_hook(h, params),
         "ensureTray" => ensure_tray_hook(h, params),
         "migrate" => migrate(h, params),
         "repairTrays" => repair_trays(h),
@@ -1532,6 +1550,10 @@ impl<'a> As<'a> {
         let k = self.k;
         let t = k.open_tx(self.who, tx)?;
         k.clock.set(k.clock.get() + k.tx_order_ms);
+        if k.refuse_tx_hooks && !k.no_task_hooks {
+            k.txs.borrow_mut().get_mut(tx).unwrap().state = "aborted";
+            return Err(upgrade_pending());
+        }
         let before = t.objects.clone();
         let (out, after) = k.in_tx(tx, &t, || self.order_once(ops));
         let mut txs = k.txs.borrow_mut();
@@ -2969,6 +2991,9 @@ impl Host for As<'_> {
             k.txs.borrow_mut().get_mut(id).unwrap().state = "aborted";
             Err(e)
         };
+        if k.refuse_tx_hooks && !k.no_task_hooks && !t.written.is_empty() {
+            return abort(upgrade_pending());
+        }
         let refused = k.refuse_end.borrow().clone();
         if let Some((oid, e)) = refused.filter(|(oid, _)| t.written.contains(oid)) {
             let params = if k.refuse_anonymous {
@@ -8554,12 +8579,12 @@ fn an_upgrade_or_a_run_on_an_empty_stock_does_nothing() {
     let k = Kernel::with(vec![]);
     for from in ["0.7.0-alpha.1", "0.7.0-alpha.12", "0.8.0-alpha.1"] {
         let params = upgrade_from(from);
-        for op in ["unlinkRoleSeries", "markOpenTasks"] {
+        for op in ["unlinkRoleSeries", "markOpenTasks", "migrateEscalations"] {
             let r = k.hook(SYSTEM, op, &params).unwrap();
             assert!(r.get("more").is_none(), "{op} from {from}: {r}");
         }
     }
-    for op in ["unlinkRoleSeries", "markOpenTasks"] {
+    for op in ["unlinkRoleSeries", "markOpenTasks", "migrateEscalations"] {
         assert!(
             k.hook(
                 SYSTEM,
@@ -10225,4 +10250,216 @@ fn clonedfrom_counts_only_for_a_create() {
     assert!(!is_clone(
         &json!({ "op": { "op": "update" }, "clonedFrom": "x" })
     ));
+}
+
+// ---------- the migration and the unlinking in the upgrade, in transactions ----------
+
+/// Runs a lifecycle hook as the kernel does: each call in an order of its own, called again with
+/// `state` and `section` while it answers `more`. Answers every call's answer.
+fn run_sections(k: &Kernel, op: &str, params: &Value) -> Vec<Value> {
+    let mut params = params.clone();
+    let mut out = vec![];
+    for section in 1..200 {
+        let a = k.hook(SYSTEM, op, &params).unwrap();
+        let more = a["more"] == json!(true);
+        if more {
+            params["state"] = a["state"].clone();
+            params["section"] = json!(section);
+        }
+        out.push(a);
+        if !more {
+            break;
+        }
+    }
+    out
+}
+
+fn legacy_count(k: &Kernel) -> usize {
+    k.objects
+        .borrow()
+        .values()
+        .filter(|o| {
+            part(o, TASK).is_some_and(|t| t.get("escalatedAt").is_some_and(|v| !v.is_null()))
+        })
+        .count()
+}
+
+#[test]
+fn the_upgrade_turns_escalated_at_into_the_record_in_transactions() {
+    let k = escalated_stock(MIGRATE_SECTION + 20);
+    // the first call writes nothing and asks for a section of its own
+    let first = k
+        .hook(SYSTEM, "migrateEscalations", &upgrade_from("0.7.0"))
+        .unwrap();
+    assert_eq!(first["more"], true, "{first}");
+    assert!(first["state"]["since"].is_string());
+    assert!(k.txs.borrow().is_empty());
+    assert_eq!(migrated(&k), 0);
+    let answers = run_sections(&k, "migrateEscalations", &upgrade_from("0.7.0"));
+    let last = answers.last().unwrap();
+    assert!(last.get("more").is_none(), "{last}");
+    assert!(last.get("deferred").is_none(), "{last}");
+    assert_eq!(migrated(&k), MIGRATE_SECTION + 20);
+    assert_eq!(legacy_count(&k), 0);
+    // sections of at most MIGRATE_SECTION tasks, each one transaction
+    assert_eq!(k.txs_in("committed"), 2);
+    assert_eq!(k.txs_in("open"), 0);
+    // the hourly run finds nothing left
+    assert!(run_escalate(&k).get("migration").is_none());
+}
+
+#[test]
+fn the_upgrade_migration_goes_on_in_the_kernels_sections() {
+    let mut k = escalated_stock(320);
+    // an order of 25 tasks takes a second: a call converts five orders
+    k.tx_order_ms = 1000;
+    let answers = run_sections(&k, "migrateEscalations", &upgrade_from("0.7.0"));
+    assert!(answers.len() >= 4, "{answers:?}");
+    for a in &answers[1..] {
+        assert_eq!(a["migration"]["sections"], 1, "{a}");
+        assert!(a["migration"]["migrated"].as_u64().unwrap() > 0, "{a}");
+    }
+    assert!(answers.last().unwrap().get("deferred").is_none());
+    assert_eq!(migrated(&k), 320);
+    assert_eq!(legacy_count(&k), 0);
+}
+
+#[test]
+fn a_kernel_that_refuses_the_transactions_in_the_upgrade_leaves_the_migration_to_the_hourly_run() {
+    let mut k = escalated_stock(30);
+    k.refuse_tx_hooks = true;
+    let answers = run_sections(&k, "migrateEscalations", &upgrade_from("0.7.0"));
+    assert_eq!(answers.len(), 2, "{answers:?}");
+    let a = &answers[1];
+    assert_eq!(a["deferred"], "module.upgrade_pending", "{a}");
+    assert_eq!(a["migration"]["refused"], true);
+    assert_eq!(a["migration"]["migrated"], 0);
+    assert_eq!(a["migration"]["failed"], json!([]));
+    assert!(a.get("more").is_none());
+    // nothing written, nothing left open, no task tried one by one
+    assert_eq!(migrated(&k), 0);
+    assert_eq!(legacy_count(&k), 30);
+    assert_eq!(k.txs_in("open"), 0);
+    assert_eq!(k.txs_in("committed"), 0);
+    assert_eq!(k.txs.borrow().len(), 1);
+    // once the module runs again, the hourly run converts them
+    k.refuse_tx_hooks = false;
+    assert_eq!(run_escalate(&k)["migration"]["migrated"], 30);
+    assert_eq!(legacy_count(&k), 0);
+}
+
+#[test]
+fn the_upgrade_migration_ends_within_its_budget() {
+    let k = escalated_stock(3);
+    let since = "2026-11-27T15:00:00Z";
+    let late = json!({ "on": "upgrade", "from": "0.7.0", "state": { "since": since },
+        "section": UPGRADE_MIGRATE_SECTIONS + 1 });
+    let a = k.hook(SYSTEM, "migrateEscalations", &late).unwrap();
+    assert_eq!(a["deferred"], "budget");
+    assert!(a.get("more").is_none());
+    let old = json!({ "on": "upgrade", "from": "0.7.0",
+        "state": { "since": "2026-11-27T14:50:00Z" }, "section": 2 });
+    let a = k.hook(SYSTEM, "migrateEscalations", &old).unwrap();
+    assert_eq!(a["deferred"], "budget");
+    assert!(k.txs.borrow().is_empty());
+    assert_eq!(legacy_count(&k), 3);
+}
+
+#[test]
+fn the_upgrade_migration_stops_when_a_call_converts_nothing_and_never_fails_the_upgrade() {
+    let mut k = escalated_stock(3);
+    k.unwritable = ["e001".to_string(), "e002".to_string()].into();
+    let answers = run_sections(&k, "migrateEscalations", &upgrade_from("0.7.0"));
+    assert_eq!(answers.len(), 3, "{answers:?}");
+    assert_eq!(answers[1]["migration"]["migrated"], 1);
+    assert_eq!(answers[1]["more"], true);
+    assert_eq!(answers[2]["deferred"], "no_progress");
+    assert_eq!(legacy_count(&k), 2);
+    // a refused query ends the hook without an error
+    let mut k = escalated_stock(3);
+    k.refuse_query = Some(TASK);
+    let a = k
+        .hook(SYSTEM, "migrateEscalations", &upgrade_from("0.7.0"))
+        .unwrap();
+    assert_eq!(a["deferred"], "query.bad_filter");
+    assert!(a.get("more").is_none());
+    let a = k
+        .hook(
+            SYSTEM,
+            "migrateEscalations",
+            &json!({ "on": "upgrade", "from": "0.7.0",
+            "state": { "since": "2026-11-27T15:00:00Z" }, "section": 1 }),
+        )
+        .unwrap();
+    assert_eq!(a["deferred"], "query.bad_filter", "{a}");
+}
+
+/// `n` tasks with a role and a series link, `r000` …
+fn role_series_stock(n: usize) -> Kernel {
+    Kernel::with(
+        (0..n)
+            .map(|i| {
+                attached(
+                    &format!("r{i:03}"),
+                    "backup:Run",
+                    json!({ "subject": "s", "status": "open", "role": "backup:operator" }),
+                    json!({ "occurrences": ["x"] }),
+                )
+            })
+            .collect(),
+    )
+}
+
+fn still_linked(k: &Kernel) -> usize {
+    k.objects
+        .borrow()
+        .values()
+        .filter(|o| {
+            o["references"]["occurrences"]
+                .as_array()
+                .is_some_and(|a| !a.is_empty())
+        })
+        .count()
+}
+
+#[test]
+fn the_upgrade_unlinks_each_task_in_a_transaction_of_its_own() {
+    let mut k = role_series_stock(4);
+    k.refuse = [("r001".to_string(), "lock.held")].into();
+    k.freeze("r002");
+    let a = k
+        .hook(SYSTEM, "unlinkRoleSeries", &upgrade_from("0.7.0-alpha.9"))
+        .unwrap();
+    assert!(a.get("more").is_none(), "{a}");
+    assert_eq!(a["mode"], "transaction");
+    assert_eq!(
+        a["unlinked"],
+        json!([{ "id": "r000", "ends": ["occurrences"] }, { "id": "r003", "ends": ["occurrences"] }])
+    );
+    // a refused task holds back neither the others nor the upgrade
+    assert_eq!(a["failed"], json!([{ "id": "r001", "error": "lock.held" }]));
+    assert_eq!(a["frozen"], 1);
+    assert_eq!(k.txs_in("committed"), 2);
+    assert_eq!(k.txs_in("open"), 0);
+    assert_eq!(still_linked(&k), 2);
+}
+
+#[test]
+fn a_kernel_that_refuses_the_transactions_gets_the_unlinking_in_the_order_of_the_section() {
+    let mut k = role_series_stock(ROLE_SERIES_ORDERS * 2 + 3);
+    k.refuse_tx_hooks = true;
+    let answers = run_sections(&k, "unlinkRoleSeries", &upgrade_from("0.7.0-alpha.9"));
+    assert_eq!(answers.len(), 3, "{answers:?}");
+    let total: usize = answers
+        .iter()
+        .map(|a| a["unlinked"].as_array().unwrap().len())
+        .sum();
+    assert_eq!(total, ROLE_SERIES_ORDERS * 2 + 3);
+    for a in &answers {
+        assert_eq!(a["mode"], "order", "{a}");
+    }
+    // the sections after the refusal try no transaction any more
+    assert_eq!(answers[0]["state"]["direct"], true);
+    assert_eq!(k.txs.borrow().len(), 1);
+    assert_eq!(still_linked(&k), 0);
 }
