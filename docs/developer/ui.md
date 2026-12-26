@@ -56,6 +56,13 @@ shown above the tabs of a node. They contain no code:
 
 `escalatedToMe` has no snippet template on `main`; its nodes show the frame's default details.
 
+## Icons
+
+`i3cm/ui/icons/` holds the icons of the default view of `tasks:Task` (see
+[types](types.md#taskstask)): plain vector SVG in `currentColor`, checked by the kernel's `typecat`
+against its allowlist. `task.svg` is an empty box, `task-waiting.svg` a box with a clock,
+`task-done.svg` a box with a check mark, `task-cancelled.svg` a crossed box.
+
 ## Calendar
 
 The page template `<template data-page="tasks" data-title="Calendar">` gives the frame a header

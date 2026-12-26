@@ -54,9 +54,28 @@ with its subtasks at every level cloned along and hanging at the clone. A clone 
 - taken over: everything else, among it `subject`, `description`, the dates (`due`, `dueDate`,
   `deferredTo`, `followUpAt`, `plannedAt`; a clone of an overdue task is overdue at once), `origin`,
   `recurrence`, `role`, `assignees`, `escalateTo`, `editor`, `concerns` and a deadline
-  (`tasks:Deadline`);
+  (`tasks:Deadline`); the kernel leaves out links to objects the caller cannot read, so a clone
+  starts without the assignees and escalation targets its caller cannot see
+  ([operations](operations.md#ontaskstep-object-hook));
 - a clone of an occurrence is a single task; a clone of a template is the template of a series of
   its own (its rule comes along, its occurrences do not), run by whoever cloned it.
+
+**Search and mixed lists** (since 0.8.0-alpha.5). `tasks:Task` has a default view, so tasks count
+in the kernel's search (`GET /v1/search`) and show in its mixed lists with an icon, the subject
+as the name and the status as the description:
+
+- full text (`@searchable`): `subject` with weight A (it is the display name as well),
+  `description` with C, `waitingFor` with D;
+- icon `i3cm/ui/icons/task.svg`, by status `task-waiting.svg`, `task-done.svg` and
+  `task-cancelled.svg` (`open` and `in_progress` keep the plain icon);
+- views to open a task in: `mine`, `open`, `projects` and `roles`, each only where the view
+  would show the task;
+- `@iconWeight(100)`: a task attached to another module's object shows after that object's own
+  entry when the object's type weighs more (the kernel's types weigh 100 to 600; equal weights go
+  by type name). A host type without a weight (0) shows after the task.
+
+The facets `tasks:Deadline`, `tasks:Open`, `tasks:Escalation` and `tasks:Tray` have no default
+view: they show as part of their task, or not at all.
 
 A task attached to another module's object is not cloned with that object: `tasks:Task` carries
 `@noClone`, and the kernel leaves the type out when the object also carries a type of another

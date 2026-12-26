@@ -3,6 +3,28 @@
 Notable changes per version of the `tasks` module, newest first. i3cm is not stable before 1.0;
 read the entry of every version you skip.
 
+## 0.8.0-alpha.5 (unreleased) — tasks show up in the search
+
+Needs kernel 0.13.0-beta.1 or later with the features `clone` and `blockers`, as 0.8.0-alpha.4.
+
+- `tasks:Task` has a default view (`@defaultView`). Before, the kernel's search left tasks out
+  (a type without a default view does not count in it unless asked with `all=true`), so the
+  header search of the UI did not find a task by its subject, for no caller. The view: icon
+  `task.svg`, by status `task-waiting.svg`, `task-done.svg` and `task-cancelled.svg` (new in
+  `i3cm/ui/icons/`); the subject as the name; the status as the description
+  (`tasks-Task--view-description`, English and German); the views `mine`, `open`, `projects` and
+  `roles` to open a task in.
+- `@searchable`: `subject` (weight A), `description` (C), `waitingFor` (D).
+- `@iconWeight(100)`: a task attached to another module's object shows after that object's own
+  entry when that type weighs more.
+- The kernel rebuilds a tenant's search index after a module was upgraded; until it is done the
+  search answers `rebuilding: true` and may miss tasks.
+- Docs: a clone holds only what its caller can see. The kernel leaves out link targets the caller
+  cannot read, so a clone made by someone who cannot read some of the source's assignees or
+  escalation targets starts without them. Intended: the clone belongs to whoever cloned it, and it
+  cannot copy whom its caller cannot see.
+- No change to hooks, operations, rights or module code.
+
 ## 0.8.0-alpha.4 (2026-12-26) — a cloned task starts open, the upgrade converts old escalations in transactions where the kernel allows it
 
 Needs kernel 0.13.0-beta.1 or later with the features `clone` and `blockers`

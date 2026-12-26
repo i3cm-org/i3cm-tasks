@@ -237,6 +237,11 @@ date. The supported rules are listed under [supported rules](../developer/operat
 - **The page "Calendar"** (button in the header): due dates, deadlines with their direction, advance
   reminders, appointments, resubmissions and follow-ups by month or week, in the browser's time zone.
   It shows what the user may read, like the views.
+- **The search in the header** (since 0.8.0-alpha.5) finds tasks by subject, description and whom
+  they wait for, with an icon by status; a hit opens in "My tasks", "Open", "Projects" or "By
+  role" where that view shows the task. It finds only tasks the user may read. After the upgrade
+  the kernel rebuilds the tenant's search index in the background; until it is done tasks may be
+  missing from the hits.
 - **Subtasks** below every task: a project is a task with subtasks, a checklist is the ordered list of a
   task's subtasks. Subtasks live and are deleted with their task.
 - **Deleting an object with an open task** (since 0.8.0-alpha.4) is refused with

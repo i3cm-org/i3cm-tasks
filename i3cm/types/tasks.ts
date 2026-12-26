@@ -1,4 +1,4 @@
-import { ns, requires, indexed, partOf, ordered, noFreeze, noClone, movesWithHost, Ref, Text, DateTime, LocalDate, Enum, Recurrence, AnyObject } from "@i3cm/lib";
+import { ns, requires, indexed, searchable, defaultView, iconWeight, partOf, ordered, noFreeze, noClone, movesWithHost, Ref, Text, DateTime, LocalDate, Enum, Recurrence, AnyObject } from "@i3cm/lib";
 import { Carrier, Person, Room } from "@i3cm/base";
 
 /**
@@ -21,12 +21,23 @@ import { Carrier, Person, Room } from "@i3cm/base";
  * it takes over neither `doneAt`, `advancedAt` and `escalatedAt`, nor the links of a series, nor
  * an escalation. Its subtasks are cloned with it and opened too. A task attached to another
  * module's object is left out when that object is cloned (`@noClone` on the type).
+ *
+ * Search and mixed lists: the default view makes tasks count in the kernel's search; the subject
+ * (also the display name), the description and whom the task waits for go into the full-text
+ * index. The icon follows the status. The weight 100 puts a task's entry after the entries of the
+ * object it is attached to, which as a rule weigh more (the kernel's own types weigh 100 to 600).
  */
 @ns("tasks")
+@defaultView({
+  icon: "task.svg",
+  iconRule: { attr: "status", map: { done: "task-done.svg", cancelled: "task-cancelled.svg", waiting: "task-waiting.svg" } },
+  views: ["tasks:mine", "tasks:open", "tasks:projects", "tasks:roles"],
+})
+@iconWeight(100)
 @noClone
 export class Task {
-  @indexed subject!: string;
-  description?: Text<"MD" | "HTML">;
+  @indexed @searchable("A") subject!: string;
+  @searchable("C") description?: Text<"MD" | "HTML">;
   @indexed status!: Enum<"open" | "in_progress" | "waiting" | "done" | "cancelled">;
   @indexed due?: DateTime;
   /**
@@ -41,7 +52,7 @@ export class Task {
    *  taken over by a clone, which starts open. */
   @noClone doneAt?: DateTime;
   /** Whom or what the task waits for while its status is `waiting`. */
-  waitingFor?: string;
+  @searchable("D") waitingFor?: string;
   /** Where the task came from, e.g. a mail, a meeting or a module. */
   origin?: string;
   /**

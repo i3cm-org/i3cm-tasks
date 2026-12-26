@@ -240,7 +240,7 @@ test("a clone leaves out the run of a task, its series links, the marker, the es
     assert.match(types, new RegExp(`@requires\\([A-Za-z]+\\)[^\\n]*@noClone\\s*export class ${t}\\b`), t);
   }
   // a task is left out when another module's object it hangs at is cloned
-  assert.match(types, /@ns\("tasks"\)\s*@noClone\s*export class Task\b/);
+  assert.match(types, /@ns\("tasks"\)(\s*@(defaultView\(\{[\s\S]*?\}\)|iconWeight\(\d+\)))*\s*@noClone\s*export class Task\b/);
   assert.doesNotMatch(types, /@noClone\s*export class Deadline\b/);
   // never on a part's link to its whole: a cloned subtask hangs at the clone of its whole
   assert.doesNotMatch(types, /@noClone[^;]*\bparent\?/);
@@ -365,4 +365,64 @@ test("delete of the workers and freeze are given only at the module's rooms, nev
   }
   // the module's account attaches and detaches the marker and the record at tasks in any room
   assert.ok(rights("system").some((r) => /art:\s*\["create", "delete"\],\s*types:\s*\["tasks:Open", "tasks:Escalation"\],\s*room:\s*"root"/.test(r)));
+});
+
+test("tasks:Task has a default view with checked icons, views of the module and texts in both languages", () => {
+  const types = stripComments(readFileSync(root + "i3cm/types/tasks.ts", "utf8"));
+  assert.match(types, /import \{[^}]*\bsearchable\b[^}]*\bdefaultView\b[^}]*\biconWeight\b[^}]*\} from "@i3cm\/lib"/);
+  const head = types.match(/@ns\("tasks"\)\s*@defaultView\((\{[\s\S]*?\})\)\s*@iconWeight\((\d+)\)\s*@noClone\s*export class Task\b/);
+  assert.ok(head, "@defaultView and @iconWeight on tasks:Task");
+  const def = head[1];
+  const weight = Number(head[2]);
+  assert.ok(weight >= 0 && weight <= 1000, "icon weight in 0..1000");
+  // only the fields the kernel knows; no provider: the attributes suffice
+  const fields = [...def.matchAll(/^\s*(\w+):/gm)].map((m) => m[1]);
+  assert.deepEqual(fields, ["icon", "iconRule", "views"]);
+  const icon = def.match(/icon:\s*"([^"]+)"/)[1];
+  const rule = def.match(/iconRule:\s*\{\s*attr:\s*"status",\s*map:\s*\{([^}]*)\}/);
+  assert.ok(rule, "the icon follows the status");
+  const ruleMap = Object.fromEntries([...rule[1].matchAll(/(\w+):\s*"([^"]+)"/g)].map((m) => [m[1], m[2]]));
+  const statuses = types.match(/status!: Enum<([^>]+)>/)[1].match(/"([^"]+)"/g).map((v) => v.slice(1, -1));
+  for (const k of Object.keys(ruleMap)) assert.ok(statuses.includes(k), `iconRule key ${k} is a status`);
+  // every icon named is a plain vector file of i3cm/ui/icons/ in currentColor
+  const allowed = new Set(["svg", "g", "path", "circle", "ellipse", "line", "polyline", "polygon", "rect", "title", "desc"]);
+  for (const file of [icon, ...Object.values(ruleMap)]) {
+    assert.match(file, /^[A-Za-z0-9._-]+\.svg$/);
+    const svg = readFileSync(root + "i3cm/ui/icons/" + file, "utf8");
+    assert.ok(Buffer.byteLength(svg) <= 32 * 1024, `${file} at most 32 KiB`);
+    assert.match(svg, /^<svg xmlns="http:\/\/www\.w3\.org\/2000\/svg"[^>]*>/, `${file}: svg root`);
+    for (const m of svg.matchAll(/<\/?([A-Za-z:]+)/g)) assert.ok(allowed.has(m[1]), `${file}: element ${m[1]}`);
+    assert.doesNotMatch(svg, /\bstyle\b|\bon\w+=|<!|href|url\(/, `${file}: no style, handlers, DOCTYPE or references`);
+    for (const m of svg.matchAll(/\b(?:fill|stroke|color|stop-color)="([^"]*)"/g)) {
+      assert.ok(["currentColor", "none"].includes(m[1]), `${file}: colour ${m[1]}`);
+    }
+    assert.doesNotMatch(svg.replace(/<[^>]*>/g, ""), /\S/, `${file}: no text`);
+  }
+  // views: aspects of the module whose entry type is tasks:Task, each once
+  const aspects = stripComments(readFileSync(root + "i3cm/aspects/tasks.ts", "utf8"));
+  const views = def.match(/views:\s*\[([^\]]*)\]/)[1].match(/"([^"]+)"/g).map((v) => v.slice(1, -1));
+  assert.ok(views.length > 0);
+  assert.equal(new Set(views).size, views.length, "each view once");
+  for (const v of views) {
+    const [ns, name] = v.split(":");
+    assert.equal(ns, "tasks");
+    assert.match(aspects, new RegExp(`aspect\\("${name}",\\s*\\{\\s*entry:\\s*\\{\\s*type:\\s*"tasks:Task"`), v);
+  }
+  // full text: subject, description, waitingFor; the facets stay without a default view
+  assert.match(types, /@indexed @searchable\("A"\) subject!: string;/);
+  assert.match(types, /@searchable\("C"\) description\?: Text</);
+  assert.match(types, /@searchable\("D"\) waitingFor\?: string;/);
+  assert.equal((types.match(/@defaultView\(/g) || []).length, 1, "only tasks:Task has a default view");
+  // the name stays the subject; the view description in both languages, with every status
+  for (const lang of ["de", "en"]) {
+    const ftl = readFileSync(root + `i3cm/i18n/${lang}.ftl`, "utf8");
+    assert.match(ftl, /^tasks-Task-name = \{ \$subject \}$/m, lang);
+    const msg = ftl.match(/^tasks-Task--view-description = [^\n]*(\n[ \t]+[^\n]*)*/m);
+    assert.ok(msg, `${lang}: tasks-Task--view-description`);
+    for (const st of statuses) assert.match(msg[0], new RegExp(`\\[${st}\\]`), `${lang}: ${st}`);
+    assert.equal((msg[0].match(/^\s*\*\[/gm) || []).length, 1, `${lang}: one default variant`);
+  }
+  // the versions in the package and the docs agree
+  const version = stripComments(moduleTs).match(/version:\s*"([^"]+)"/)[1];
+  assert.match(readFileSync(root + "CHANGELOG.md", "utf8"), new RegExp(`^## ${version.replace(/\./g, "\\.")} `, "m"));
 });
