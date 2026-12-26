@@ -158,18 +158,20 @@ written by anyone with write on the task. `escalatedAt` is no longer written by 
 | `escalateTo` | `base:Carrier` | `escalationTasks` | 0..n | Who is added to `assignees` when the task is escalated; drives `escalatedToMe` and the profile `tasks:escalation`. `@weak` |
 
 **Weak ends** (since 0.8.0-alpha.7, kernel feature `weak-references`). `assignees`, `escalateTo`,
-`concerns` and `editor` are marked `@weak`: a task never keeps an account, a group, a person or
-the object it concerns from being deleted. Whoever may delete the target deletes it; the kernel
-ends the link in the same order (in a list only the link to the deleted target) and gives the
-task a new version, without the deleter's right to write it. A frozen task keeps its link, which
-protects nothing. No link or unlink hook runs for such an end, and the module does not react to
-it: a task that loses its last assignee stays open and unassigned (it still shows in `open` and is
-escalated as before); `tasks.no_responsible` is asked only when a task is attached to an existing
-object. The other ends are not weak: `parent` is a part's link to its whole (`@partOf`); `series`
-is dissolved by the module when its template is deleted, only where the deleter may write the
-occurrence ([operations](operations.md#ontaskdelete-object-hook)); `current` names where a running
-series stands, so the template keeps its current occurrence from being deleted until the next
-occurrence follows or someone who may write the template unlinks `current` there (a frozen
+`concerns` and `editor` are marked `@weak`: a task never keeps an account, a group, a person or the
+object it concerns from being deleted. Whoever may delete the target deletes it; the kernel ends the
+link in the same order (in a list only the link to the deleted target) and gives the task a new
+version, without the deleter's right to write it. This also holds for what ends with the target:
+deleting a room ends a group that ends with it, and the task's link to that group. A write lock
+someone else holds on the task refuses the delete (`lock.held`) until it ends. A frozen task keeps
+its link, which protects nothing. No link or unlink hook runs for such an end, and the module does
+not react to it: a task that loses its last assignee stays open and unassigned (it still shows in
+`open` and is escalated as before); `tasks.no_responsible` is asked only when a task is attached to
+an existing object. The other ends are not weak: `parent` is a part's link to its whole (`@partOf`);
+`series` is dissolved by the module when its template is deleted, only where the deleter may write
+the occurrence ([operations](operations.md#ontaskdelete-object-hook)); `current` names where a
+running series stands, so the template keeps its current occurrence from being deleted until the
+next occurrence follows or someone who may write the template unlinks `current` there (a frozen
 template protects nothing).
 
 `parent` does not carry `@inheritsRights`: rights on a project do not reach its subtasks.

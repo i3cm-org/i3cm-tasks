@@ -16,7 +16,9 @@ ignored and the references would protect their targets again; such a kernel refu
   deleted (409 `object.referenced`), until someone unlinked them or the task was frozen. Now a
   delete of such a target ends the link in the same order, in a list only the link to the
   deleted target; the task gets a new version (kind `reference`), without the deleter's right to
-  write it. A frozen task keeps its link, which protects nothing, as before.
+  write it. This also holds for a group that ends with its room: deleting the room ends the
+  task's link to the group. A write lock someone else holds on the task refuses such a delete
+  (`lock.held`) until it ends. A frozen task keeps its link, which protects nothing, as before.
 - No link or unlink hook runs when the kernel ends such a link, and the module needs none: it
   does not react to an end of `assignees`, `escalateTo`, `concerns` or `editor`. A task that loses
   its last assignee stays open, unassigned, with its marker `tasks:Open`; it still shows in "Open"
