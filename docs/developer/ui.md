@@ -58,13 +58,13 @@ shown above the tabs of a node. They contain no code:
 
 ## Icons
 
-`i3cm/ui/icons/` holds the icons of the default view of `tasks:Task` (see
+`i3cm/ui/icons/` holds the icon of the work page and the icons of the default view of `tasks:Task` (see
 [types](types.md#taskstask)): plain vector SVG in `currentColor`, checked by the kernel's `typecat`
 against its allowlist. `task.svg` is an empty box, `task-waiting.svg` a box with a clock,
 `task-done.svg` a box with a check mark, `task-cancelled.svg` a crossed box.
 
 `tasks.svg` is the icon of the work page `main` (a checklist: two ticked rows and an empty box),
-declared in `module.ts` (`pages`) and shown by the frame before the page's title in the sidebar.
+declared in `module.ts` (`pages`) and shown by the frame before the page's title.
 The kernel's `typecat` refuses a `work` page without an icon (`page.no_icon`) and an icon that is
 no checked file of `i3cm/ui/icons/` (`icon.missing`); `GET /v1/ui/pages` gives it as the address
 the file is served at.

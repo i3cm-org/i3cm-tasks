@@ -3,8 +3,8 @@ import type { ProfileDef, OperationDef, HookDef, ScheduleDef, CarrierDef, Filter
 /** Mandatory module: delivered with the base and active in every tenant from its creation. */
 export const module = { name: "tasks", requires: ["base"], mandatory: true, version: "0.8.0-alpha.8", minKernel: "0.13.0-beta.2",
   kernelFeatures: ["clone", "blockers", "weak-references"] };
-/** The work page `main`: the task calendar (template without `data-name` in `ui/tasks.html`), one row
- *  of the sidebar with its icon. Without `requires`: listed for everyone who sees the module. */
+/** The work page `main`: the task calendar (template without `data-name` in `ui/tasks.html`), shown
+ *  by the frame with its icon. Without `requires`: listed for everyone who sees the module. */
 export const pages: PageDef[] = [
   { name: "main", level: "work", title: "Task calendar", titleKey: "tasks-page-main", icon: "tasks.svg" },
 ];

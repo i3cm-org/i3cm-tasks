@@ -43,7 +43,7 @@ flowchart TB
 | `aspects/tasks.ts` | Thirteen views ([ui](developer/ui.md#views)) |
 | `i18n/{de,en}.ftl` | Display texts of types, enum values, view labels and the calendar |
 | `ui/tasks.html` | Snippet templates per view and type, and the page `tasks` (calendar) |
-| `ui/icons/` | Icons of the default view of `tasks:Task`: `task.svg`, `task-waiting.svg`, `task-done.svg`, `task-cancelled.svg` |
+| `ui/icons/` | Icon of the work page `main`: `tasks.svg`; icons of the default view of `tasks:Task`: `task.svg`, `task-waiting.svg`, `task-done.svg`, `task-cancelled.svg` |
 | `ui/tasks.ts`, `calendar.ts`, `calendar-model.ts` | Browser code: the component `<tasks-calendar>` |
 
 ## Module code (`ops/`)

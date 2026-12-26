@@ -14,7 +14,7 @@ description and whom they wait for in the kernel's search, with an icon by statu
 set it again on the copy. From 0.8.0-alpha.7 a task no longer keeps its
 assignees, escalation targets, editor or the objects it concerns from being deleted: the delete
 ends the link ([Reference ends](docs/developer/types.md#reference-ends)). From 0.8.0-alpha.8 the
-task calendar is a declared work page with an icon in the sidebar
+task calendar is a declared work page with an icon
 ([Icons](docs/developer/ui.md#icons)).
 
 **i3cm brings agentic work to systems of record.** AI agents are fast, flexible and productive. Business software has to be traceable, true to its data and reliable. i3cm joins the two. Every change is a transaction and creates a new version, nothing is overwritten, and every state can be traced and restored. That makes it safe to let agents work directly on the data a business depends on. The same base scales from one person's knowledge store to replacing an ERP.
@@ -129,7 +129,7 @@ Details for tenant administrators: [Interim version 0.6.0](docs/tenant-admin/REA
 - **Views:** `mine`, `due`, `upcoming`, `overdue`, `deadlines`, `deadlineReminders`,
   `resubmissions`, `followUps`, `open`, `roles`, `projects`, `escalated`, `escalatedToMe`
   ([ui.md](docs/developer/ui.md#views)).
-- **Calendar:** the page "Calendar" (`#p=tasks`) shows due dates, deadlines, reminders,
+- **Calendar:** the page "Task calendar" (`#p=tasks`) shows due dates, deadlines, reminders,
   appointments, resubmissions and follow-ups as a month or week
   ([ui.md](docs/developer/ui.md#calendar)).
 - **Completing:** `POST /v1/modules/tasks/ops/complete` with `{ "id": "<task>" }`, the "Done"

@@ -11,13 +11,13 @@ as 0.8.0-alpha.7.
 - The module declares its page (`pages` in `module.ts`): the work page `main`, the task calendar,
   titled by `tasks-page-main` ("Task calendar", "Aufgabenkalender"), with the new icon
   `ui/icons/tasks.svg` (a checklist, plain vector in `currentColor`). `GET /v1/ui/pages` now gives
-  the page its `icon`, and the frame shows it in the sidebar. Before, the page was the module's
+  the page its `icon`, and the frame shows it before the page's title. Before, the page was the module's
   undeclared tool page and carried no icon, which the kernel requires of `work` pages from 0.13.
 - The page body is unchanged: the template without `data-name` in `ui/tasks.html` is the page
   `main`.
-- Who sees the page: as a declared page without `requires`, the kernel lists it for everyone who
+- **Behaviour change:** who sees the page. As a declared page without `requires`, the kernel lists it for everyone who
   sees the module (an active module, and the caller is a guardian, holds one of its profiles, reads
-  `tasks:Task` through one of its views or reads one of its rooms). Before, the undeclared tool
+  `tasks:Task` or `tasks:Deadline`, the entry types of its views, or reads one of its rooms). Before, the undeclared tool
   page was listed for every signed-in account, drones included; an account without any access to
   tasks no longer sees an empty calendar.
 - Test: the work page has an existing icon the kernel's allowlist accepts, its template and its

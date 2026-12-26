@@ -469,7 +469,10 @@ test("the work page main has a checked icon, its template and a title in both la
   const icon = rest.match(/icon:\s*"([^"]+)"/);
   assert.ok(icon, "a work page needs an icon");
   checkIcon(icon[1]);
-  const key = rest.match(/titleKey:\s*"([^"]+)"/)[1];
+  const keyMatch = rest.match(/titleKey:\s*"([^"]+)"/);
+  assert.ok(keyMatch, "the work page has a titleKey");
+  const key = keyMatch[1];
+  assert.match(key, /^[a-z0-9-]+$/, "a plain message key");
   for (const lang of ["de", "en"]) {
     const ftl = readFileSync(root + `i3cm/i18n/${lang}.ftl`, "utf8");
     assert.match(ftl, new RegExp(`^${key} = \\S`, "m"), `${lang}: ${key}`);
