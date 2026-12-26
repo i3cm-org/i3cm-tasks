@@ -293,6 +293,11 @@ so a frozen object is judged like any other.
 - Otherwise, an object that carries no type of another module (outside `tasks` and the kernel's
   `base`), as the deleter or the module's account sees it, and none the deleter cannot see, is left
   to the kernel, which answers for the missing right itself (`rights.denied`).
+- An open task does not go unseen: deleting an object with an open task (not `done`, not
+  `cancelled`) is refused with `tasks.open_task_hidden` (422, `params`: `id`, nothing of the task)
+  when the deleter cannot see `tasks:Task` on it, for instance a module's account deleting its
+  own object or a person without a right on tasks. This comes first, before every other check.
+  Whoever sees the task deletes it knowingly; a closed task goes with its object.
 - A type the deleter cannot see is found without reading it: the deleter holds `delete` on every
   type it sees (`may(id, "delete@<type>")`), but not on the object as a whole. A block on the object
   makes the whole `false` as well and is answered the same way; the kernel would refuse such a
@@ -812,6 +817,7 @@ with `more: true` and `state: {since}` while it goes on and `deferred` when it l
 | `tasks.role_not_allowed` | 422 | a task with a `role` has a rule, a parent, subtasks or a link of a series, or a subtask is hung under it (`params`: `id`, `with`; `parent` in the second case) |
 | `tasks.part_reserved` | 422 | `tasks:Task` attached to or detached from an object carrying another module's type by someone who may neither write the whole object nor runs as the carrier of one of those modules (`params`: `id`, `modules`); also `tasks:Task` detached from a task with a role of another module by anyone but that module's carrier (checked before the detach) |
 | `tasks.module_account_only` | 422 | `escalate` or `freezeClosed` run by any identity but the module's account `tasks:system` |
+| `tasks.open_task_hidden` | 422 | an object with an open task deleted by an identity that cannot see `tasks:Task` on it (`params`: `id`); close or detach the task first, or let someone who sees it delete the object |
 | `tasks.delete_reserved` | 422 | an object that carries types of other modules deleted by an identity that may not delete it as a whole, may delete none of those types and is no carrier of those modules (`params`: `id`, `modules` the caller sees; `hidden: true` where the caller sees none of them, so a type it cannot see holds the delete back) |
 | `tasks.part_not_allowed` | 422 | the task part of another module's object was hung under a task (`params`: `id`, `type`, `parent`) |
 | `tasks.subtask_not_allowed` | 422 | a subtask was hung under the task of another module's object (`params`: `id`, `type`, `subtask`) |

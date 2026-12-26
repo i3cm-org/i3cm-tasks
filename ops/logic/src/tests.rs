@@ -9625,6 +9625,49 @@ fn a_tasks_rights_alone_never_delete_another_modules_object() {
 }
 
 #[test]
+fn an_open_task_the_deleter_cannot_see_is_not_deleted_with_its_object() {
+    // the carrier of mail may delete its object but cannot see the task on it
+    let k = mail_world();
+    k.assign("mailer", "maildel", ROOT);
+    let before = json!({ "phase": "before", "on": "delete", "type": TASK, "id": "doc",
+        "op": { "op": "delete", "id": "doc" } });
+    // mailer holds the tasks reader in mail_world: it sees the task and deletes knowingly
+    assert_eq!(
+        k.hook("mailer", "onTaskDelete", &before).unwrap(),
+        json!({ "changed": false })
+    );
+    // a second carrier of mail without any right on tasks: refused, naming nothing of the task
+    k.objects
+        .borrow_mut()
+        .insert("mailer2".into(), carrier("mailer2", "mail"));
+    k.placements
+        .borrow_mut()
+        .insert("mailer2".into(), vec![(ROOT.to_string(), String::new())]);
+    k.assign("mailer2", "maildel", ROOT);
+    let e = err(k.hook("mailer2", "onTaskDelete", &before));
+    assert_eq!(
+        (
+            e["error_id"].clone(),
+            e["status"].clone(),
+            e["params"].clone()
+        ),
+        (
+            json!("tasks.open_task_hidden"),
+            json!(422),
+            json!({ "id": "doc" })
+        )
+    );
+    assert!(!e.to_string().contains("reply"), "{e}");
+    // closed, the task goes with the object
+    k.objects.borrow_mut().get_mut("doc").unwrap()["parts"][0]["attributes"]["status"] =
+        json!("done");
+    assert_eq!(
+        k.hook("mailer2", "onTaskDelete", &before).unwrap(),
+        json!({ "changed": false })
+    );
+}
+
+#[test]
 fn the_right_to_delete_the_other_type_or_that_modules_carrier_deletes_the_object() {
     let k = mail_world();
     k.assign("worker", "maildel", ROOT);

@@ -37,6 +37,11 @@ works as in 0.8.0-alpha.3.
   any refusal, naming the reason in `deferred`; the hourly run converts what is left, as before.
   It never fails the upgrade. On a kernel that refuses the module's transactions while its
   lifecycle hooks run (`module.upgrade_pending`) it writes nothing and leaves all to the hourly run.
+- Deleting an object with an open task is refused with `tasks.open_task_hidden` (422, `params`:
+  `id`) when the deleter cannot see the task, so open work no longer disappears unseen with an
+  object a module's account or another person deletes. A closed task goes with its object as before;
+  whoever sees the task deletes it knowingly. Deleting a top task takes its subtasks along without
+  this check (parts deleted with their whole run no hooks of their own).
 - `unlinkRoleSeries` unlinks each task in a transaction of its own: a task the kernel refuses is
   named in `failed` and no longer holds the upgrade back. On a kernel that refuses such
   transactions in a lifecycle hook, or on which none opens, it unlinks in the order of the section

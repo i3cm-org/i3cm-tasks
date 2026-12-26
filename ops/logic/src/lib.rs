@@ -3391,6 +3391,35 @@ fn delete_reserved(id: &str, modules: Vec<&str>) -> String {
     )
 }
 
+/// `tasks.open_task_hidden` (422): the object carries an open task the deleter cannot see. Names
+/// nothing of the task.
+fn open_task_hidden(id: &str) -> String {
+    error_with(
+        "tasks.open_task_hidden",
+        422,
+        "the object carries open work you cannot see; it is not deleted with it unseen",
+        "Ask whoever works on the object to close or detach the task first, or someone who may see it to delete the object.",
+        json!({ "id": id }),
+    )
+}
+
+/// An open task does not go unseen: deleting the whole object it is attached to is refused when
+/// the identity cannot see `tasks:Task` on it (a module's account deleting its own object, a person
+/// without a right on tasks) while the task is open as the module's account sees it. Who sees the
+/// task deletes it knowingly; a closed task goes with the object as before.
+fn check_open_task_seen(host: &dyn Host, id: &str, view: &Value) -> Result<(), String> {
+    if visible_types(view).contains(&TASK) {
+        return Ok(());
+    }
+    let Ok(own) = host.as_carrier("system").and_then(|c| c.get(id)) else {
+        return Ok(());
+    };
+    if part(&own, TASK).is_some_and(|t| !is_closed(t)) {
+        return Err(open_task_hidden(id));
+    }
+    Ok(())
+}
+
 /// Phase `before` of deleting an object that carries `tasks:Task`, on the state before the delete:
 /// the rights of a task alone never delete another module's object. Nothing here rests on `write`,
 /// which is `false` on a frozen object whatever the rights; a frozen object is deleted as any other.
@@ -3416,6 +3445,7 @@ fn check_delete_before(host: &dyn Host, params: &Value) -> Result<(), String> {
     let Ok(view) = host.get(id) else {
         return Ok(());
     };
+    check_open_task_seen(host, id, &view)?;
     if host.may(id, "delete").unwrap_or(false) {
         return Ok(());
     }
