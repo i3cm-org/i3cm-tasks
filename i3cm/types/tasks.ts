@@ -1,4 +1,4 @@
-import { ns, requires, indexed, searchable, defaultView, iconWeight, partOf, ordered, noFreeze, noClone, movesWithHost, Ref, Text, DateTime, LocalDate, Enum, Recurrence, AnyObject } from "@i3cm/lib";
+import { ns, requires, indexed, searchable, defaultView, iconWeight, partOf, ordered, noFreeze, noClone, movesWithHost, weak, Ref, Text, DateTime, LocalDate, Enum, Recurrence, AnyObject } from "@i3cm/lib";
 import { Carrier, Person, Room } from "@i3cm/base";
 
 /**
@@ -70,8 +70,13 @@ export class Task {
    * module can run are accepted (see the README).
    */
   recurrence?: Recurrence;
-  assignees!: Ref<Carrier, "assignedTasks">[];
-  editor?: Ref<Person, "taskEdits">;
+  /**
+   * Who is responsible. `@weak`, like `editor`, `concerns` and `escalateTo`: a task never keeps an
+   * account, a group, a person or an object from being deleted. The delete ends the link (in a list
+   * only the one to the deleted target) and gives the task a new version; a frozen task keeps it.
+   */
+  @weak assignees!: Ref<Carrier, "assignedTasks">[];
+  @weak editor?: Ref<Person, "taskEdits">;
   @partOf @ordered parent?: Ref<Task, "subtasks">;
   /** On an occurrence: the template of its series. A clone of an occurrence is a single task. */
   @noClone series?: Ref<Task, "occurrences">;
@@ -80,15 +85,16 @@ export class Task {
   @noClone current?: Ref<Task, "currentOf">;
   /** When the next occurrence was created after this one, or the series ended with it. */
   @indexed @noClone advancedAt?: DateTime;
-  concerns!: Ref<AnyObject, "relatedTasks">[];
+  /** Objects the task is about. `@weak`: deleting such an object ends the link. */
+  @weak concerns!: Ref<AnyObject, "relatedTasks">[];
   /**
    * When an earlier version escalated the task. This version records an escalation as
    * `tasks:Escalation` and writes this attribute no more: the schedule turns the value of a task
    * into the facet and clears it; a frozen task keeps it for good. Either form counts as escalated.
    */
   @indexed @noClone escalatedAt?: DateTime;
-  /** Who is added to the assignees when the task is escalated. */
-  escalateTo!: Ref<Carrier, "escalationTasks">[];
+  /** Who is added to the assignees when the task is escalated. `@weak`, as `assignees`. */
+  @weak escalateTo!: Ref<Carrier, "escalationTasks">[];
 }
 
 /**

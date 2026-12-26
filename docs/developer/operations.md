@@ -133,7 +133,9 @@ order:
   `tasks.role_reserved` (422, `params`: `id`). Whoever holds the role works on the task (status,
   notes) but does not hand it on; the module does. The carrier is recognised by `base:Registered`
   on the order's account (`<module>:<name>`; a drone account of the module's form,
-  `<module>:drone:<form>`, counts like the carrier), which `onTaskStep` reads as the carrier of
+  `<module>:drone:<form>`, which the kernel gives from 0.13.0-beta.2 on to the accounts it makes
+  for a module's drone forms, counts like the carrier; a login of that form without the
+  registration does not), which `onTaskStep` reads as the carrier of
   `tasks` (a carrier does not see that part on its own account); an account that cannot be read
   counts as no carrier. An update that writes the value the role has changes nothing and passes. A
   tenant administrator cannot change the role either; the module's own operations do;
@@ -270,6 +272,18 @@ An order that only attached or detached types other than `tasks:Task` (the marke
 module's type) is held to the marker only. Answer `{"ok": true, "checked", "page"}`. A deleted
 object is skipped, and so is one the carrier cannot read (see above).
 
+**Links the kernel ends** (since 0.8.0-alpha.7). Deleting an assignee, an escalation target, the
+editor or an object a task concerns ends that link of the task (the ends are `@weak`, see
+[types](types.md#reference-ends)); the task gets a version (of kind `reference` in its history),
+and no link or unlink hook runs. `checkTasks` does not see the task either: it gets only what the
+operations of the order change themselves, and the ended link is not one of them. The deleter
+finds it in `_written.unlinked` where they may read the task. The module has no hook on these ends
+and needs none: nothing it keeps depends on them. Losing the last assignee that way is therefore
+not refused, with one exception: an order that attaches `tasks:Task` to an existing object and
+deletes its only assignee in the same order is refused with `tasks.no_responsible`, since the end
+state is checked on the attach. Otherwise the task stays open and unassigned; the record
+`tasks:Escalation` keeps the IDs it named.
+
 ## Series
 
 ### `onSeriesStart` (filter hook)
@@ -356,21 +370,21 @@ The occurrences stay as tasks of their own; the generator is removed by `onSerie
 leaves `@seriesRoot`), and a run of `advance` that finds no template removes it as well. There is
 no separate step "dissolve a series". The hook finds the occurrences in two ways:
 
-1. **The template's end `occurrences`**, where the kernel still shows it: each occurrence that
-   still shows the link, is not frozen and that the deleter may write (`write@tasks:Task`) is
-   unlinked. On kernels that end the references of a deleted object at both ends nothing is left
-   there, and nothing is sent.
-2. **The kernel's `blockers`**, on kernels where references protect their target (kernel 0.13):
-   such a kernel shows no ends of a deleted object, leaves its links standing and refuses the
-   order at its end, after the delete hooks, with 409 `object.referenced` while a live reference
-   points at it. The hook asks `blockers([template])` as the module's account (which reads every
-   occurrence; the answer names at most 100), takes the references `series` of `tasks:Task`,
-   unlinks those the deleter may write in the deleter's identity, and asks again until no
-   occurrence is left that it has not looked at.
+1. **The template's end `occurrences`**: in the order that deleted the template, the kernel's
+   `ends` still lists its links as they are now, with the rights the deleter had before the order;
+   `series` is not weak, so those links stay until they are unlinked. Each occurrence that still
+   shows the link, is not frozen and that the deleter may write (`write@tasks:Task`) is unlinked.
+   This finds every occurrence the deleter may read.
+2. **The kernel's `blockers`**, for the rest: references protect their target, so the kernel
+   leaves the remaining links standing and refuses the order at its end, after the delete hooks,
+   with 409 `object.referenced` while a live reference points at the template. The hook asks
+   `blockers([template])` as the module's account (which reads every occurrence; the answer names
+   at most 100), takes the references `series` of `tasks:Task` it has not looked at yet (those the
+   deleter cannot read), unlinks those the deleter may write in the deleter's identity, and asks
+   again until no occurrence is left that it has not looked at.
 
 An occurrence the deleter may not write (or cannot read) is not unlinked, not even by the module's
-account: it keeps pointing at the template, and a kernel where references protect their target
-refuses the delete of the template (`object.referenced`, naming that occurrence where the deleter
+account: it keeps pointing at the template, and the kernel refuses the delete of the template (`object.referenced`, naming that occurrence where the deleter
 may read it). Such a template stays undeletable until `series` is unlinked at that occurrence:
 someone who may write it unlinks it first, or in the same order before the delete
 (`[{"op": "unlink", "id": <occurrence>, "end": "series"}, {"op": "delete", "id": <template>}]`).
@@ -380,8 +394,8 @@ A frozen occurrence keeps its reference, which holds nothing back.
   an answer, an occurrence or a right it cannot read is passed over; a frozen occurrence, and one
   the deleter may not write, is left as it is and named in `left` where the deleter can read it.
 - It looks at no more than 500 occurrences per delete (`UNLINK_MAX`), and at none after 7 s of the
-  call (`UNLINK_UNTIL_MS`; a hook call has 10 s); the rest are counted in `more`. On kernels where
-  references protect their target those keep the template from being deleted, and the kernel
+  call (`UNLINK_UNTIL_MS`; a hook call has 10 s); the rest are counted in `more`. Those
+  keep the template from being deleted, and the kernel
   refuses the order as a whole (`object.referenced`): everything the hook unlinked is rolled back
   with it, so deleting again gets no further. The way out for a template with more occurrences:
   unlink `series` at the occurrences first, in orders of their own (up to 100 unlinkings each,
