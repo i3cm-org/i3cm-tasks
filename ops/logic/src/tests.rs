@@ -505,8 +505,9 @@ fn upgrade_pending() -> String {
     .to_string()
 }
 
-/// Facets a clone leaves out: marked `@noClone` (the marker is `@noFreeze` as well).
-const NO_CLONE_TYPES: [&str; 3] = [OPEN, ESCALATION, TRAY];
+/// Facets a clone leaves out: marked `@noClone` (the marker is `@noFreeze` as well). Every facet
+/// that requires `tasks:Task` is among them, so a clone that leaves the task out leaves them too.
+const NO_CLONE_TYPES: [&str; 4] = [DEADLINE, OPEN, ESCALATION, TRAY];
 /// Attributes of `tasks:Task` a clone does not take over (`@noClone`).
 const NO_CLONE_ATTRS: [&str; 3] = ["doneAt", "advancedAt", "escalatedAt"];
 /// Ends of `tasks:Task` a clone does not take over (`@noClone`); `parent` is the clone's own.
@@ -863,11 +864,11 @@ impl Kernel {
     }
 
     /// The kernel's checks at the end of an order, as far as the module meets them: a facet needs its
-    /// host (`tasks:Open` needs `tasks:Task`), then the transaction hook `checkTasks` on the tasks the
+    /// host (`tasks:Deadline`, `tasks:Open` and `tasks:Escalation` need `tasks:Task`), then the transaction hook `checkTasks` on the tasks the
     /// order changed, in pages of 100, read only, as the module's carrier.
     fn end_of_order(&self) -> Result<(), String> {
         for (id, o) in self.objects.borrow().iter() {
-            for facet in [OPEN, ESCALATION] {
+            for facet in [DEADLINE, OPEN, ESCALATION] {
                 if part(o, facet).is_some() && part(o, TASK).is_none() {
                     return Err(json!({ "error_id": "integrity.violated", "status": 409, "params": { "violations": [{ "reason": "type.precondition", "id": id, "type": facet }] } }).to_string());
                 }
@@ -2416,7 +2417,8 @@ impl<'a> As<'a> {
     }
 
     /// One object of a clone and, below it, its parts (subtasks): the types the caller reads less the
-    /// facets marked `@noClone`, the values less the attributes marked so, the ends the source holds
+    /// facets marked `@noClone`, less `tasks:Task` (and the ends it holds) when the object carries a
+    /// type of another module (`@noClone` on a type that is no facet), the values less the attributes marked so, the ends the source holds
     /// less those marked so, and a link `clonedFrom` to the source. The clone needs `create` on
     /// every type taken over in the target room (without rooms: a creator). A part hangs at the
     /// clone of its whole and lies where it does. Not frozen.
@@ -2432,10 +2434,18 @@ impl<'a> As<'a> {
             return Err(json!({ "error_id": "clone.too_many_parts", "status": 409, "params": { "max": MAX_CLONE_PARTS } }).to_string());
         }
         let o = k.obj(src);
+        let foreign = o["parts"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .any(|p| !p["type"].as_str().unwrap().starts_with("tasks:"));
         let mut types = Map::new();
         for p in o["parts"].as_array().into_iter().flatten() {
             let t = p["type"].as_str().unwrap();
-            if NO_CLONE_TYPES.contains(&t) || (k.world && !k.can(self.who, "read", src, Some(t))) {
+            if NO_CLONE_TYPES.contains(&t)
+                || (foreign && t == TASK)
+                || (k.world && !k.can(self.who, "read", src, Some(t)))
+            {
                 continue;
             }
             let mut values = p["attributes"].as_object().cloned().unwrap_or_default();
@@ -2464,7 +2474,10 @@ impl<'a> As<'a> {
         let id = format!("new-{}", k.created.borrow());
         let mut refs = Map::new();
         for (end, targets) in o["references"].as_object().into_iter().flatten() {
-            if held_ends(TASK).contains(&end.as_str()) && !NO_CLONE_ENDS.contains(&end.as_str()) {
+            if !foreign
+                && held_ends(TASK).contains(&end.as_str())
+                && !NO_CLONE_ENDS.contains(&end.as_str())
+            {
                 refs.insert(end.clone(), targets.clone());
             }
         }
@@ -10736,7 +10749,8 @@ fn a_clone_of_an_occurrence_is_a_single_task_and_of_a_template_a_series_of_its_o
 }
 
 #[test]
-fn a_clone_keeps_the_deadline() {
+fn a_clone_leaves_the_deadline_out() {
+    // a weighted deadline belongs to one matter: the copy is a plain task with the same due date
     let k = world();
     k.add_task(
         "t",
@@ -10751,11 +10765,51 @@ fn a_clone_keeps_the_deadline() {
         .push(json!({ "type": DEADLINE, "attributes": { "direction": "against_us", "reminderAt": "2027-01-08T00:00:00Z" } }));
     k.order_as("worker", &clone_op("t")).unwrap();
     let c = clone_ids(&k)[0].clone();
-    let deadline = part(&k.obj(&c), DEADLINE).cloned().unwrap();
-    assert_eq!(deadline["direction"], "against_us");
-    assert_eq!(deadline["reminderAt"], "2027-01-08T00:00:00Z");
+    assert!(part(&k.obj(&c), DEADLINE).is_none());
     assert_eq!(k.attr(&c, "due"), "2027-01-15T00:00:00Z");
     assert_eq!(k.attr(&c, "status"), "open");
+    // the source keeps its deadline
+    assert_eq!(
+        part(&k.obj("t"), DEADLINE).unwrap()["direction"],
+        "against_us"
+    );
+}
+
+#[test]
+fn a_clone_of_another_modules_object_leaves_its_task_and_the_deadline_out() {
+    // the task is left out (`@noClone` on `tasks:Task`), and with it every facet that requires it;
+    // a deadline kept without its task would fail the order (`type.precondition`)
+    let mut k = world();
+    k.profiles.insert(
+        "records",
+        vec![(vec!["read", "write", "create"], vec!["records:Record"])],
+    );
+    k.assign("worker", "records", ROOT);
+    k.add_task(
+        "r",
+        ROOM_TASKS,
+        json!({ "subject": "Answer the claim", "status": "open", "due": "2027-01-15T00:00:00Z" }),
+        json!({ "assignees": ["h"] }),
+    );
+    {
+        let mut objects = k.objects.borrow_mut();
+        let parts = objects.get_mut("r").unwrap()["parts"]
+            .as_array_mut()
+            .unwrap();
+        parts.push(json!({ "type": "records:Record", "attributes": { "title": "Claim" } }));
+        parts.push(json!({ "type": DEADLINE, "attributes": { "direction": "against_us" } }));
+    }
+    k.order_as("worker", &clone_op("r")).unwrap();
+    let c = clone_ids(&k)[0].clone();
+    let copy = k.obj(&c);
+    assert_eq!(part(&copy, "records:Record").unwrap()["title"], "Claim");
+    for t in [TASK, DEADLINE, OPEN, ESCALATION] {
+        assert!(part(&copy, t).is_none(), "{t}");
+    }
+    assert_eq!(k.refs(&c, "assignees"), json!([]));
+    // the source keeps its task and its deadline
+    assert!(part(&k.obj("r"), TASK).is_some());
+    assert!(part(&k.obj("r"), DEADLINE).is_some());
 }
 
 #[test]

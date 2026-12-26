@@ -125,6 +125,10 @@ carrying the facet `tasks:Deadline` in addition: its date is still the task's `d
 the direction (`against_us`: we must act in time; `for_us`: the other side must), an advance reminder
 date (`reminderAt`), what happens when it passes (`effect`) and its legal or contractual basis (`basis`).
 Deadlines appear in the deadline book and the calendar; a deadline is completed like any task.
+A copy (the kernel's `clone`) carries no deadline (since 0.8.0-alpha.6), whether a task or an object a
+task hangs at is copied: set the deadline again on the copy where it has one of its own, so the same
+deadline does not stand twice in the deadline book. Before, copying an object of another module whose
+task carried a deadline failed with `integrity.violated`.
 
 **Escalation.** Once an hour the module's account escalates every open task whose `escalatedAt` is
 empty and that is
