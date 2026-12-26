@@ -3,7 +3,7 @@
 Notable changes per version of the `tasks` module, newest first. i3cm is not stable before 1.0;
 read the entry of every version you skip.
 
-## 0.8.0-alpha.7 (unreleased) — references of tasks no longer block deleting people and objects
+## 0.8.0-alpha.7 (2026-12-26) — references of tasks no longer block deleting people and objects
 
 Needs kernel 0.13.0-beta.2 or later with the features `clone`, `blockers` and `weak-references`
 (`kernelFeatures: ["clone", "blockers", "weak-references"]`). On an older kernel the mark would be
