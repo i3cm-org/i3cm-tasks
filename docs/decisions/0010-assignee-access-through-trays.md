@@ -86,7 +86,7 @@ it in rooms derived from its data. The profiles `tasks:assignee` and `tasks:esca
   [0015](0015-closed-trees-freeze-and-templates-dissolve.md): open tasks that name the account or
   group in `assignees` or `escalateTo` hold it back where the kernel counts references; closed tasks
   only until they are frozen. The record of an escalation names its targets as text and holds nobody
-  back. From 0.8.0-alpha.6 `assignees` and `escalateTo` are weak references: no task holds an account
+  back. From 0.8.0-alpha.7 `assignees` and `escalateTo` are weak references: no task holds an account
   or group back; its delete ends the links.)*
 - **(f) Rights passed to subtasks.** All kinds of rights on a whole — read, write, delete, freeze,
   derive and history — pass to its parts. The planned limit is four levels; the kernel confirms it when

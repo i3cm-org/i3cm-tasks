@@ -240,6 +240,19 @@ test("a task's links to people and objects are weak; its own structure is not", 
   assert.equal((types.match(/@weak\b/g) ?? []).length, 4);
 });
 
+test("every type that requires tasks:Task carries @noClone, so it goes out with the task", () => {
+  // a clone of another module's object leaves the task out; a facet of the task kept without it
+  // would fail the clone (type.precondition)
+  const types = stripComments(readFileSync(root + "i3cm/types/tasks.ts", "utf8"));
+  const heads = [...types.matchAll(/((?:@\w+(?:\([^)]*\))?\s*)+)export class (\w+)/g)];
+  const facets = heads.filter(([, decorators]) => /@requires(All)?\([^)]*\bTask\b[^)]*\)/.test(decorators));
+  assert.ok(facets.length >= 3, "found the facets of a task");
+  for (const [, decorators, name] of facets) {
+    assert.match(decorators, /@noClone\b/, name);
+    assert.doesNotMatch(decorators, /@keepOnClone\b/, name);
+  }
+});
+
 test("a clone leaves out the run of a task, its series links, the marker, the escalation and trays", () => {
   const types = stripComments(readFileSync(root + "i3cm/types/tasks.ts", "utf8"));
   assert.match(types, /import \{[^}]*\bnoClone\b[^}]*\} from "@i3cm\/lib"/);
@@ -249,13 +262,12 @@ test("a clone leaves out the run of a task, its series links, the marker, the es
   for (const end of ["series", "current"]) {
     assert.match(types, new RegExp(`@noClone\\s+${end}\\?: Ref<Task,`), end);
   }
-  // the facets carry the type-level marker; deadlines come along with their task
-  for (const t of ["Open", "Escalation", "Tray"]) {
+  // the facets carry the type-level marker, deadlines too: a clone carries no deadline
+  for (const t of ["Deadline", "Open", "Escalation", "Tray"]) {
     assert.match(types, new RegExp(`@requires\\([A-Za-z]+\\)[^\\n]*@noClone\\s*export class ${t}\\b`), t);
   }
   // a task is left out when another module's object it hangs at is cloned
   assert.match(types, /@ns\("tasks"\)(\s*@(defaultView\(\{[\s\S]*?\}\)|iconWeight\(\d+\)))*\s*@noClone\s*export class Task\b/);
-  assert.doesNotMatch(types, /@noClone\s*export class Deadline\b/);
   // never on a part's link to its whole: a cloned subtask hangs at the clone of its whole
   assert.doesNotMatch(types, /@noClone[^;]*\bparent\?/);
   // nothing the module needs on a task to be created is left out

@@ -3,7 +3,7 @@
 Notable changes per version of the `tasks` module, newest first. i3cm is not stable before 1.0;
 read the entry of every version you skip.
 
-## 0.8.0-alpha.6 (unreleased) — references of tasks no longer block deleting people and objects
+## 0.8.0-alpha.7 (unreleased) — references of tasks no longer block deleting people and objects
 
 Needs kernel 0.13.0-beta.2 or later with the features `clone`, `blockers` and `weak-references`
 (`kernelFeatures: ["clone", "blockers", "weak-references"]`). On an older kernel the mark would be
@@ -34,6 +34,22 @@ ignored and the references would protect their targets again; such a kernel refu
   writing its roles, the delete guard); now the kernel delivers it. An account that only carries
   a login of that form, without the registration, counts as no carrier, as before.
 - Module code: no change to hooks, operations or rights. The WIT is the kernel's of 0.13.0.
+
+## 0.8.0-alpha.6 (2026-12-26) — a clone leaves a task's deadline out
+
+Needs kernel 0.13.0-beta.1 or later with the features `clone` and `blockers`, as 0.8.0-alpha.5.
+
+- Fix: cloning another module's object whose task carries a deadline failed with 409
+  `integrity.violated` (`type.precondition`, `tasks:Deadline requires tasks:Task`). The kernel
+  leaves `tasks:Task` out of such a clone (`@noClone` on the type) but kept the facet
+  `tasks:Deadline`, which had no mark. `tasks:Deadline` now carries `@noClone`, as `tasks:Open` and
+  `tasks:Escalation` do: every facet that requires `tasks:Task` goes out with it.
+- Changed: a clone carries no deadline, also the clone of a task itself (the kernel always leaves a
+  facet marked `@noClone` out). The copy keeps the due date and is a plain task; attach
+  `tasks:Deadline` to it again where it has a deadline of its own. A weighted deadline belongs to one
+  matter and must not stand twice in the deadline book. Before, a clone of a task took its deadline
+  over.
+- No change to hooks, operations or rights; the module code is unchanged apart from its version.
 
 ## 0.8.0-alpha.5 (2026-12-26) — tasks show up in the search
 

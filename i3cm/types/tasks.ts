@@ -19,7 +19,7 @@ import { Carrier, Person, Room } from "@i3cm/base";
  *
  * A clone of a task (the kernel's `clone`) is new work: the module opens it (`status` `open`) and
  * it takes over neither `doneAt`, `advancedAt` and `escalatedAt`, nor the links of a series, nor
- * an escalation. Its subtasks are cloned with it and opened too. A task attached to another
+ * an escalation, nor a deadline (`tasks:Deadline`). Its subtasks are cloned with it and opened too. A task attached to another
  * module's object is left out when that object is cloned (`@noClone` on the type).
  *
  * Search and mixed lists: the default view makes tasks count in the kernel's search; the subject
@@ -101,8 +101,14 @@ export class Task {
  * A weighted deadline: a facet that a task carries in addition to `tasks:Task`. The date is the
  * task's `due`; the deadline adds whether it runs against us or for us, a reminder date ahead
  * of it and what happens when it passes.
+ *
+ * A clone does not take it over (`@noClone`), neither the clone of a task nor that of an object a
+ * task hangs at: a weighted deadline belongs to one matter and must not stand twice in the
+ * deadline book. Set it again on the copy where the copy has a deadline of its own. Every facet
+ * that requires `tasks:Task` carries the mark, since a clone that leaves the task out must leave
+ * its facets out too.
  */
-@ns("tasks") @requires(Task)
+@ns("tasks") @requires(Task) @noClone
 export class Deadline {
   @indexed direction!: Enum<"against_us" | "for_us">;
   /** Advance reminder date (pre-deadline). */

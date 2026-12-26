@@ -1,6 +1,6 @@
 # i3cm-tasks
 
-**Version 0.8.0-alpha.6 needs kernel 0.13.0-beta.2 or later, with the features `clone`, `blockers` and `weak-references`.** As since 0.6.0, assigning a task or naming
+**Version 0.8.0-alpha.7 needs kernel 0.13.0-beta.2 or later, with the features `clone`, `blockers` and `weak-references`.** As since 0.6.0, assigning a task or naming
 an escalation target gives nobody access to it yet: people who work on their tasks only through
 `tasks:assignee` or `tasks:escalation` have no access through these profiles until trays come; see
 [Version 0.6.0](#version-060-what-it-does-not-do-yet) and the [CHANGELOG](CHANGELOG.md). Tasks
@@ -10,7 +10,8 @@ an open task keeps its object from being frozen ([Frozen tasks](#frozen-tasks)).
 a cloned task starts open, without the run of its source
 ([Cloning](docs/developer/types.md#taskstask)). From 0.8.0-alpha.5 tasks are found by subject,
 description and whom they wait for in the kernel's search, with an icon by status
-([Search](docs/developer/types.md#taskstask)). From 0.8.0-alpha.6 a task no longer keeps its
+([Search](docs/developer/types.md#taskstask)). From 0.8.0-alpha.6 a clone carries no deadline;
+set it again on the copy. From 0.8.0-alpha.7 a task no longer keeps its
 assignees, escalation targets, editor or the objects it concerns from being deleted: the delete
 ends the link ([Reference ends](docs/developer/types.md#reference-ends)).
 

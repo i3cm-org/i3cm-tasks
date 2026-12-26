@@ -218,6 +218,10 @@ the carrier:
   targets (`assignees`, `escalateTo`) starts without them. This is intended: the clone is the new
   work of whoever cloned it, and it cannot copy whom its caller cannot see. The step adds nothing
   back; add them in the same order or later, with the right to read them.
+  A clone carries no deadline (since 0.8.0-alpha.6; `tasks:Deadline` is `@noClone`): the step
+  attaches none, and the clone of a task with a deadline is a plain task. Attach the deadline to
+  the copy in the same order or later where the copy has one of its own; a weighted deadline
+  belongs to one matter and must not stand twice in the deadline book.
 
 **Where the carrier cannot read the object** (a room of another module that `tasks:system` holds
 no profile in, a hidden object) the marker is not kept: it stays as it is, the answer says
@@ -267,7 +271,7 @@ An order that only attached or detached types other than `tasks:Task` (the marke
 module's type) is held to the marker only. Answer `{"ok": true, "checked", "page"}`. A deleted
 object is skipped, and so is one the carrier cannot read (see above).
 
-**Links the kernel ends** (since 0.8.0-alpha.6). Deleting an assignee, an escalation target, the
+**Links the kernel ends** (since 0.8.0-alpha.7). Deleting an assignee, an escalation target, the
 editor or an object a task concerns ends that link of the task (the ends are `@weak`, see
 [types](types.md#reference-ends)); the task gets a version (of kind `reference` in its history),
 and no link or unlink hook runs. `checkTasks` does not see the task either: it gets only what the

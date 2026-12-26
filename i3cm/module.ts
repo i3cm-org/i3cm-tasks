@@ -1,7 +1,7 @@
 import type { ProfileDef, OperationDef, HookDef, ScheduleDef, CarrierDef, FilterDef } from "@i3cm/lib";
 
 /** Mandatory module: delivered with the base and active in every tenant from its creation. */
-export const module = { name: "tasks", requires: ["base"], mandatory: true, version: "0.8.0-alpha.6", minKernel: "0.13.0-beta.2",
+export const module = { name: "tasks", requires: ["base"], mandatory: true, version: "0.8.0-alpha.7", minKernel: "0.13.0-beta.2",
   kernelFeatures: ["clone", "blockers", "weak-references"] };
 /** `tasks`: the module's room for tasks. `tasks-trays`: reserved for the rooms the module will keep
  *  per assignee and escalation target; this version places nothing there. */

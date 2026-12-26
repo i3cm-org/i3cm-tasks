@@ -125,6 +125,10 @@ carrying the facet `tasks:Deadline` in addition: its date is still the task's `d
 the direction (`against_us`: we must act in time; `for_us`: the other side must), an advance reminder
 date (`reminderAt`), what happens when it passes (`effect`) and its legal or contractual basis (`basis`).
 Deadlines appear in the deadline book and the calendar; a deadline is completed like any task.
+A copy (the kernel's `clone`) carries no deadline (since 0.8.0-alpha.6), whether a task or an object a
+task hangs at is copied: set the deadline again on the copy where it has one of its own, so the same
+deadline does not stand twice in the deadline book. Before, copying an object of another module whose
+task carried a deadline failed with `integrity.violated`.
 
 **Escalation.** Once an hour the module's account escalates every open task whose `escalatedAt` is
 empty and that is
@@ -255,7 +259,7 @@ date. The supported rules are listed under [supported rules](../developer/operat
   been closed for 30 days, the module freezes them together, once a day: they can no longer be
   reopened or changed; open a new task instead. A project with one open or recently closed
   subtask waits as a whole; the template of a running series waits until the series ends.
-- **Tasks never keep people or objects from being deleted** (since 0.8.0-alpha.6, kernel
+- **Tasks never keep people or objects from being deleted** (since 0.8.0-alpha.7, kernel
   0.13.0-beta.2). Deleting a person, an account, a group, or a document, mail or customer a task is
   about is no longer refused because a task names it as assignee, escalation target, editor or in
   "Concerns": the delete takes it out of those tasks, which get a new version. You need no right on
