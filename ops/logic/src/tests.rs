@@ -7092,6 +7092,17 @@ fn waiting_for_written_while_the_task_does_not_wait_is_refused_not_dropped() {
     // clearing it is always fine
     update("o", json!({ "status": "open", "waitingFor": null })).unwrap();
     assert!(k.attr("o", "waitingFor").is_null());
+    // an empty or blank text counts as no value, as null does
+    for blank in ["", "   "] {
+        update("o", json!({ "status": "open", "waitingFor": blank })).unwrap();
+        update("o", json!({ "waitingFor": blank })).unwrap();
+        assert!(
+            k.attr("o", "waitingFor")
+                .as_str()
+                .is_none_or(|s| s.trim().is_empty()),
+            "{blank:?}"
+        );
+    }
 }
 
 #[test]
@@ -9763,6 +9774,16 @@ fn occurrences_the_deleter_cannot_read_or_write_keep_the_template_from_being_del
                 .iter()
                 .any(|(who, ops)| *who == SYSTEM && ops.to_string().contains("\"unlink\""))
         );
+        // the hook names the occurrence it left only to a deleter who can read it
+        let r = k
+            .hook(
+                "worker",
+                "onTaskDelete",
+                &json!({ "phase": "after", "on": "delete", "type": TASK, "id": "s", "op": { "op": "delete", "id": "s" } }),
+            )
+            .unwrap();
+        let left = if hidden { json!([]) } else { json!(["o001"]) };
+        assert_eq!(r["left"], left, "hidden: {hidden}");
         // the way out: unlink `series` at that occurrence first, as someone who may write it
         k.unwritable.clear();
         k.hidden.clear();
@@ -9774,6 +9795,32 @@ fn occurrences_the_deleter_cannot_read_or_write_keep_the_template_from_being_del
         assert!(!k.objects.borrow().contains_key("s"));
         assert!(k.occurrences("s").is_empty());
     }
+}
+
+#[test]
+fn a_template_with_more_occurrences_than_one_delete_unlinks_is_refused_as_a_whole() {
+    let n = UNLINK_MAX + 5;
+    let k = big_series(n);
+    let e = err(k.order_as("worker", &json!([{ "op": "delete", "id": "s" }])));
+    assert_eq!(e["error_id"], "object.referenced");
+    // the whole order is rolled back: the template and every link stay, and deleting again gets
+    // no further
+    assert!(k.objects.borrow().contains_key("s"));
+    assert_eq!(k.occurrences("s").len(), n);
+    assert_eq!(
+        err_id(k.order_as("worker", &json!([{ "op": "delete", "id": "s" }]))),
+        "object.referenced"
+    );
+    assert_eq!(k.occurrences("s").len(), n);
+    // the way out: unlink `series` at some occurrences first, in an order of their own
+    let ops: Vec<Value> = (UNLINK_MAX..n)
+        .map(|i| json!({ "op": "unlink", "id": format!("o{i:03}"), "end": "series" }))
+        .collect();
+    k.order_as("worker", &json!(ops)).unwrap();
+    k.order_as("worker", &json!([{ "op": "delete", "id": "s" }]))
+        .unwrap();
+    assert!(!k.objects.borrow().contains_key("s"));
+    assert!(k.occurrences("s").is_empty());
 }
 
 #[test]
@@ -10298,6 +10345,50 @@ fn a_type_the_deleter_cannot_see_is_named_as_hidden_not_as_another_modules() {
     );
 }
 
+#[test]
+fn a_kernel_type_the_modules_account_cannot_read_does_not_hide_anything_from_a_full_deleter() {
+    // a task of the module's own at a `base:Company` the module's account may not read
+    let company = |transition: bool| {
+        let mut k = mail_world();
+        k.transition_delete = transition;
+        k.profiles.insert(
+            "companyadmin",
+            vec![(vec!["read", "write", "delete"], vec!["base:Company"])],
+        );
+        k.profiles
+            .insert("companyread", vec![(vec!["read"], vec!["base:Company"])]);
+        k.objects.borrow_mut().get_mut("own").unwrap()["parts"]
+            .as_array_mut()
+            .unwrap()
+            .push(json!({ "type": "base:Company", "attributes": {} }));
+        assert!(k.who(SYSTEM).get("own").is_ok());
+        assert!(!k.who(SYSTEM).may("own", "write").unwrap());
+        k
+    };
+    for transition in [false, true] {
+        // who sees and may write and delete everything on it deletes it
+        let k = company(transition);
+        k.assign("worker", "companyadmin", ROOT);
+        assert!(k.who("worker").may("own", "write").unwrap());
+        delete_as(&k, "worker", "own").unwrap();
+        assert!(
+            !k.objects.borrow().contains_key("own"),
+            "transition: {transition}"
+        );
+        // who sees the company but may not write it is not told of a hidden type: the kernel's
+        // rights answer
+        let k = company(transition);
+        k.assign("worker", "companyread", ROOT);
+        if let Err(e) = delete_as(&k, "worker", "own") {
+            assert_ne!(
+                err_id(Err(e)),
+                "tasks.delete_reserved",
+                "transition: {transition}"
+            );
+        }
+    }
+}
+
 // ---------- free queries follow no reference end ----------
 
 #[test]
@@ -10692,6 +10783,18 @@ fn a_clone_takes_the_role_over_without_its_writer_being_the_modules_carrier() {
             json!({ "subject": "s", "status": "waiting", "role": "dms:stockResponsible" }),
             json!({}),
         ),
+        attached(
+            "source",
+            "dms:Channel",
+            json!({ "subject": "s", "status": "waiting", "role": "dms:stockResponsible" }),
+            json!({}),
+        ),
+        attached(
+            "other",
+            "dms:Channel",
+            json!({ "subject": "s", "status": "waiting", "role": "dms:otherResponsible" }),
+            json!({}),
+        ),
         carrier("dms-carrier", "dms"),
     ]);
     let values = json!({ "subject": "s", "status": "waiting", "role": "dms:stockResponsible" });
@@ -10705,6 +10808,22 @@ fn a_clone_takes_the_role_over_without_its_writer_being_the_modules_carrier() {
     assert!(step(&k, "caller", &cloned).is_ok());
     assert_eq!(k.attr("chan", "status"), "open");
     assert_eq!(k.attr("chan", "role"), "dms:stockResponsible");
+    // a source the caller cannot read is read as the module's account
+    let mut k = k;
+    k.hidden.insert("caller", ["source".to_string()].into());
+    assert!(step(&k, "caller", &cloned).is_ok());
+    k.hidden.clear();
+    // a clone whose role is not its source's, or whose source nobody here reads, is checked as any
+    // other write of the role
+    for src in ["other", "missing"] {
+        let mut c = created.clone();
+        c["clonedFrom"] = json!(src);
+        assert_eq!(
+            err_id(step(&k, "caller", &c)),
+            "tasks.role_reserved",
+            "{src}"
+        );
+    }
     // the role's module must still be on the clone (a type the caller could not read is left out)
     k.objects.borrow_mut().get_mut("chan").unwrap()["parts"]
         .as_array_mut()

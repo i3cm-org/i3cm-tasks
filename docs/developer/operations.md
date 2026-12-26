@@ -206,8 +206,10 @@ the carrier:
   `clonedFrom` (the object's own source). The step then sets a status other than `open` to
   `open` (in the identity of the step, or as the module's account where the identity may create
   but not write the task), clears `waitingFor` with it, and attaches the marker. The role a clone
-  takes over from its source is not held to who writes it (`tasks.role_reserved`): the clone
-  chooses no role. It is still held to the role's module being on the clone (`tasks.role_invalid`
+  takes over from its source unchanged is not held to who writes it (`tasks.role_reserved`): the
+  clone chooses no role. The step reads the source (`clonedFrom`) for it, as the module's account
+  where the caller cannot read it; a clone whose role differs from its source's, or whose source
+  neither reads, is checked as any other write of the role. It is still held to the role's module being on the clone (`tasks.role_invalid`
   when the caller could not read that module's type, so the clone left it out).
 
 **Where the carrier cannot read the object** (a room of another module that `tasks:system` holds
@@ -291,7 +293,10 @@ rights), so a frozen object is judged like any other.
   `cancelled`) is refused with `tasks.open_task_hidden` (422, `params`: `id`, nothing of the task)
   when the deleter cannot see `tasks:Task` on it, for instance a module's account deleting its
   own object or a person without a right on tasks. This comes first, before every other check.
-  Whoever sees the task deletes it knowingly; a closed task goes with its object.
+  Whoever sees the task deletes it knowingly; a closed task goes with its object. The check asks
+  the module's account whether the task is open, so it cannot apply where the module's account
+  cannot read the object (an object hidden from it, one in a personal room): there the delete is
+  left to the kernel's rights.
 - An object that carries another module's type (outside `tasks` and the kernel's `base`), as the
   deleter or the module's account sees it, is deleted only by an identity that may delete one of
   those types (`may(id, "delete@<type>")`) or by the carrier of a module whose type the object
@@ -311,7 +316,10 @@ rights), so a frozen object is judged like any other.
   - the deleter holds `delete` on every type it sees (`may(id, "delete@<type>")`) but not on the
     object as a whole; or
   - the object is not frozen, and the deleter, or the module's account, may write every type it
-    sees but not the object as a whole (`write` asks every type the object carries).
+    sees but not the object as a whole (`write` asks every type the object carries). Who may write
+  the object as a whole has nothing hidden from it, and the module's account counts only where
+  the deleter sees no type the account cannot see (a kernel type such as `base:Company` the
+  account may not read explains the account's `false`).
 
   Such a delete gets `tasks.delete_reserved` with `hidden: true` (another module's type or the
   kernel's, such as `base:Person` without the right to read it). A block on the object makes the
@@ -319,7 +327,10 @@ rights), so a frozen object is judged like any other.
 - **Left to the kernel:** a frozen object whose other module's type neither the deleter nor the
   module's account can see. On a frozen object `write` says nothing, and under the transition rule
   `delete` does not tell a hidden type either; such an object is protected only by the kernel's
-  rule and by that module's own `delete` hook.
+  rule and by that module's own `delete` hook. Of the same kind: an object to which the types of
+  several other modules were attached after its creation passes the guard for an identity that
+  may delete one of them (`delete@<type>`), though not the others; those are left to the kernel's
+  rule and to those modules' own `delete` hooks.
 - A part of a frozen whole deleted on its own is left to the kernel, which refuses it
   (`object.frozen`).
 - Detaching `tasks:Task` (which runs the type's `delete` hooks too) is not checked here but by
@@ -357,10 +368,15 @@ A frozen occurrence keeps its reference, which holds nothing back.
 
 - The hook never stands in the way of the delete (the kernel itself still may, see above): an end,
   an answer, an occurrence or a right it cannot read is passed over; a frozen occurrence, and one
-  the deleter may not write, is left as it is and named in `left`.
-- It looks at no more than 500 occurrences per delete (`UNLINK_MAX`), and at none after 4 s of the
-  call; the rest are counted in `more`. On kernels where references protect their target those
-  keep the template from being deleted; delete it again, and each delete gets further.
+  the deleter may not write, is left as it is and named in `left` where the deleter can read it.
+- It looks at no more than 500 occurrences per delete (`UNLINK_MAX`), and at none after 7 s of the
+  call (`UNLINK_UNTIL_MS`; a hook call has 10 s); the rest are counted in `more`. On kernels where
+  references protect their target those keep the template from being deleted, and the kernel
+  refuses the order as a whole (`object.referenced`): everything the hook unlinked is rolled back
+  with it, so deleting again gets no further. The way out for a template with more occurrences:
+  unlink `series` at the occurrences first, in orders of their own (up to 100 unlinkings each,
+  `[{"op": "unlink", "id": <occurrence>, "end": "series"}, …]`), until no more than 500 are left,
+  or end the series' rule first (empty `recurrence`), then delete the template.
 - It sends only unlinkings the kernel's own checks clear (the link is there, the occurrence is not
   frozen, the deleter may write it). One refused all the same, for instance where someone else
   holds a lock on an occurrence, fails the order, as any refused order of a hook does (409
@@ -756,7 +772,9 @@ of such a task. The hook removes these links:
   The tasks at the other end stay as they are (an occurrence loses its `series`). A section that
   runs twice finds nothing left;
 - an unlinking the kernel refuses (such as `lock.held` for a locked task) is named in `failed`
-  and holds back neither the other tasks nor the upgrade; the task keeps its links;
+  and holds back neither the other tasks nor the upgrade; the task keeps its links for good: the
+  hook does not run again for this version (a later `upgrade` from 0.7.0-alpha.11 or later ends at
+  once), so unlink the ends named above at such a task by hand once the cause is gone;
 - the first refusal of the transactions as such (`module.upgrade_pending`), or a transaction that
   does not open, switches the hook to the order of the section for that task and the rest of the
   run (`mode: "order"`, handed on as `state.direct`); so does a task the order of the sync already
@@ -813,8 +831,8 @@ module answers again instead of after some hourly runs.
 - Each further call converts for the time of one call (the window of the hourly run: orders until
   half of what is left until 9 s, the ends of the sections in the other half) and answers `more`
   while tasks of the old form are left and the call converted some.
-- It leaves the rest to the hourly run, named in `deferred`, after 12 calls or 2 minutes from the
-  first (`budget`), when a call converts nothing (`no_progress`: only tasks the account may not
+- It leaves the rest to the hourly run, named in `deferred`, after 12 calls or 2 minutes from its
+  own first call (`budget`; the hooks before it are not counted), when a call converts nothing (`no_progress`: only tasks the account may not
   write or that the kernel refused are left), when no transaction opens or a query is refused (the
   error id), and on a kernel that refuses the module's transactions while its lifecycle hooks run
   (`module.upgrade_pending`; the refused section wrote nothing, `migration.refused` is `true`). The
@@ -840,7 +858,7 @@ with `more: true` and `state: {since}` while it goes on and `deferred` when it l
 | `tasks.role_not_allowed` | 422 | a task with a `role` has a rule, a parent, subtasks or a link of a series, or a subtask is hung under it (`params`: `id`, `with`; `parent` in the second case) |
 | `tasks.part_reserved` | 422 | `tasks:Task` attached to or detached from an object carrying another module's type by someone who may neither write the whole object nor runs as the carrier of one of those modules (`params`: `id`, `modules`); also `tasks:Task` detached from a task with a role of another module by anyone but that module's carrier (checked before the detach) |
 | `tasks.module_account_only` | 422 | `escalate` or `freezeClosed` run by any identity but the module's account `tasks:system` |
-| `tasks.waiting_for_needs_waiting` | 422 | `waitingFor` written with a new value while the task's resulting status is not `waiting` (`params`: `id`, `status`); write `status: "waiting"` in the same step |
+| `tasks.waiting_for_needs_waiting` | 422 | `waitingFor` written with a new value while the task's resulting status is not `waiting` (`params`: `id`, `status`); write `status: "waiting"` in the same step. An empty or blank text counts as no value, as `null` does |
 | `tasks.open_task_hidden` | 422 | an object with an open task deleted by an identity that cannot see `tasks:Task` on it (`params`: `id`); close or detach the task first, or let someone who sees it delete the object |
 | `tasks.delete_reserved` | 422 | an object that carries types of other modules deleted by an identity that may delete none of those types and is no carrier of those modules, whatever its right to delete the object as a whole; or an object that carries a type the identity or the module's account cannot see (`params`: `id`, `modules` the caller sees; `hidden: true` where the caller sees none of them, so a type it cannot see holds the delete back) |
 | `tasks.part_not_allowed` | 422 | the task part of another module's object was hung under a task (`params`: `id`, `type`, `parent`) |

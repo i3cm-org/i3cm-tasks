@@ -221,9 +221,9 @@ test("the upgrade converts escalatedAt of earlier versions last, after the other
   }
 });
 
-test("the module needs kernel 0.13.0-beta.1 and its feature clone", () => {
+test("the module needs kernel 0.13.0-beta.1 and its features clone and blockers", () => {
   assert.match(stripComments(moduleTs), /minKernel:\s*"0\.13\.0-beta\.1"/);
-  assert.match(stripComments(moduleTs), /kernelFeatures:\s*\["clone"\]/);
+  assert.match(stripComments(moduleTs), /kernelFeatures:\s*\["clone",\s*"blockers"\]/);
 });
 
 test("a clone leaves out the run of a task, its series links, the marker, the escalation and trays", () => {

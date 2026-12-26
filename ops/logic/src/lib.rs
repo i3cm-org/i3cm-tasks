@@ -907,13 +907,14 @@ pub fn on_task_step(host: &dyn Host, params: &Value) -> Result<Value, String> {
     }
     let role = text(task, "role");
     // an update is checked before it, against the role it had (`check_role_before`); a clone
-    // takes the role over from its source, which that module's carrier set, and chooses none: it
-    // is held only to the role's module being on the clone
+    // that takes the role over from its source, which that module's carrier set, chooses none: it
+    // is held only to the role's module being on the clone. A clone with a role of its own is
+    // checked as any other write of the role.
     if writes(params, "role") && kind != "update" {
         if let Some(role) = role {
             check_role_module(&carried_view(host, id, &view), id, role, true)?;
         }
-        if !cloned {
+        if !(cloned && source_role(host, params).is_some_and(|r| r.as_deref() == role)) {
             check_role_writer(host, &view, id, None, role)?;
         }
     }
@@ -966,6 +967,20 @@ pub fn on_task_step(host: &dyn Host, params: &Value) -> Result<Value, String> {
 /// the object's own source.
 fn is_clone(params: &Value) -> bool {
     params["op"]["op"] == "create" && params["clonedFrom"].as_str().is_some_and(|s| !s.is_empty())
+}
+
+/// The role of a clone's source (`clonedFrom`), as the identity reads it or, where it cannot, as
+/// the module's account does: `Some(None)` for a source without a role, `None` where neither reads
+/// the source's task.
+fn source_role(host: &dyn Host, params: &Value) -> Option<Option<String>> {
+    let source = params["clonedFrom"].as_str()?;
+    let view = host
+        .get(source)
+        .ok()
+        .filter(|v| part(v, TASK).is_some())
+        .or_else(|| host.as_carrier("system").and_then(|c| c.get(source)).ok())?;
+    let task = part(&view, TASK)?;
+    Some(text(task, "role").map(String::from))
 }
 
 /// Whether the handle's identity is the module's own account `tasks:system`.
@@ -1039,11 +1054,12 @@ fn check_escalated_at_before(host: &dyn Host, params: &Value, id: &str) -> Resul
 /// it waits, so a value written while the resulting status is not `waiting` would be cleared at
 /// once. Instead of dropping it unseen, such a write is refused (`tasks.waiting_for_needs_waiting`);
 /// writing `status: "waiting"` in the same step passes. Writing the value the task has already
-/// (a whole task sent back while its status changes) passes too, and is cleared as before.
+/// (a whole task sent back while its status changes) passes too, and is cleared as before. An
+/// empty or blank text counts as no value, as `null` does.
 fn check_waiting_for_before(host: &dyn Host, params: &Value, id: &str) -> Result<(), String> {
     let Some(new) = written(params)
         .and_then(|w| w.get("waitingFor"))
-        .filter(|v| !v.is_null())
+        .filter(|v| !v.is_null() && !v.as_str().is_some_and(|s| s.trim().is_empty()))
     else {
         return Ok(());
     };
@@ -3037,9 +3053,9 @@ fn migrate_escalations(host: &dyn Host) -> Migration {
 /// Most sections the lifecycle hook `migrateEscalations` works in; what is left then follows in
 /// the hourly run. While the hook runs, the module answers nothing else in the tenant.
 pub const UPGRADE_MIGRATE_SECTIONS: u64 = 12;
-/// Seconds after its first call after which `migrateEscalations` begins no further section. Well
-/// inside the five minutes the kernel gives the whole run of lifecycle hooks, which the hooks
-/// before this one share.
+/// Seconds after its own first call after which `migrateEscalations` begins no further section
+/// (the hooks before it in the run are not counted), so that it keeps well inside the kernel's
+/// limits for a run of lifecycle hooks.
 pub const UPGRADE_MIGRATE_SECONDS: i64 = 120;
 
 /// Whether a task an earlier version escalated is left (`LEGACY_ESCALATED`), as the handle sees it.
@@ -3491,9 +3507,12 @@ fn foreign_types(view: &Value) -> Vec<&str> {
 /// - `may(id, "delete")` is `false` though the identity may delete every type it sees
 ///   (`hides_type_by` with `delete`; kernels that ask the right on every type, and on kernels with
 ///   the transition rule an object whose original types the identity may not delete);
-/// - where `may(id, "delete")` is `true` and the object is not frozen: the identity, or the
-///   module's account, may write every type it sees but not the object as a whole
-///   (`hides_type_by` with `write`, which asks every type the object carries on any kernel).
+/// - where `may(id, "delete")` is `true`, the object is not frozen and the identity may not write
+///   it as a whole: the identity, or the module's account, may write every type it sees but not
+///   the object as a whole (`hides_type_by` with `write`, which asks every type the object carries
+///   on any kernel). The module's account counts only where the identity sees no type the account
+///   cannot see: such a type (one of the kernel's, say, that the account may not read) explains
+///   the account's `false`.
 ///
 /// A frozen object answers `write` with `false` whatever the rights: there a type nobody here can
 /// see is left to the kernel. A block on the object makes the whole `false` too, so `true` can
@@ -3505,20 +3524,32 @@ fn hides_type_for_delete(host: &dyn Host, id: &str, view: &Value) -> bool {
     if is_frozen(view) {
         return false;
     }
+    // who may write the object as a whole has no type of it hidden from it
+    if host.may(id, "write").unwrap_or(false) {
+        return false;
+    }
     if hides_type_by(host, id, view, "write") {
         return true;
     }
     let Ok(carrier) = host.as_carrier("system") else {
         return false;
     };
-    carrier
-        .get(id)
-        .is_ok_and(|own| hides_type_by(carrier.as_ref(), id, &own, "write"))
+    let Ok(own) = carrier.get(id) else {
+        return false;
+    };
+    // a type the identity sees and the module's account does not explains the account's `false`
+    let theirs = visible_types(&own);
+    if visible_types(view).iter().any(|t| !theirs.contains(t)) {
+        return false;
+    }
+    hides_type_by(carrier.as_ref(), id, &own, "write")
 }
 
 /// Phase `before` of deleting an object that carries `tasks:Task`, on the state before the delete:
-/// the rights of a task alone never delete another module's object. Nothing here rests on `write`,
-/// which is `false` on a frozen object whatever the rights; a frozen object is deleted as any other.
+/// the rights of a task alone never delete another module's object. Who may delete is decided on
+/// `delete`; `write` only helps find a type the identity or the module's account cannot see
+/// (`hides_type_for_delete`), and is not asked on a frozen object, where it is `false` whatever the
+/// rights; a frozen object is deleted as any other.
 ///
 /// - An open task the identity cannot see is not deleted with its object (`check_open_task_seen`).
 /// - An object that carries a type of another module (not `tasks`, not `base`) as the identity or
@@ -3586,8 +3617,9 @@ fn check_delete_before(host: &dyn Host, params: &Value) -> Result<(), String> {
 const UNLINK_BATCH: usize = 100;
 /// Most occurrences `onTaskDelete` looks at per delete; the rest are counted in `more`.
 pub const UNLINK_MAX: usize = 500;
-/// Milliseconds into a call after which `onTaskDelete` looks at no further occurrence.
-pub const UNLINK_UNTIL_MS: u64 = 4_000;
+/// Milliseconds into a call after which `onTaskDelete` looks at no further occurrence, well inside
+/// the time a hook call has.
+pub const UNLINK_UNTIL_MS: u64 = 7_000;
 
 /// What the hook after deleting a template did with its occurrences.
 #[derive(Default)]
@@ -3734,7 +3766,7 @@ fn dissolve_by_blockers(host: &dyn Host, id: &str, out: &mut Dissolved) {
 ///
 /// The hook never stands in the way of the delete itself: an end, an answer, an occurrence or a
 /// right it cannot read is passed over, an occurrence frozen or one the deleter may not write is
-/// left (named in `left`), and at most `UNLINK_MAX` occurrences are looked at, none after
+/// left (named in `left`, as far as the deleter can read it), and at most `UNLINK_MAX` occurrences are looked at, none after
 /// `UNLINK_UNTIL_MS` (the rest counted in `more`). It sends only unlinkings the kernel's own checks
 /// clear (the link is there, the occurrence is not frozen, the deleter may write it); one refused
 /// all the same (a lock of another account) fails the order, as any refused order of a hook does,
@@ -3758,7 +3790,14 @@ pub fn on_task_delete(host: &dyn Host, params: &Value) -> Result<Value, String> 
     if done.more == 0 {
         dissolve_by_blockers(host, id, &mut done);
     }
-    let mut out = json!({ "changed": !done.unlinked.is_empty(), "unlinked": done.unlinked, "left": done.left });
+    // the module's account finds occurrences the deleter cannot read: they are not named to it
+    let left: Vec<String> = done
+        .left
+        .into_iter()
+        .filter(|o| host.get(o).is_ok())
+        .collect();
+    let mut out =
+        json!({ "changed": !done.unlinked.is_empty(), "unlinked": done.unlinked, "left": left });
     if done.more > 0 {
         out["more"] = json!(done.more);
     }

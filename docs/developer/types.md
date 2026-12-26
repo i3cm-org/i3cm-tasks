@@ -105,7 +105,7 @@ The views by due day (`due`, `upcoming`, `overdue`, `escalatedToMe`) and the dea
 | `followUpAt?` | `DateTime`, `@indexed` | When to follow up on a task that waits for someone else |
 | `plannedAt?` | `DateTime`, `@indexed` | Appointment for doing the task |
 | `doneAt?` | `DateTime`, `@noClone` | Set when the task is closed (`done` or `cancelled`), cleared when it is opened again. A task created closed gets none; a clone none either |
-| `waitingFor?` | `string` | Whom or what the task waits for while its status is `waiting`; cleared when the task waits no more. Writing a new value while the resulting status is not `waiting` is refused (`tasks.waiting_for_needs_waiting`): write `status: "waiting"` in the same step |
+| `waitingFor?` | `string` | Whom or what the task waits for while its status is `waiting`; cleared when the task waits no more. Writing a new value while the resulting status is not `waiting` is refused (`tasks.waiting_for_needs_waiting`): write `status: "waiting"` in the same step (an empty or blank text counts as `null`) |
 | `origin?` | `string` | Where the task came from (a mail, a meeting, a module) |
 | `role?` | `string`, `@indexed` | Responsible role of a task another module attaches to an object of its process: a profile name `<ns>:<name>` of that module (since 0.7.0-alpha.1; see [Tasks from other modules](#tasks-from-other-modules)) |
 | `recurrence?` | `Recurrence` | RFC 5545 rule of a series, only on its template; only the [supported subset](operations.md#supported-rules) is accepted |

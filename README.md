@@ -1,6 +1,6 @@
 # i3cm-tasks
 
-**Version 0.8.0-alpha.4 needs kernel 0.13.0-beta.1 or later, with the feature `clone`.** As since 0.6.0, assigning a task or naming
+**Version 0.8.0-alpha.4 needs kernel 0.13.0-beta.1 or later, with the features `clone` and `blockers`.** As since 0.6.0, assigning a task or naming
 an escalation target gives nobody access to it yet: people who work on their tasks only through
 `tasks:assignee` or `tasks:escalation` have no access through these profiles until trays come; see
 [Version 0.6.0](#version-060-what-it-does-not-do-yet) and the [CHANGELOG](CHANGELOG.md). Tasks
@@ -9,8 +9,6 @@ that other modules attach to their objects, with a responsible role, came with 0
 an open task keeps its object from being frozen ([Frozen tasks](#frozen-tasks)). From 0.8.0-alpha.4
 a cloned task starts open, without the run of its source
 ([Cloning](docs/developer/types.md#taskstask)).
-
-Due to limitations in my Claude plan, work on the next milestone is paused: this repo contains the current implementation plus the spec and decisions for the next milestone; its implementation will be delivered soon.
 
 **i3cm brings agentic work to systems of record.** AI agents are fast, flexible and productive. Business software has to be traceable, true to its data and reliable. i3cm joins the two. Every change is a transaction and creates a new version, nothing is overwritten, and every state can be traced and restored. That makes it safe to let agents work directly on the data a business depends on. The same base scales from one person's knowledge store to replacing an ERP.
 
