@@ -269,10 +269,12 @@ object is skipped, and so is one the carrier cannot read (see above).
 
 **Links the kernel ends** (since 0.8.0-alpha.6). Deleting an assignee, an escalation target, the
 editor or an object a task concerns ends that link of the task (the ends are `@weak`, see
-[types](types.md#reference-ends)); the task gets a version, and no link or unlink hook runs. The
-module has no hook on these ends and needs none: nothing it keeps depends on them. Where such an
-order reaches `checkTasks` with the task, the rules above hold on the task as before; losing the
-last assignee is never refused (`tasks.no_responsible` asks only an attach). The task stays open
+[types](types.md#reference-ends)); the task gets a version (of kind `reference` in its history),
+and no link or unlink hook runs. `checkTasks` does not see the task either: it gets only what the
+operations of the order change themselves, and the ended link is not one of them. The deleter
+finds it in `_written.unlinked` where they may read the task. The module has no hook on these ends
+and needs none: nothing it keeps depends on them. Losing the last assignee is therefore never
+refused (`tasks.no_responsible` asks only an attach). The task stays open
 and unassigned; the record `tasks:Escalation` keeps the IDs it named.
 
 ## Series
