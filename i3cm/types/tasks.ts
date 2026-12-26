@@ -1,4 +1,4 @@
-import { ns, requires, indexed, partOf, ordered, noFreeze, movesWithHost, Ref, Text, DateTime, LocalDate, Enum, Recurrence, AnyObject } from "@i3cm/lib";
+import { ns, requires, indexed, partOf, ordered, noFreeze, noClone, movesWithHost, Ref, Text, DateTime, LocalDate, Enum, Recurrence, AnyObject } from "@i3cm/lib";
 import { Carrier, Person, Room } from "@i3cm/base";
 
 /**
@@ -16,8 +16,14 @@ import { Carrier, Person, Room } from "@i3cm/base";
  * setting `status` to `done` or `cancelled` on an existing task) sets `doneAt`; the next
  * occurrence of a series follows in both cases (see `recurrence`). A task created closed gets no
  * `doneAt`.
+ *
+ * A clone of a task (the kernel's `clone`) is new work: the module opens it (`status` `open`) and
+ * it takes over neither `doneAt`, `advancedAt` and `escalatedAt`, nor the links of a series, nor
+ * an escalation. Its subtasks are cloned with it and opened too. A task attached to another
+ * module's object is left out when that object is cloned (`@noClone` on the type).
  */
 @ns("tasks")
+@noClone
 export class Task {
   @indexed subject!: string;
   description?: Text<"MD" | "HTML">;
@@ -31,8 +37,9 @@ export class Task {
   @indexed deferredTo?: DateTime;
   @indexed followUpAt?: DateTime;
   @indexed plannedAt?: DateTime;
-  /** Set when the task is closed (`done` or `cancelled`), cleared when it is opened again. */
-  doneAt?: DateTime;
+  /** Set when the task is closed (`done` or `cancelled`), cleared when it is opened again. Not
+   *  taken over by a clone, which starts open. */
+  @noClone doneAt?: DateTime;
   /** Whom or what the task waits for while its status is `waiting`. */
   waitingFor?: string;
   /** Where the task came from, e.g. a mail, a meeting or a module. */
@@ -53,19 +60,20 @@ export class Task {
   assignees!: Ref<Carrier, "assignedTasks">[];
   editor?: Ref<Person, "taskEdits">;
   @partOf @ordered parent?: Ref<Task, "subtasks">;
-  /** On an occurrence: the template of its series. */
-  series?: Ref<Task, "occurrences">;
-  /** On a template: its latest occurrence (empty while the template is the only one). */
-  current?: Ref<Task, "currentOf">;
+  /** On an occurrence: the template of its series. A clone of an occurrence is a single task. */
+  @noClone series?: Ref<Task, "occurrences">;
+  /** On a template: its latest occurrence (empty while the template is the only one). A clone of a
+   *  template starts a series of its own. */
+  @noClone current?: Ref<Task, "currentOf">;
   /** When the next occurrence was created after this one, or the series ended with it. */
-  @indexed advancedAt?: DateTime;
+  @indexed @noClone advancedAt?: DateTime;
   concerns!: Ref<AnyObject, "relatedTasks">[];
   /**
    * When an earlier version escalated the task. This version records an escalation as
    * `tasks:Escalation` and writes this attribute no more: the schedule turns the value of a task
    * into the facet and clears it; a frozen task keeps it for good. Either form counts as escalated.
    */
-  @indexed escalatedAt?: DateTime;
+  @indexed @noClone escalatedAt?: DateTime;
   /** Who is added to the assignees when the task is escalated. */
   escalateTo!: Ref<Carrier, "escalationTasks">[];
 }
@@ -91,9 +99,10 @@ export class Deadline {
  * `in_progress`, `waiting`) or carries a `role`, and detaches it when the task is closed or
  * `tasks:Task` is detached. While it hangs at an object, or at one of its parts, the kernel does not
  * freeze the object (409 `object.no_freeze`); a closed task of one's own carries no marker and can be
- * frozen. Written only by the module's account; it moves with the task.
+ * frozen. Written only by the module's account; it moves with the task. A clone does not take it
+ * over: the module attaches it to the clone, which is open.
  */
-@ns("tasks") @requires(Task) @noFreeze @movesWithHost
+@ns("tasks") @requires(Task) @noFreeze @movesWithHost @noClone
 export class Open {}
 
 /**
@@ -101,9 +110,9 @@ export class Open {}
  * attaches it when it escalates the task and adds the targets to the assignees; detaching it arms
  * the escalation again, and it goes with `tasks:Task`. `escalationTargets` names the escalation targets by
  * their IDs as text, not as references, so a record of an escalation never holds a person or a
- * group back from being deleted.
+ * group back from being deleted. A clone does not take it over: the copy is not escalated.
  */
-@ns("tasks") @requires(Task) @movesWithHost
+@ns("tasks") @requires(Task) @movesWithHost @noClone
 export class Escalation {
   /** When the task was escalated. */
   @indexed escalationAt!: DateTime;
@@ -116,9 +125,9 @@ export class Escalation {
 /**
  * The trays of a rights holder (an account or a group): two rooms the module keeps for it.
  * Tasks assigned to the holder are placed in `taskRoom`, tasks that would be escalated to it in
- * `watchRoom`. Written only by the module's account.
+ * `watchRoom`. Written only by the module's account; never taken over by a clone.
  */
-@ns("tasks") @requires(Carrier)
+@ns("tasks") @requires(Carrier) @noClone
 export class Tray {
   /** When the module set the trays up. */
   @indexed traySince!: DateTime;

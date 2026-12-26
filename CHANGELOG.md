@@ -3,6 +3,101 @@
 Notable changes per version of the `tasks` module, newest first. i3cm is not stable before 1.0;
 read the entry of every version you skip.
 
+## 0.8.0-alpha.4 (2026-12-26) — a cloned task starts open, the upgrade converts old escalations in transactions where the kernel allows it
+
+Needs kernel 0.13.0-beta.1 or later with the features `clone` and `blockers`
+(`kernelFeatures: ["clone", "blockers"]`): the kernel's `clone` operation and the markers
+`@noClone`, and references that protect their target, with `blockers` in module code.
+
+- A clone of a task (`{"op": "clone", "id", "ref", "room"}`, with its subtasks at every level) is
+  new work. The kernel runs the create hooks for each object of the clone with `clonedFrom`;
+  `onTaskStep` then sets a status other than `open` back to `open` (which clears `waitingFor`)
+  and attaches the marker `tasks:Open`. No new hook, operation or right.
+- `@noClone` on the attributes `doneAt`, `advancedAt` and `escalatedAt` and on the ends `series`
+  and `current` of `tasks:Task`: a clone of an occurrence is a single task, a clone of a template
+  starts a series of its own (its rule comes along, its occurrences and its current one do not).
+- `@noClone` on the facets `tasks:Escalation` (a copy is not escalated), `tasks:Open` (left out by
+  the kernel anyway as `@noFreeze`; the module attaches it to the open clone) and `tasks:Tray`.
+  `tasks:Deadline` comes along with its task.
+- A clone takes the `role` of its source over without being held to who writes it
+  (`tasks.role_reserved`), as long as the role is its source's (read as the module's account
+  where the caller cannot read the source); a clone with another role is checked as any write of
+  the role. It is still refused with `tasks.role_invalid` when the role's module
+  did not come along (a type the caller cannot read).
+- `@noClone` on `tasks:Task`: a task attached to another module's object is left out when that
+  object is cloned (the kernel drops the type when the object carries a type of another module
+  without `@noClone`). A task on its own, and a task tree, clones as described above.
+
+The faster upgrade below needs a kernel that runs the module's own hooks in requests of
+transactions the module opens in its lifecycle hooks; on a kernel that refuses them the upgrade
+works as in 0.8.0-alpha.3.
+
+- New lifecycle hook `migrateEscalations` (`activate`, `upgrade`, as `tasks:system`, after
+  `unlinkRoleSeries` and `markOpenTasks`): converts tasks escalated by a version before
+  0.8.0-alpha.2 (`escalatedAt`) into `tasks:Escalation` during the upgrade, as the hourly
+  `escalate` does: in transactions of up to 300 tasks, each converted completely or not at all,
+  within the kernel's sections of a lifecycle hook. Its first call writes nothing (and ends at once
+  when nothing is to do); it stops after 12 calls or 2 minutes from its own first call, when a call converts nothing, and on
+  any refusal, naming the reason in `deferred`; the hourly run converts what is left, as before.
+  It never fails the upgrade. On a kernel that refuses the module's transactions while its
+  lifecycle hooks run (`module.upgrade_pending`) it writes nothing and leaves all to the hourly run.
+- Deleting an object with an open task is refused with `tasks.open_task_hidden` (422, `params`:
+  `id`) when the deleter cannot see the task, so open work no longer disappears unseen with an
+  object a module's account or another person deletes. A closed task goes with its object as before;
+  whoever sees the task deletes it knowingly. Deleting a top task takes its subtasks along without
+  this check (parts deleted with their whole run no hooks of their own).
+- Deleting the template of a series works again on kernels where references protect their target
+  (kernel 0.13.0-beta.1): such a kernel shows no ends of a deleted object, so the hook found no
+  occurrences and the delete was refused with 409 `object.referenced`. The hook now finds them
+  through the kernel's `blockers`, asked as the module's account, and unlinks `series` at those the
+  deleter may write, in the deleter's identity, in orders of 100 until none is left (at most 500
+  per delete, `UNLINK_MAX`, raised from 200, and none after 7 s of the call). On kernels that still
+  show the ends it reads them first, as before. A template with more occurrences than one delete
+  unlinks is refused as a whole (`object.referenced`, everything rolled back, deleting again gets
+  no further): unlink `series` at the occurrences first, in orders of their own, or end the
+  series' rule, then delete the template. `left` names only occurrences the deleter can read. A template whose occurrence the deleter may not
+  write (or cannot read) stays undeletable until that occurrence is unlinked: unlink `series` at
+  that occurrence first, or in the same order before the delete. The module's account does not
+  unlink for the deleter. A frozen occurrence keeps its reference and holds nothing back.
+- A task's rights alone no longer delete another module's object under the kernel's transition
+  rule for deleting (kernel 0.13.0-beta.1), where `may(id, "delete")` follows from the right on one
+  type the object has carried since its creation: a document created together with its task, or a
+  task to which a document was attached later, went with `delete` on `tasks:Task`. For an object
+  that carries another module's type (as the deleter or the module's account sees it), the guard
+  no longer counts `may(id, "delete")`; it passes only an identity that may delete one of those
+  types (`delete@<type>`) or that module's carrier, and refuses anyone else with
+  `tasks.delete_reserved`. An object with only this module's and the kernel's types stays
+  deletable by whoever the kernel lets delete it, frozen or not. A type the deleter cannot see is
+  now also found where the object is not frozen and the deleter or the module's account may write
+  every type it sees but not the whole object; not for a deleter who may write the whole object,
+  and not from the module's account alone where the deleter sees a type the account cannot read
+  (a task at a `base:Company`, deleted by an administrator, is no longer refused). Left to the kernel: a frozen object whose other
+  module's type neither the deleter nor the module's account can see; it is protected by the
+  kernel's rule and that module's own `delete` hook.
+- Writing `waitingFor` while the task's resulting status is not `waiting` is refused with
+  `tasks.waiting_for_needs_waiting` (422, `params`: `id`, `status`) instead of answering `updated`
+  and dropping the value. Write `status: "waiting"` in the same step. Sending back the value the task
+  has, `null`, or an empty or blank text passes as before.
+- `unlinkRoleSeries` unlinks each task in a transaction of its own: a task the kernel refuses is
+  named in `failed` and no longer holds the upgrade back. On a kernel that refuses such
+  transactions in a lifecycle hook, or on which none opens, it unlinks in the order of the section
+  as before (`mode: "order"`). A frozen task is counted in `frozen` and not written. The answer has
+  `frozen` and `mode` beside `unlinked` and `failed`.
+- The migration of the hourly run stops at once on `module.upgrade_pending` (`migration.refused`,
+  the error id in `stopped`) instead of trying the section's tasks one by one.
+
+Known limits:
+
+- `tasks.open_task_hidden` asks the module's account whether the task is open: where it cannot
+  read the object (an object hidden from it, one in a personal room) the check does not apply and
+  the delete is left to the kernel's rights.
+- An object to which the types of several other modules were attached after its creation passes
+  the delete guard for an identity that may delete one of them (`delete@<type>`). As with a frozen
+  object whose other type nobody here can see, the others are left to the kernel's rule and to
+  those modules' own `delete` hooks.
+- A task `unlinkRoleSeries` could not unlink (named in `failed`) keeps its links: the hook does
+  not run again for this version. Unlink them by hand once the cause is gone.
+
 ## 0.8.0-alpha.3 (2026-12-25) — closed trees are frozen after 30 days, deleting a template dissolves its series
 
 Needs kernel 0.13.0-alpha.2 or later, as 0.8.0-alpha.2.

@@ -1,7 +1,8 @@
 import type { ProfileDef, OperationDef, HookDef, ScheduleDef, CarrierDef, FilterDef } from "@i3cm/lib";
 
 /** Mandatory module: delivered with the base and active in every tenant from its creation. */
-export const module = { name: "tasks", requires: ["base"], mandatory: true, version: "0.8.0-alpha.3", minKernel: "0.13.0-alpha.2" };
+export const module = { name: "tasks", requires: ["base"], mandatory: true, version: "0.8.0-alpha.4", minKernel: "0.13.0-beta.1",
+  kernelFeatures: ["clone", "blockers"] };
 /** `tasks`: the module's room for tasks. `tasks-trays`: reserved for the rooms the module will keep
  *  per assignee and escalation target; this version places nothing there. */
 export const rooms: string[] = ["tasks", "tasks-trays"];
@@ -71,7 +72,9 @@ export const filters: Record<string, FilterDef> = {
  * detaches the task at another module's object, that a task with a role is not closed, no subtasks
  * at another module's object) and writes the step's consequences: `doneAt`, `waitingFor`, the
  * marker `tasks:Open`, and the next occurrence of a series when its current one is closed (the
- * owner of the generator gets it at once, unless the task carries a deadline). The transaction hook
+ * owner of the generator gets it at once, unless the task carries a deadline). For a clone (the
+ * kernel runs the create hooks with `clonedFrom` for the clone and each cloned subtask) it opens
+ * the copy: a closed or started task is set back to `open`. The transaction hook
  * `checkTasks` checks the rules on the end state of each order, reading only. A template entering
  * `@seriesRoot` gets a generator in the identity of whoever set the rule (`onSeriesStart`), which
  * runs `advance` hourly: it creates the next occurrence once the current one is closed (done or
@@ -95,14 +98,16 @@ export const operations: OperationDef[] = [
    *  account and impersonates it only to tell whether it already runs as it. */
   { name: "freezeClosed", impersonates: ["system"] },
   /** Before a delete it reads the object and the deleter's account also as the module's account
-   *  (whose types the object carries, whose carrier deletes); it writes only in the deleter's
-   *  identity. */
+   *  (whose types the object carries, whose carrier deletes); after a template is deleted it asks
+   *  the kernel's `blockers` as the module's account to find the occurrences. It writes only in
+   *  the deleter's identity. */
   { name: "onTaskDelete", hookOnly: true, impersonates: ["system"] },
   { name: "unlinkRoleSeries", hookOnly: true },
   { name: "markOpenTasks", hookOnly: true },
+  { name: "migrateEscalations", hookOnly: true },
 ];
-/** `onTaskStep` runs after each step: `create` (also attaching `tasks:Task`, for which the kernel
- *  runs the create hooks), `update`, `attach` and `detach` of any type of a task's object (so also
+/** `onTaskStep` runs after each step: `create` (also attaching `tasks:Task` and cloning a task, for
+ *  which the kernel runs the create hooks), `update`, `attach` and `detach` of any type of a task's object (so also
  *  detaching `tasks:Task`, and the marker it writes itself, which finds nothing left to do), and
  *  links at `parent` and `subtasks`. `checkTasks` runs once at the end of every order that changes
  *  tasks, on the end state, as the module's account. */
@@ -120,24 +125,29 @@ export const hooks: HookDef[] = [
   { type: "tasks:Task", on: "detach", phase: "before", op: "onTaskStep" },
   { type: "tasks:Task", phase: "transaction", on: ["create", "update", "attach", "detach", "link", "part"], op: "checkTasks" },
   /** Before deleting an object that carries a task: deleting an object that carries types of other
-   *  modules needs the right to delete one of those (or that module's carrier); a task's rights
-   *  alone never delete another module's object. After a task is deleted, in the identity of the
-   *  order: deleting a template unlinks `series` at the occurrences the deleter may write, so the
-   *  series dissolves. */
+   *  modules needs the right to delete one of those (or that module's carrier), whatever the right
+   *  to delete the whole; a task's rights alone never delete another module's object. After a
+   *  task is deleted, in the identity of the order: deleting a template unlinks `series` at the
+   *  occurrences the deleter may write, so the series dissolves. */
   { type: "tasks:Task", on: "delete", phase: "before", op: "onTaskDelete" },
   { type: "tasks:Task", on: "delete", phase: "after", op: "onTaskDelete" },
   { filter: "@seriesRoot", on: "enter", op: "onSeriesStart" },
   { filter: "@seriesRoot", on: "leave", op: "onSeriesEnd" },
   /** Lifecycle, as the carrier: removes series links of tasks with a role that versions before
-   *  0.7.0-alpha.10 let someone write (in sections; an upgrade from 0.7.0-alpha.11 on ends at once).
-   *  Both lifecycle hooks work in the kernel's sections, not in transactions of the module's own:
-   *  while they run, the kernel refuses requests of such transactions that run the module's hooks. */
+   *  0.7.0-alpha.10 let someone write (in sections; an upgrade from 0.7.0-alpha.11 on ends at once),
+   *  one transaction of its own per task, or in the section's order on a kernel that refuses such
+   *  transactions in a lifecycle hook. */
   { on: "activate", op: "unlinkRoleSeries" },
   { on: "upgrade", op: "unlinkRoleSeries" },
   /** Lifecycle, as the carrier: attaches the marker tasks:Open to open tasks and tasks with a role
    *  of versions before 0.8.0-alpha.1 (in sections; an upgrade from 0.8.0-alpha.1 on ends at once). */
   { on: "activate", op: "markOpenTasks" },
   { on: "upgrade", op: "markOpenTasks" },
+  /** Lifecycle, as the carrier, last: turns escalatedAt of earlier versions into tasks:Escalation in
+   *  transactions of a few hundred tasks, within a time budget; what it leaves (also everything on a
+   *  kernel that refuses the module's transactions in a lifecycle hook) the hourly escalate does. */
+  { on: "activate", op: "migrateEscalations" },
+  { on: "upgrade", op: "migrateEscalations" },
 ];
 /** Run as the module's account (`carriers`); `escalate` also turns `escalatedAt` of earlier
  *  versions into `tasks:Escalation`; `freezeClosed` freezes trees of tasks closed for 30 days. */

@@ -117,7 +117,7 @@ test("every operation a hook runs is for hooks only, only onTaskStep, onTaskDele
   assert.ok(scheduled.has("escalate"), "the schedule runs escalate");
   assert.ok(scheduled.has("freezeClosed"), "the schedule runs freezeClosed");
   for (const name of scheduled) hooked.delete(name);
-  for (const name of ["onTaskStep", "checkTasks", "onSeriesStart", "onSeriesEnd", "unlinkRoleSeries", "markOpenTasks", "onTaskDelete"]) {
+  for (const name of ["onTaskStep", "checkTasks", "onSeriesStart", "onSeriesEnd", "unlinkRoleSeries", "markOpenTasks", "migrateEscalations", "onTaskDelete"]) {
     assert.ok(hooked.has(name), `${name} is run by a hook`);
   }
   for (const name of hooked) {
@@ -197,7 +197,7 @@ test("one hook runs after every step of a task, before an update and a detach, a
 
 test("the marker tasks:Open is a facet that holds its object open and moves with it", () => {
   const types = readFileSync(root + "i3cm/types/tasks.ts", "utf8");
-  assert.match(stripComments(types), /@ns\("tasks"\)\s*@requires\(Task\)\s*@noFreeze\s*@movesWithHost\s*export class Open \{\}/);
+  assert.match(stripComments(types), /@ns\("tasks"\)\s*@requires\(Task\)\s*@noFreeze\s*@movesWithHost\s*@noClone\s*export class Open \{\}/);
   // only the module's account attaches it; whoever may delete tasks deletes it with its object
   const profiles = block(moduleTs, "profiles");
   const system = profiles.match(/name:\s*"system"[\s\S]*?\] \},/);
@@ -213,13 +213,44 @@ test("the marker tasks:Open is a facet that holds its object open and moves with
   }
 });
 
-test("the module needs kernel 0.13.0-alpha.2", () => {
-  assert.match(stripComments(moduleTs), /minKernel:\s*"0\.13\.0-alpha\.2"/);
+test("the upgrade converts escalatedAt of earlier versions last, after the other lifecycle hooks", () => {
+  const hooks = block(moduleTs, "hooks");
+  for (const on of ["activate", "upgrade"]) {
+    const order = [...hooks.matchAll(new RegExp(`\\{\\s*on:\\s*"${on}",\\s*op:\\s*"([^"]+)"\\s*\\}`, "g"))].map((m) => m[1]);
+    assert.deepEqual(order, ["unlinkRoleSeries", "markOpenTasks", "migrateEscalations"], on);
+  }
+});
+
+test("the module needs kernel 0.13.0-beta.1 and its features clone and blockers", () => {
+  assert.match(stripComments(moduleTs), /minKernel:\s*"0\.13\.0-beta\.1"/);
+  assert.match(stripComments(moduleTs), /kernelFeatures:\s*\["clone",\s*"blockers"\]/);
+});
+
+test("a clone leaves out the run of a task, its series links, the marker, the escalation and trays", () => {
+  const types = stripComments(readFileSync(root + "i3cm/types/tasks.ts", "utf8"));
+  assert.match(types, /import \{[^}]*\bnoClone\b[^}]*\} from "@i3cm\/lib"/);
+  for (const a of ["doneAt", "advancedAt", "escalatedAt"]) {
+    assert.match(types, new RegExp(`@noClone\\s+${a}\\?: DateTime;`), a);
+  }
+  for (const end of ["series", "current"]) {
+    assert.match(types, new RegExp(`@noClone\\s+${end}\\?: Ref<Task,`), end);
+  }
+  // the facets carry the type-level marker; deadlines come along with their task
+  for (const t of ["Open", "Escalation", "Tray"]) {
+    assert.match(types, new RegExp(`@requires\\([A-Za-z]+\\)[^\\n]*@noClone\\s*export class ${t}\\b`), t);
+  }
+  // a task is left out when another module's object it hangs at is cloned
+  assert.match(types, /@ns\("tasks"\)\s*@noClone\s*export class Task\b/);
+  assert.doesNotMatch(types, /@noClone\s*export class Deadline\b/);
+  // never on a part's link to its whole: a cloned subtask hangs at the clone of its whole
+  assert.doesNotMatch(types, /@noClone[^;]*\bparent\?/);
+  // nothing the module needs on a task to be created is left out
+  assert.doesNotMatch(types, /@noClone\s+\w+!:/);
 });
 
 test("tasks:Escalation records an escalation without references and goes with its task", () => {
   const types = stripComments(readFileSync(root + "i3cm/types/tasks.ts", "utf8"));
-  const m = types.match(/@ns\("tasks"\)\s*@requires\(Task\)\s*@movesWithHost\s*export class Escalation \{([^}]*)\}/);
+  const m = types.match(/@ns\("tasks"\)\s*@requires\(Task\)\s*@movesWithHost\s*@noClone\s*export class Escalation \{([^}]*)\}/);
   assert.ok(m, "tasks:Escalation is a facet of tasks:Task that moves with it");
   assert.match(m[1], /\bescalationAt!: DateTime;/);
   assert.match(m[1], /\bescalationTargets\?: string\[\];/);

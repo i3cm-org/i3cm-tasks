@@ -185,9 +185,14 @@ date. The supported rules are listed under [supported rules](../developer/operat
   cause, then resume it with `POST /v1/generators/{id}/resume` (missed runs are not made up), or let
   someone adopt the series.
 - **Ending a series.** Empty the rule on the template or delete the template; an `UNTIL` or `COUNT` in
-  the rule ends it as well. Deleting the template (since 0.8.0-alpha.3) unlinks the occurrences from
-  the series where the deleting person may write them, and the kernel ends the remaining links with
-  the template; they stay as single tasks. Freezing the template, or the parent task of the current occurrence,
+  the rule ends it as well. Deleting the template unlinks the occurrences from the series where the
+  deleting person may write them (since 0.8.0-alpha.3); they stay as single tasks. Since kernel
+  0.13.0-beta.1 the kernel no longer ends the remaining links itself: an occurrence still pointing
+  at the template keeps it from being deleted (`object.referenced`, naming the occurrence where the
+  person may read it), and nothing of the delete stays. This happens where the person may not
+  write an occurrence, and for a template with more than 500 occurrences. The way out: someone who
+  may write the occurrences unlinks `series` there first, in orders of their own (or empties the
+  rule to end the series), then deletes the template. Freezing the template, or the parent task of the current occurrence,
   ends it too: the generator is removed, and completing says `"frozen": true`
   ([frozen series](../developer/operations.md#frozen-series)).
 - **Where the next occurrence goes (0.6.0).** In a room of the completed occurrence that the person
@@ -234,6 +239,13 @@ date. The supported rules are listed under [supported rules](../developer/operat
   It shows what the user may read, like the views.
 - **Subtasks** below every task: a project is a task with subtasks, a checklist is the ordered list of a
   task's subtasks. Subtasks live and are deleted with their task.
+- **Deleting an object with an open task** (since 0.8.0-alpha.4) is refused with
+  `tasks.open_task_hidden` when the person deleting cannot see the task, so open work does not
+  disappear unseen. Ask whoever works on the object to close or detach the task first, or let
+  someone who may see it delete the object. A closed task goes with its object.
+- **Whom a task waits for** (`waitingFor`) is kept only while its status is "Waiting": writing it
+  while the task does not wait is refused with `tasks.waiting_for_needs_waiting` (since
+  0.8.0-alpha.4) instead of being dropped unseen. Set the status to "Waiting" in the same step.
 - **Closed tasks freeze after 30 days** (since 0.8.0-alpha.3). Once a task and all its subtasks have
   been closed for 30 days, the module freezes them together, once a day: they can no longer be
   reopened or changed; open a new task instead. A project with one open or recently closed

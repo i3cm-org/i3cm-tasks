@@ -109,6 +109,12 @@ pub trait Host {
     fn transactions(&self, request: &Value) -> Result<Value, String>;
     /// Milliseconds since the kernel started this call; module code has 10 s per call.
     fn elapsed_ms(&self) -> u64;
+    /// What would stand in the way of deleting `ids` if the open order deleted them now:
+    /// `{"blockers": [{"object", "type", "field", "target"}], "total", "more_hidden"}`, at most
+    /// 100 references from live objects the handle's identity may read (`total` the number it may
+    /// see). An id the order deleted already needs no read right. Read-only: the order goes on
+    /// unchanged.
+    fn blockers(&self, ids: &[String]) -> Result<Value, String>;
 }
 
 /// A module error as the kernel expects it: `error_id`, `description`, `hint`, `params` and an
@@ -844,7 +850,9 @@ fn unchanged(id: &str) -> Value {
 ///   while the task is open or has a role and detached otherwise, and the module's facets that
 ///   need the task detached with it (`marked`);
 /// - the next occurrence of a series when this step closes its current occurrence, in the
-///   identity of the step (see `after_done`).
+///   identity of the step (see `after_done`);
+/// - a clone (`clonedFrom`, see `is_clone`): the copy is opened (`consequences`), gets the marker,
+///   and is not held to who writes its role, which it takes over from its source.
 ///
 /// Every write runs the hooks again; the hook reads the state first and writes only what is
 /// missing, so the second call ends the chain.
@@ -857,6 +865,7 @@ pub fn on_task_step(host: &dyn Host, params: &Value) -> Result<Value, String> {
             Some("update") => {
                 check_role_before(host, params, id)?;
                 check_escalated_at_before(host, params, id)?;
+                check_waiting_for_before(host, params, id)?;
             }
             Some("detach") if params["typeName"] == TASK => check_detach_before(host, id)?,
             _ => {}
@@ -880,6 +889,7 @@ pub fn on_task_step(host: &dyn Host, params: &Value) -> Result<Value, String> {
         _ => {}
     }
     let kind = params["op"]["op"].as_str().unwrap_or("");
+    let cloned = is_clone(params);
     check_escalation_writer(host, params, id, kind)?;
     // whether the task was open before the step, as the marker shows it: read before anything is
     // written; `None` when the module's account cannot read the object
@@ -896,12 +906,17 @@ pub fn on_task_step(host: &dyn Host, params: &Value) -> Result<Value, String> {
         check_part_writer(host, &view, id)?;
     }
     let role = text(task, "role");
-    // an update is checked before it, against the role it had (`check_role_before`)
+    // an update is checked before it, against the role it had (`check_role_before`); a clone
+    // that takes the role over from its source, which that module's carrier set, chooses none: it
+    // is held only to the role's module being on the clone. A clone with a role of its own is
+    // checked as any other write of the role.
     if writes(params, "role") && kind != "update" {
         if let Some(role) = role {
             check_role_module(&carried_view(host, id, &view), id, role, true)?;
         }
-        check_role_writer(host, &view, id, None, role)?;
+        if !(cloned && source_role(host, params).is_some_and(|r| r.as_deref() == role)) {
+            check_role_writer(host, &view, id, None, role)?;
+        }
     }
     // an attached task ends by detaching it, when its cause is gone, not by closing it
     if role.is_some() && writes(params, "status") && is_closed(task) {
@@ -928,7 +943,7 @@ pub fn on_task_step(host: &dyn Host, params: &Value) -> Result<Value, String> {
         && was_open.unwrap_or_else(|| text(task, "doneAt").is_none());
     // the consequences on the task's own attributes, in the identity of the step, which wrote the
     // task part and so may write it; a step that wrote other types only leaves them
-    let wrote = written(params).is_some() && consequences(host, id, kind, closing)?;
+    let wrote = written(params).is_some() && consequences(host, id, kind, closing, cloned)?;
     let mut out = marked(host, id)?;
     if wrote {
         out["changed"] = json!(true);
@@ -945,6 +960,27 @@ pub fn on_task_step(host: &dyn Host, params: &Value) -> Result<Value, String> {
         }
     }
     Ok(out)
+}
+
+/// Whether a create hook runs for an object of a clone: the kernel runs the create hooks of the
+/// clone and of each cloned part with `op.op` `"create"` and the parameter `clonedFrom`, the id of
+/// the object's own source.
+fn is_clone(params: &Value) -> bool {
+    params["op"]["op"] == "create" && params["clonedFrom"].as_str().is_some_and(|s| !s.is_empty())
+}
+
+/// The role of a clone's source (`clonedFrom`), as the identity reads it or, where it cannot, as
+/// the module's account does: `Some(None)` for a source without a role, `None` where neither reads
+/// the source's task.
+fn source_role(host: &dyn Host, params: &Value) -> Option<Option<String>> {
+    let source = params["clonedFrom"].as_str()?;
+    let view = host
+        .get(source)
+        .ok()
+        .filter(|v| part(v, TASK).is_some())
+        .or_else(|| host.as_carrier("system").and_then(|c| c.get(source)).ok())?;
+    let task = part(&view, TASK)?;
+    Some(text(task, "role").map(String::from))
 }
 
 /// Whether the handle's identity is the module's own account `tasks:system`.
@@ -1014,6 +1050,40 @@ fn check_escalated_at_before(host: &dyn Host, params: &Value, id: &str) -> Resul
     Err(escalated_at_reserved(id))
 }
 
+/// Phase `before` of an update that writes `waitingFor`: whom a task waits for is kept only while
+/// it waits, so a value written while the resulting status is not `waiting` would be cleared at
+/// once. Instead of dropping it unseen, such a write is refused (`tasks.waiting_for_needs_waiting`);
+/// writing `status: "waiting"` in the same step passes. Writing the value the task has already
+/// (a whole task sent back while its status changes) passes too, and is cleared as before. An
+/// empty or blank text counts as no value, as `null` does.
+fn check_waiting_for_before(host: &dyn Host, params: &Value, id: &str) -> Result<(), String> {
+    let Some(new) = written(params)
+        .and_then(|w| w.get("waitingFor"))
+        .filter(|v| !v.is_null() && !v.as_str().is_some_and(|s| s.trim().is_empty()))
+    else {
+        return Ok(());
+    };
+    let old = host.get(id).ok();
+    let task = old.as_ref().and_then(|v| part(v, TASK));
+    if task.and_then(|t| t.get("waitingFor")) == Some(new) {
+        return Ok(());
+    }
+    let status = written(params)
+        .and_then(|w| w.get("status"))
+        .and_then(Value::as_str)
+        .or_else(|| task.and_then(|t| text(t, "status")));
+    if status == Some("waiting") {
+        return Ok(());
+    }
+    Err(error_with(
+        "tasks.waiting_for_needs_waiting",
+        422,
+        "whom a task waits for is kept only while its status is waiting",
+        "Write status \"waiting\" in the same step, or leave waitingFor out.",
+        json!({ "id": id, "status": status }),
+    ))
+}
+
 /// Whether two values of a `DateTime` attribute name the same instant: equal JSON, or two RFC 3339
 /// texts of one instant (`Z` and `+00:00`, another offset, other fractions of a second).
 fn same_instant(a: &Value, b: &Value) -> bool {
@@ -1054,13 +1124,21 @@ fn task_detached(host: &dyn Host, id: &str) -> Result<Value, String> {
 
 /// What a step asks of the task's own attributes, written in the identity of the step (as the
 /// step itself was) and only what is missing: `doneAt` set when `closing`, cleared on an open
-/// task, and `waitingFor` cleared unless the task waits. Answers whether it wrote. A frozen object,
+/// task, and `waitingFor` cleared unless the task waits. A clone (`cloned`) is new work: a status
+/// other than `open` is set back to `open` (and so `waitingFor` cleared); the kernel takes over
+/// neither `doneAt` nor `advancedAt` nor `escalatedAt` (`@noClone`). Answers whether it wrote. A frozen object,
 /// or one whose task part the identity does not read, is left as it is.
 ///
 /// After a create or an attach the identity may have the right to create the task but not to
 /// write it: then the carrier of `tasks` writes, if it reads the object, and else nothing is
 /// written.
-fn consequences(host: &dyn Host, id: &str, kind: &str, closing: bool) -> Result<bool, String> {
+fn consequences(
+    host: &dyn Host,
+    id: &str,
+    kind: &str,
+    closing: bool,
+    cloned: bool,
+) -> Result<bool, String> {
     let carrier;
     let host: &dyn Host = if matches!(kind, "create" | "attach")
         && !host.may(id, "write@tasks:Task").unwrap_or(false)
@@ -1081,8 +1159,12 @@ fn consequences(host: &dyn Host, id: &str, kind: &str, closing: bool) -> Result<
     let Some(task) = part(&view, TASK) else {
         return Ok(false);
     };
-    let closed = is_closed(task);
     let mut values = Map::new();
+    let reopen = cloned && text(task, "status") != Some("open");
+    if reopen {
+        values.insert("status".into(), json!("open"));
+    }
+    let closed = is_closed(task) && !reopen;
     if closing && closed && text(task, "doneAt").is_none() {
         values.insert("doneAt".into(), json!(stamp(host.now())));
     }
@@ -1090,7 +1172,7 @@ fn consequences(host: &dyn Host, id: &str, kind: &str, closing: bool) -> Result<
         values.insert("doneAt".into(), Value::Null);
     }
     // whom a task waited for is no longer true once it waits no more
-    if text(task, "status") != Some("waiting")
+    if (reopen || text(task, "status") != Some("waiting"))
         && task.get("waitingFor").is_some_and(|v| !v.is_null())
     {
         values.insert("waitingFor".into(), Value::Null);
@@ -2586,8 +2668,15 @@ struct Migration {
     discarded: usize,
     skipped: Capped,
     failed: Capped,
-    /// Set when no transaction could be opened.
+    /// Set when no transaction could be opened, or when the kernel refuses the module's
+    /// transactions here (`refused`).
     stopped: Option<String>,
+    /// The kernel refuses the module's own transactions where the migration runs: a lifecycle hook
+    /// on a kernel that holds back the module's hooks in them (`LIFECYCLE_REFUSALS`). Nothing of
+    /// the refused section stays; the hourly run goes on.
+    refused: bool,
+    /// The error id of a query the kernel refused, which ended the run.
+    query_refused: Option<Value>,
 }
 
 impl Migration {
@@ -2597,6 +2686,7 @@ impl Migration {
             && self.skipped.is_empty()
             && self.failed.is_empty()
             && self.stopped.is_none()
+            && !self.refused
     }
 
     fn answer(&self) -> Value {
@@ -2604,12 +2694,35 @@ impl Migration {
             "discarded": self.discarded });
         self.skipped.put(&mut out, "skipped");
         self.failed.put(&mut out, "failed");
+        if self.refused {
+            out["refused"] = json!(true);
+        }
         out
     }
 
     fn stop(&mut self, e: String) {
         self.stopped = Some(error_id(&e).unwrap_or(e));
     }
+
+    /// Stops the run when `e` is a refusal of the module's transactions as such; `true` then.
+    fn refuse(&mut self, e: &str) -> bool {
+        if !is_refused_here(e) {
+            return false;
+        }
+        self.refused = true;
+        self.stop(e.to_string());
+        true
+    }
+}
+
+/// Errors with which a kernel refuses the module's own transactions as such, not one task: while a
+/// module's lifecycle hooks run, a kernel may hold back the module's hooks in requests of its
+/// transactions (an order of a task runs `onTaskStep`, the end runs `checkTasks`). Whatever runs
+/// into one stops at once and leaves the work to a path without them.
+pub const LIFECYCLE_REFUSALS: [&str; 1] = ["module.upgrade_pending"];
+
+fn is_refused_here(e: &str) -> bool {
+    error_id(e).is_some_and(|id| LIFECYCLE_REFUSALS.contains(&id.as_str()))
 }
 
 /// One task of the migration, ready to be written, or why it is left as it is.
@@ -2769,6 +2882,9 @@ fn migrate_alone(
         match write_alone(host, ops) {
             Ok(()) => m.migrated += 1,
             Err(TxFailure::Write(e)) => {
+                if m.refuse(&e) {
+                    return false;
+                }
                 excluded.insert(id.clone());
                 m.failed.push(json!({ "id": id, "error": error_id_of(e) }));
             }
@@ -2801,9 +2917,10 @@ fn migrate_alone(
 /// for good. A task the module's account may not write, or whose `escalatedAt` is no time, is named
 /// in `skipped`. A query the kernel refuses ends the run; what the open section wrote still ends.
 ///
-/// It runs in the hourly schedule, not in the module's `upgrade` hook: while the hooks of an
-/// upgrade run, the kernel refuses orders of the module's transactions that would run the
-/// module's own hooks (`module.upgrade_pending`), and every write of a task does.
+/// It runs in the hourly schedule and, after an upgrade, in the lifecycle hook `migrateEscalations`
+/// (`migrate_escalations_hook`). A kernel that refuses the module's transactions where it runs
+/// (`LIFECYCLE_REFUSALS`: the refused order or end has written nothing) stops it at once with
+/// `refused` set and the error in `stopped`; the hourly run then does the work.
 fn migrate_escalations(host: &dyn Host) -> Migration {
     let mut m = Migration::default();
     let mut after = Value::Null;
@@ -2815,7 +2932,7 @@ fn migrate_escalations(host: &dyn Host) -> Migration {
         // opened with the first order: a run with nothing to migrate opens none
         let mut tx: Option<String> = None;
         let mut section: Items = vec![];
-        let mut aborted: Option<Items> = None;
+        let mut aborted: Option<(String, Items)> = None;
         let mut query_refused = None;
         let mut exhausted = false;
         while section.len() < MIGRATE_SECTION && host.elapsed_ms() < until {
@@ -2861,8 +2978,8 @@ fn migrate_escalations(host: &dyn Host) -> Migration {
                 };
                 match write_batch(host, &id, batch, until, &mut m, &mut excluded) {
                     Ok(written) => section.extend(written),
-                    Err((_, items)) => {
-                        aborted = Some(items);
+                    Err(failure) => {
+                        aborted = Some(failure);
                         break;
                     }
                 }
@@ -2874,14 +2991,18 @@ fn migrate_escalations(host: &dyn Host) -> Migration {
         let Some(tx) = tx else {
             if let Some(e) = query_refused {
                 // the query was refused before anything was written
+                m.query_refused = Some(error_id_of(e.clone()));
                 m.failed.push(json!({ "error": error_id_of(e) }));
             }
             return m;
         };
         m.sections += 1;
-        if let Some(items) = aborted {
+        if let Some((e, items)) = aborted {
             // an aborted transaction answers `tx.not_open`, which changes nothing
             let _ = host.rollback_transaction(&tx);
+            if m.refuse(&e) {
+                return m;
+            }
             m.discarded += 1;
             // the tasks of the refused order one by one; the section again without them
             if !migrate_alone(host, items, &mut m, &mut excluded) {
@@ -2893,6 +3014,9 @@ fn migrate_escalations(host: &dyn Host) -> Migration {
         match tx_end(host, &tx) {
             Ok(()) => m.migrated += section.len(),
             Err(TxFailure::Write(e) | TxFailure::Begin(e)) => {
+                if m.refuse(&e) {
+                    return m;
+                }
                 m.discarded += 1;
                 let named = error_object(&e).filter(|id| section.iter().any(|(i, _)| i == id));
                 match named {
@@ -2913,6 +3037,7 @@ fn migrate_escalations(host: &dyn Host) -> Migration {
             }
         }
         if let Some(e) = query_refused {
+            m.query_refused = Some(error_id_of(e.clone()));
             m.failed.push(json!({ "error": error_id_of(e) }));
             return m;
         }
@@ -2921,6 +3046,94 @@ fn migrate_escalations(host: &dyn Host) -> Migration {
         }
     }
     m
+}
+
+// ---------- the migration in the upgrade ----------
+
+/// Most sections the lifecycle hook `migrateEscalations` works in; what is left then follows in
+/// the hourly run. While the hook runs, the module answers nothing else in the tenant.
+pub const UPGRADE_MIGRATE_SECTIONS: u64 = 12;
+/// Seconds after its own first call after which `migrateEscalations` begins no further section
+/// (the hooks before it in the run are not counted), so that it keeps well inside the kernel's
+/// limits for a run of lifecycle hooks.
+pub const UPGRADE_MIGRATE_SECONDS: i64 = 120;
+
+/// Whether a task an earlier version escalated is left (`LEGACY_ESCALATED`), as the handle sees it.
+fn legacy_left(host: &dyn Host) -> Result<bool, String> {
+    let page = host.query(TASK, &json!({ "where": LEGACY_ESCALATED, "limit": 1 }))?;
+    Ok(page["items"].as_array().is_some_and(|a| !a.is_empty()))
+}
+
+/// The answer of `migrateEscalations` that leaves the rest to the hourly run, and why.
+fn deferred(mut out: Value, why: Value) -> Value {
+    out["deferred"] = why;
+    out
+}
+
+/// Lifecycle hooks `activate` and `upgrade` (`migrateEscalations`, as the carrier): turns tasks an
+/// earlier version escalated (`escalatedAt`) into the new form during the upgrade, so that the
+/// view `escalated` shows one form as soon as the module answers again. It writes what the hourly
+/// run writes (`migrate_escalations`), in transactions of up to `MIGRATE_SECTION` tasks, each
+/// converted completely or not at all, and within the kernel's sections of a lifecycle hook:
+///
+/// - The first call writes nothing. When no task of the old form is left it ends at once;
+///   otherwise it answers `more`, so that the kernel commits what the hooks before it wrote and
+///   calls it again in an order of its own, which holds no task the transactions would wait for.
+/// - Each further call writes transactions for the time of one call, as one hourly run does, and
+///   answers `more` while tasks of the old form are left and the call converted some.
+/// - It ends without converting everything, leaving the rest to the hourly run (`deferred`): after
+///   `UPGRADE_MIGRATE_SECTIONS` calls or `UPGRADE_MIGRATE_SECONDS` from the first one (`budget`),
+///   when a call converted nothing (`no_progress`: tasks the account may not write, or that the
+///   kernel refused), when no transaction opens (its error id), when a query is refused (its error
+///   id), and when the kernel refuses the module's transactions in a lifecycle hook (the error id,
+///   such as `module.upgrade_pending`; the refused section wrote nothing). The hook never fails
+///   the upgrade.
+///
+/// Works on the assumption that the kernel runs the module's own hooks in requests of transactions
+/// the module opens in its lifecycle hooks; a kernel that refuses them is detected by its refusal,
+/// so the package also works there and the hourly run converts the tasks as before.
+///
+/// Answers `{migration: {migrated, sections, discarded, skipped, failed, refused?}}` for the
+/// section, with `more: true` and `state: {since}` while it goes on, `deferred` when it leaves
+/// the rest, `{migration: "none"}` when nothing is to do, and `leftovers` when it rolled back open
+/// transactions.
+pub fn migrate_escalations_hook(host: &dyn Host, params: &Value) -> Result<Value, String> {
+    let Some(section) = params["section"].as_u64() else {
+        return Ok(match legacy_left(host) {
+            Ok(false) => json!({ "migration": "none" }),
+            Ok(true) => json!({ "more": true, "state": { "since": stamp(host.now()) } }),
+            Err(e) => deferred(json!({}), error_id_of(e)),
+        });
+    };
+    let state = &params["state"];
+    let since = time(state.get("since")).unwrap_or_else(|| host.now());
+    if section > UPGRADE_MIGRATE_SECTIONS
+        || host.now() - since > Duration::seconds(UPGRADE_MIGRATE_SECONDS)
+    {
+        return Ok(deferred(json!({}), json!("budget")));
+    }
+    let leftovers = roll_back_leftovers(host);
+    let m = migrate_escalations(host);
+    let mut out = json!({ "migration": m.answer() });
+    if leftovers > 0 {
+        out["leftovers"] = json!(leftovers);
+    }
+    if let Some(stopped) = &m.stopped {
+        return Ok(deferred(out, json!(stopped)));
+    }
+    if let Some(why) = &m.query_refused {
+        return Ok(deferred(out, why.clone()));
+    }
+    match legacy_left(host) {
+        Ok(false) => Ok(out),
+        Ok(true) if m.migrated > 0 => {
+            out["more"] = json!(true);
+            out["state"] = json!({ "since": stamp(since) });
+            Ok(out)
+        }
+        Ok(true) => Ok(deferred(out, json!("no_progress"))),
+        Err(e) => Ok(deferred(out, error_id_of(e))),
+    }
 }
 
 // ---------- freezing closed trees ----------
@@ -3234,23 +3447,131 @@ fn delete_reserved(id: &str, modules: Vec<&str>) -> String {
     )
 }
 
+/// `tasks.open_task_hidden` (422): the object carries an open task the deleter cannot see. Names
+/// nothing of the task.
+fn open_task_hidden(id: &str) -> String {
+    error_with(
+        "tasks.open_task_hidden",
+        422,
+        "the object carries open work you cannot see; it is not deleted with it unseen",
+        "Ask whoever works on the object to close or detach the task first, or someone who may see it to delete the object.",
+        json!({ "id": id }),
+    )
+}
+
+/// An open task does not go unseen: deleting the whole object it is attached to is refused when
+/// the identity cannot see `tasks:Task` on it (a module's account deleting its own object, a person
+/// without a right on tasks) while the task is open as the module's account sees it. Who sees the
+/// task deletes it knowingly; a closed task goes with the object as before.
+fn check_open_task_seen(host: &dyn Host, id: &str, view: &Value) -> Result<(), String> {
+    if visible_types(view).contains(&TASK) {
+        return Ok(());
+    }
+    let Ok(own) = host.as_carrier("system").and_then(|c| c.get(id)) else {
+        return Ok(());
+    };
+    if part(&own, TASK).is_some_and(|t| !is_closed(t)) {
+        return Err(open_task_hidden(id));
+    }
+    Ok(())
+}
+
+/// The types of other modules the object carries (not `tasks` nor `base`), with their namespace.
+fn foreign_types(view: &Value) -> Vec<&str> {
+    let listed = view["types"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .map(|t| &t["type"]);
+    let parts = view["parts"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .map(|p| &p["type"]);
+    let mut out: Vec<&str> = listed
+        .chain(parts)
+        .filter_map(Value::as_str)
+        .filter(|t| {
+            t.split_once(':')
+                .is_some_and(|(ns, _)| ns != "tasks" && ns != "base")
+        })
+        .collect();
+    out.sort_unstable();
+    out.dedup();
+    out
+}
+
+/// Whether an object that shows no type of another module to the identity or the module's account
+/// carries a type one of them cannot see, as far as the kernel's answers tell:
+///
+/// - `may(id, "delete")` is `false` though the identity may delete every type it sees
+///   (`hides_type_by` with `delete`; kernels that ask the right on every type, and on kernels with
+///   the transition rule an object whose original types the identity may not delete);
+/// - where `may(id, "delete")` is `true`, the object is not frozen and the identity may not write
+///   it as a whole: the identity, or the module's account, may write every type it sees but not
+///   the object as a whole (`hides_type_by` with `write`, which asks every type the object carries
+///   on any kernel). The module's account counts only where the identity sees no type the account
+///   cannot see: such a type (one of the kernel's, say, that the account may not read) explains
+///   the account's `false`.
+///
+/// A frozen object answers `write` with `false` whatever the rights: there a type nobody here can
+/// see is left to the kernel. A block on the object makes the whole `false` too, so `true` can
+/// also mean one; the kernel refuses deleting a blocked object as well.
+fn hides_type_for_delete(host: &dyn Host, id: &str, view: &Value) -> bool {
+    if !host.may(id, "delete").unwrap_or(false) {
+        return hides_type_by(host, id, view, "delete");
+    }
+    if is_frozen(view) {
+        return false;
+    }
+    // who may write the object as a whole has no type of it hidden from it
+    if host.may(id, "write").unwrap_or(false) {
+        return false;
+    }
+    if hides_type_by(host, id, view, "write") {
+        return true;
+    }
+    let Ok(carrier) = host.as_carrier("system") else {
+        return false;
+    };
+    let Ok(own) = carrier.get(id) else {
+        return false;
+    };
+    // a type the identity sees and the module's account does not explains the account's `false`
+    let theirs = visible_types(&own);
+    if visible_types(view).iter().any(|t| !theirs.contains(t)) {
+        return false;
+    }
+    hides_type_by(carrier.as_ref(), id, &own, "write")
+}
+
 /// Phase `before` of deleting an object that carries `tasks:Task`, on the state before the delete:
-/// the rights of a task alone never delete another module's object. Nothing here rests on `write`,
-/// which is `false` on a frozen object whatever the rights; a frozen object is deleted as any other.
+/// the rights of a task alone never delete another module's object. Who may delete is decided on
+/// `delete`; `write` only helps find a type the identity or the module's account cannot see
+/// (`hides_type_for_delete`), and is not asked on a frozen object, where it is `false` whatever the
+/// rights; a frozen object is deleted as any other.
 ///
-/// - Whoever may delete the object as a whole (`may(id, "delete")`: the right on every explicit
-///   type it carries, seen or not, which is what the kernel itself asks of a delete) deletes it.
-/// - Otherwise, an object that carries no type of another module (not `tasks`, not `base`) as the
-///   identity or the module's account sees it, and none the identity cannot see (`hides_type_by`
-///   with `delete`), is left to the kernel, which answers for the missing right itself.
-/// - An object that carries one passes for the carrier of another module whose type it carries
-///   (not the module's own account `tasks:system`), and for an identity that may delete one of the
-///   other types it sees (`may(id, "delete@<type>")`); anyone else gets `tasks.delete_reserved`,
-///   naming only the modules the identity sees, and `hidden: true` where it sees none of them.
+/// - An open task the identity cannot see is not deleted with its object (`check_open_task_seen`).
+/// - An object that carries a type of another module (not `tasks`, not `base`) as the identity or
+///   the module's account sees it passes only for the carrier of one of those modules (never the
+///   module's own account `tasks:system`) and for an identity that may delete one of those types
+///   (`may(id, "delete@<type>")`). `may(id, "delete")` does not count there: kernels with the
+///   transition rule for deleting answer it from one type the object has carried since its
+///   creation, so the right on `tasks:Task` alone would delete the other module's object (one
+///   created together with its task, or a task to which the other type was attached later).
+///   Anyone else gets `tasks.delete_reserved`, naming only the modules the identity sees, and
+///   `hidden: true` where it sees none of them.
+/// - An object that shows only types of this module and the kernel is left to the kernel, unless
+///   it carries a type the identity or the module's account cannot see (`hides_type_for_delete`):
+///   then `tasks.delete_reserved` with `hidden: true`. On a frozen object, a type of another module
+///   that neither the identity nor the module's account can see is left to the kernel's rule and
+///   that module's own `delete` hook: on kernels with the transition rule nothing here can tell it
+///   is there.
 ///
-/// So the guard refuses only deletes the kernel would refuse as well, and answers why. A part of a
-/// frozen whole deleted on its own is left to the kernel (`object.frozen`). Detaching `tasks:Task`
-/// (which runs the type's `delete` hooks too) is checked by `onTaskStep`, not here.
+/// So the guard refuses only deletes of another module's object that its rights do not cover, and
+/// answers why. A part of a frozen whole deleted on its own is left to the kernel
+/// (`object.frozen`). Detaching `tasks:Task` (which runs the type's `delete` hooks too) is checked
+/// by `onTaskStep`, not here.
 fn check_delete_before(host: &dyn Host, params: &Value) -> Result<(), String> {
     let (Some(id), Some("delete")) = (params["id"].as_str(), params["op"]["op"].as_str()) else {
         return Ok(());
@@ -3259,9 +3580,7 @@ fn check_delete_before(host: &dyn Host, params: &Value) -> Result<(), String> {
     let Ok(view) = host.get(id) else {
         return Ok(());
     };
-    if host.may(id, "delete").unwrap_or(false) {
-        return Ok(());
-    }
+    check_open_task_seen(host, id, &view)?;
     // a part of a frozen whole: the kernel refuses deleting it on its own
     if is_frozen(&view)
         && first_end(&view, "parent")
@@ -3271,19 +3590,20 @@ fn check_delete_before(host: &dyn Host, params: &Value) -> Result<(), String> {
         return Ok(());
     }
     let carried = carried_view(host, id, &view);
-    let foreign = foreign_namespaces(&carried);
-    if foreign.is_empty() && !hides_type_by(host, id, &view, "delete") {
+    let foreign = foreign_types(&carried);
+    if foreign.is_empty() {
+        if hides_type_for_delete(host, id, &view) {
+            return Err(delete_reserved(id, foreign_namespaces(&view)));
+        }
         return Ok(());
     }
     // the carrier of another module on the object; never this module's own account, whose types
     // every such object carries, nor the kernel's `base`
-    if carrier_module(host).is_some_and(|m| m != "tasks" && foreign.contains(&m.as_str())) {
+    let namespaces = foreign_namespaces(&carried);
+    if carrier_module(host).is_some_and(|m| m != "tasks" && namespaces.contains(&m.as_str())) {
         return Ok(());
     }
-    let others = visible_types(&view)
-        .into_iter()
-        .filter(|t| !t.starts_with("tasks:") && !t.starts_with("base:"));
-    for t in others {
+    for t in foreign {
         if host.may(id, &format!("delete@{t}")).unwrap_or(false) {
             return Ok(());
         }
@@ -3296,46 +3616,64 @@ fn check_delete_before(host: &dyn Host, params: &Value) -> Result<(), String> {
 /// Occurrences unlinked per order of `onTaskDelete`.
 const UNLINK_BATCH: usize = 100;
 /// Most occurrences `onTaskDelete` looks at per delete; the rest are counted in `more`.
-pub const UNLINK_MAX: usize = 200;
+pub const UNLINK_MAX: usize = 500;
+/// Milliseconds into a call after which `onTaskDelete` looks at no further occurrence, well inside
+/// the time a hook call has.
+pub const UNLINK_UNTIL_MS: u64 = 7_000;
 
-/// Object hook `onTaskDelete`, in the identity of the order. Phase `before`: guards deleting an
-/// object that carries types of other modules (`check_delete_before`). Phase `after` (a task was
-/// deleted): when the template of a series is deleted, the module unlinks `series` at its
-/// occurrences where the deleter may write them, so that no occurrence holds the deleted template;
-/// the occurrences stay as tasks of their own. The kernel ends the remaining links with the
-/// template (deleting an object ends its references at both ends); the hook only unlinks what an
-/// occurrence still shows, so it is a no-op where the kernel has done so already.
-///
-/// The hook never stands in the way of the delete: an end, an occurrence or a right it cannot read
-/// is passed over, an occurrence frozen or one the deleter may not write is left (named in `left`;
-/// a frozen one keeps its reference), and at most `UNLINK_MAX` occurrences are looked at (the rest
-/// counted in `more`, ended by the kernel). It sends only unlinkings the kernel's own checks clear:
-/// the link is still there, the occurrence is not frozen, the deleter may write it, and the delete
-/// has locked it already (an operation locks both ends of the references it changes), so no lock of
-/// another account meets the hook. An unlinking refused all the same fails the order, as any
-/// refused order of a hook does; nothing further is sent then.
-/// The template's generator goes with the template: it leaves `@seriesRoot` (`onSeriesEnd`), and a
-/// run of `advance` that finds no template removes it as well. Detaching `tasks:Task` (which runs
-/// the type's `delete` hooks too) changes nothing here. Answers `{changed, unlinked, left, more?}`.
-pub fn on_task_delete(host: &dyn Host, params: &Value) -> Result<Value, String> {
-    if params["phase"] == "before" {
-        check_delete_before(host, params)?;
-        return Ok(json!({ "changed": false }));
+/// What the hook after deleting a template did with its occurrences.
+#[derive(Default)]
+struct Dissolved {
+    unlinked: Vec<String>,
+    left: Vec<String>,
+    more: usize,
+    /// An unlinking was refused: the order fails, nothing more is sent.
+    failed: bool,
+}
+
+impl Dissolved {
+    fn full(&self, host: &dyn Host) -> bool {
+        self.unlinked.len() + self.left.len() >= UNLINK_MAX || host.elapsed_ms() >= UNLINK_UNTIL_MS
     }
-    let (Some(id), "delete") = (
-        params["id"].as_str(),
-        params["op"]["op"].as_str().unwrap_or(""),
-    ) else {
-        return Ok(json!({ "changed": false }));
-    };
-    // the kernel no longer shows the ends of the deleted object: nothing left to unlink
+
+    fn looked_at(&self, occ: &str) -> bool {
+        self.unlinked.iter().chain(&self.left).any(|o| o == occ)
+    }
+
+    /// Unlinks `series` at `todo` in the deleter's identity, at most `UNLINK_BATCH` per order.
+    fn unlink(&mut self, host: &dyn Host, todo: Vec<String>) {
+        for chunk in todo.chunks(UNLINK_BATCH) {
+            if self.failed {
+                self.left.extend(chunk.iter().cloned());
+                continue;
+            }
+            let ops: Vec<Value> = chunk
+                .iter()
+                .map(|o| json!({ "op": "unlink", "id": o, "end": "series" }))
+                .collect();
+            if host.order(&json!(ops)).is_err() {
+                // the kernel fails the order with its own error; nothing more is sent
+                self.left.extend(chunk.iter().cloned());
+                self.failed = true;
+                continue;
+            }
+            self.unlinked.extend(chunk.iter().cloned());
+        }
+    }
+}
+
+/// The occurrences the deleted template's end `occurrences` still shows (kernels that end the links
+/// of a deleted object, or show its ends): those still linked to it, not frozen, that the deleter
+/// may write are unlinked; the others are left.
+fn dissolve_by_ends(host: &dyn Host, id: &str, out: &mut Dissolved) {
+    // kernels where references protect their target show no ends of the deleted object
     let occurrences = all_ends(host, id, "occurrences").unwrap_or_default();
     let mut todo = vec![];
-    let mut left = vec![];
-    let mut more = 0;
     for occ in occurrences {
-        if todo.len() + left.len() >= UNLINK_MAX {
-            more += 1;
+        if out.unlinked.len() + out.left.len() + todo.len() >= UNLINK_MAX
+            || host.elapsed_ms() >= UNLINK_UNTIL_MS
+        {
+            out.more += 1;
             continue;
         }
         // deleted in the same order, or not readable: nothing the deleter can do
@@ -3348,30 +3686,120 @@ pub fn on_task_delete(host: &dyn Host, params: &Value) -> Result<Value, String> 
         }
         // a reference from a frozen object holds nothing back, and cannot be ended
         if is_frozen(&view) {
-            left.push(occ);
+            out.left.push(occ);
             continue;
         }
         match host.may(&occ, &format!("write@{TASK}")) {
             Ok(true) => todo.push(occ),
-            _ => left.push(occ),
+            _ => out.left.push(occ),
         }
     }
-    let mut unlinked = vec![];
-    for chunk in todo.chunks(UNLINK_BATCH) {
-        let ops: Vec<Value> = chunk
-            .iter()
-            .map(|o| json!({ "op": "unlink", "id": o, "end": "series" }))
+    out.unlink(host, todo);
+}
+
+/// The occurrences that still stand in the way of the delete, as the kernel's `blockers` names
+/// them (kernels where references protect their target): asked as the module's account, which
+/// reads every occurrence, at most 100 per answer, again after each round of unlinking until no
+/// occurrence is left that was not looked at. Only the references `series` of `tasks:Task` count;
+/// those the deleter may write are unlinked in the deleter's identity, the others are left: they
+/// keep standing in the way, and the kernel refuses the delete with `object.referenced`. An answer
+/// the hook cannot read ends the search.
+fn dissolve_by_blockers(host: &dyn Host, id: &str, out: &mut Dissolved) {
+    let carrier = host.as_carrier("system").ok();
+    let finder: &dyn Host = carrier.as_deref().unwrap_or(host);
+    let ids = [id.to_string()];
+    while !out.failed && !out.full(host) {
+        let Ok(answer) = finder.blockers(&ids) else {
+            return;
+        };
+        let fresh: Vec<String> = answer["blockers"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter(|b| b["type"] == TASK && b["field"] == "series" && b["target"] == id)
+            .filter_map(|b| b["object"].as_str())
+            .filter(|o| !out.looked_at(o))
+            .map(String::from)
             .collect();
-        if host.order(&json!(ops)).is_err() {
-            // the kernel fails the order with its own error; nothing more is sent
-            left.extend(chunk.iter().cloned());
-            break;
+        if fresh.is_empty() {
+            return;
         }
-        unlinked.extend(chunk.iter().cloned());
+        let left_before = out.left.len();
+        let mut todo = vec![];
+        let mut seen = 0;
+        for occ in fresh {
+            if out.unlinked.len() + out.left.len() + todo.len() >= UNLINK_MAX
+                || host.elapsed_ms() >= UNLINK_UNTIL_MS
+            {
+                break;
+            }
+            seen += 1;
+            match host.may(&occ, &format!("write@{TASK}")) {
+                Ok(true) => todo.push(occ),
+                _ => out.left.push(occ),
+            }
+        }
+        let total = answer["total"].as_u64().unwrap_or(0) as usize;
+        out.unlink(host, todo);
+        if out.full(host) {
+            // what the kernel counted beyond the occurrences left before and those looked at now
+            out.more = total.saturating_sub(left_before + seen);
+            return;
+        }
     }
-    let mut out = json!({ "changed": !unlinked.is_empty(), "unlinked": unlinked, "left": left });
-    if more > 0 {
-        out["more"] = json!(more);
+}
+
+/// Object hook `onTaskDelete`, in the identity of the order. Phase `before`: guards deleting an
+/// object that carries types of other modules (`check_delete_before`). Phase `after` (a task was
+/// deleted): when the template of a series is deleted, the module unlinks `series` at its
+/// occurrences where the deleter may write them, so that no occurrence holds the deleted template;
+/// the occurrences stay as tasks of their own.
+///
+/// The hook finds the occurrences at the template's end `occurrences` where the kernel still shows
+/// it (`dissolve_by_ends`; kernels that end the links of a deleted object leave nothing there),
+/// then through the kernel's `blockers` (`dissolve_by_blockers`; kernels where references protect
+/// their target, which show no ends of a deleted object and refuse the order at its end while a
+/// live reference points at it). An occurrence the deleter may not write is not unlinked, not even
+/// by the module's account: it keeps standing in the way, and such a kernel refuses the delete
+/// (`object.referenced`) until someone who may write it unlinks `series` there. A frozen occurrence
+/// keeps its reference, which holds nothing back.
+///
+/// The hook never stands in the way of the delete itself: an end, an answer, an occurrence or a
+/// right it cannot read is passed over, an occurrence frozen or one the deleter may not write is
+/// left (named in `left`, as far as the deleter can read it), and at most `UNLINK_MAX` occurrences are looked at, none after
+/// `UNLINK_UNTIL_MS` (the rest counted in `more`). It sends only unlinkings the kernel's own checks
+/// clear (the link is there, the occurrence is not frozen, the deleter may write it); one refused
+/// all the same (a lock of another account) fails the order, as any refused order of a hook does,
+/// and nothing further is sent then. The template's generator goes with the template: it leaves
+/// `@seriesRoot` (`onSeriesEnd`), and a run of `advance` that finds no template removes it as well.
+/// Detaching `tasks:Task` (which runs the type's `delete` hooks too) changes nothing here. Answers
+/// `{changed, unlinked, left, more?}`.
+pub fn on_task_delete(host: &dyn Host, params: &Value) -> Result<Value, String> {
+    if params["phase"] == "before" {
+        check_delete_before(host, params)?;
+        return Ok(json!({ "changed": false }));
+    }
+    let (Some(id), "delete") = (
+        params["id"].as_str(),
+        params["op"]["op"].as_str().unwrap_or(""),
+    ) else {
+        return Ok(json!({ "changed": false }));
+    };
+    let mut done = Dissolved::default();
+    dissolve_by_ends(host, id, &mut done);
+    if done.more == 0 {
+        dissolve_by_blockers(host, id, &mut done);
+    }
+    // the module's account finds occurrences the deleter cannot read: they are not named to it
+    let left: Vec<String> = done
+        .left
+        .into_iter()
+        .filter(|o| host.get(o).is_ok())
+        .collect();
+    let mut out =
+        json!({ "changed": !done.unlinked.is_empty(), "unlinked": done.unlinked, "left": left });
+    if done.more > 0 {
+        out["more"] = json!(done.more);
     }
     Ok(out)
 }
@@ -3539,6 +3967,10 @@ impl Host for Counted<'_> {
     }
     fn elapsed_ms(&self) -> u64 {
         self.inner.elapsed_ms()
+    }
+    fn blockers(&self, ids: &[String]) -> Result<Value, String> {
+        self.read();
+        self.inner.blockers(ids)
     }
 }
 
@@ -4120,15 +4552,21 @@ fn version_key(text: &str) -> Option<(u64, u64, u64, u64)> {
 ///   last one. A section ends after `ROLE_SERIES_PAGES` pages, `ROLE_SERIES_READS` tasks with a
 ///   role or `ROLE_SERIES_ORDERS` orders, whichever comes first, with `after` the last task it
 ///   finished; a section run twice finds nothing left to do.
-/// - A task the hook cannot read is named in `failed` (with the error) and left as it is. An
-///   unlinking the kernel refuses (such as `lock.held`) fails the whole section even though the
-///   hook catches it: the kernel (up to 0.12.8 at least) fails the outer order with any refused
-///   inner one. The sync then stays undone until the cause is gone and starts again at that task.
-///   Links to a task the carrier cannot see are not found and stay; `checkTasks` does not see them
-///   either.
+/// - Each task is unlinked in a transaction of its own (`write_alone`), so a task the kernel
+///   refuses (such as `lock.held`) is named in `failed` and holds back neither the others nor the
+///   upgrade. A frozen task is left out and counted in `frozen`: it cannot change any more.
+/// - A kernel that refuses the module's transactions in a lifecycle hook (`LIFECYCLE_REFUSALS`),
+///   or on which no transaction opens, gets the unlinking in the open order of the section
+///   instead, for this task and the rest of the run (`state.direct`, answered as `mode: "order"`).
+///   There an unlinking the kernel refuses fails the whole section even though the hook catches
+///   it: the kernel fails the outer order with any refused inner one. The sync then stays undone
+///   until the cause is gone and starts again at that task. A task the open order already wrote
+///   (`tx.written_in_order`) is unlinked in the open order as well.
+/// - A task the hook cannot read is named in `failed` (with the error) and left as it is. Links to
+///   a task the carrier cannot see are not found and stay; `checkTasks` does not see them either.
 ///
-/// Answers `{unlinked: [{id, ends}], failed: [{id, error}]}` for the section, with `more` and
-/// `state` while tasks are left.
+/// Answers `{unlinked: [{id, ends}], failed: [{id, error}], frozen, mode}` for the section, with
+/// `more` and `state` while tasks are left.
 pub fn unlink_role_series(host: &dyn Host, params: &Value) -> Result<Value, String> {
     if params["on"] == "upgrade"
         && params["from"]
@@ -4139,9 +4577,29 @@ pub fn unlink_role_series(host: &dyn Host, params: &Value) -> Result<Value, Stri
         return Ok(json!({ "skipped": "current" }));
     }
     let mut after = state_after(params).map(Value::from).unwrap_or(Value::Null);
+    let mut direct = params["state"]["direct"] == json!(true);
     let mut unlinked = vec![];
     let mut failed = vec![];
+    let mut frozen = 0;
     let (mut reads, mut orders) = (0, 0);
+    let answer = |more: bool,
+                  after: &Value,
+                  direct: bool,
+                  unlinked: Vec<Value>,
+                  failed: Vec<Value>,
+                  frozen: usize| {
+        let mode = if direct { "order" } else { "transaction" };
+        let mut out = json!({ "unlinked": unlinked, "failed": failed, "frozen": frozen,
+            "mode": mode });
+        if more {
+            out["more"] = json!(true);
+            out["state"] = json!({ "after": after });
+            if direct {
+                out["state"]["direct"] = json!(true);
+            }
+        }
+        out
+    };
     for _ in 0..ROLE_SERIES_PAGES {
         let page = host.query(TASK, &json!({ "where": "", "after": after, "limit": 100 }))?;
         for item in page["items"].as_array().into_iter().flatten() {
@@ -4153,8 +4611,7 @@ pub fn unlink_role_series(host: &dyn Host, params: &Value) -> Result<Value, Stri
                 continue;
             }
             if reads >= ROLE_SERIES_READS || orders >= ROLE_SERIES_ORDERS {
-                return Ok(json!({ "more": true, "state": { "after": after },
-                    "unlinked": unlinked, "failed": failed }));
+                return Ok(answer(true, &after, direct, unlinked, failed, frozen));
             }
             reads += 1;
             let found = host.get(id).and_then(|view| {
@@ -4164,10 +4621,15 @@ pub fn unlink_role_series(host: &dyn Host, params: &Value) -> Result<Value, Stri
                         ends.push(end);
                     }
                 }
-                Ok(ends)
+                Ok((ends, is_frozen(&view)))
             });
             let ends = match found {
-                Ok(ends) => ends,
+                Ok((ends, true)) if !ends.is_empty() => {
+                    frozen += 1;
+                    after = json!(id);
+                    continue;
+                }
+                Ok((ends, _)) => ends,
                 Err(e) => {
                     failed.push(json!({ "id": id, "error": error_id_of(e) }));
                     after = json!(id);
@@ -4183,18 +4645,42 @@ pub fn unlink_role_series(host: &dyn Host, params: &Value) -> Result<Value, Stri
                 .iter()
                 .map(|end| json!({ "op": "unlink", "id": id, "end": end }))
                 .collect();
-            match host.order(&Value::Array(ops)) {
-                Ok(_) => unlinked.push(json!({ "id": id, "ends": ends })),
-                Err(e) => failed.push(json!({ "id": id, "error": error_id_of(e) })),
+            let mut in_order = direct;
+            if !direct {
+                match write_alone(host, ops.clone()) {
+                    Ok(()) => unlinked.push(json!({ "id": id, "ends": ends })),
+                    Err(TxFailure::Begin(_)) => {
+                        direct = true;
+                        in_order = true;
+                    }
+                    Err(TxFailure::Write(e)) if is_refused_here(&e) => {
+                        direct = true;
+                        in_order = true;
+                    }
+                    Err(TxFailure::Write(e))
+                        if error_id(&e).as_deref() == Some("tx.written_in_order") =>
+                    {
+                        in_order = true;
+                    }
+                    Err(TxFailure::Write(e)) => {
+                        failed.push(json!({ "id": id, "error": error_id_of(e) }))
+                    }
+                }
+            }
+            if in_order {
+                match host.order(&Value::Array(ops)) {
+                    Ok(_) => unlinked.push(json!({ "id": id, "ends": ends })),
+                    Err(e) => failed.push(json!({ "id": id, "error": error_id_of(e) })),
+                }
             }
             after = json!(id);
         }
         if page["next"].is_null() {
-            return Ok(json!({ "unlinked": unlinked, "failed": failed }));
+            return Ok(answer(false, &after, direct, unlinked, failed, frozen));
         }
         after = page["next"].clone();
     }
-    Ok(json!({ "more": true, "state": { "after": after }, "unlinked": unlinked, "failed": failed }))
+    Ok(answer(true, &after, direct, unlinked, failed, frozen))
 }
 
 /// Pages of 100 tasks one section of `markOpenTasks` reads at most, and orders it writes at most.

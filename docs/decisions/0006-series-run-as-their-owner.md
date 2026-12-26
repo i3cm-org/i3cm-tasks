@@ -17,7 +17,8 @@ completing a task (often an assignee) may not be allowed to create tasks at all.
    owner's rights at the time of each run. Emptying the rule or deleting the template removes it.
    *(Refined in [0015](0015-closed-trees-freeze-and-templates-dissolve.md): deleting the template also
    unlinks `series` at the occurrences the deleter may write, in the deleting order; the kernel
-   ends the remaining links with the template.)*
+   ends the remaining links with the template. On kernels where references protect their target
+   the remaining links stay and keep the template from being deleted.)*
 2. Starting a series needs the right to create a task beside the template (asked of the kernel as
    `may(<template>, "create@tasks:Task")`); drone accounts cannot own one.
 3. When the owner completes a task without a deadline and may create tasks, the next occurrence is
