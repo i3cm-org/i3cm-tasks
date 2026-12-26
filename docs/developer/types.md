@@ -50,15 +50,19 @@ with its subtasks at every level cloned along and hanging at the clone. A clone 
   `waiting`, `done`, `cancelled`) is set to `open`, which also clears `waitingFor`, and the clone
   gets the marker `tasks:Open`;
 - not taken over (`@noClone`): `doneAt`, `advancedAt`, `escalatedAt`, the ends `series` and
-  `current`, the record `tasks:Escalation`, the marker `tasks:Open` (attached anew) and trays;
+  `current`, the deadline `tasks:Deadline` (since 0.8.0-alpha.6), the record `tasks:Escalation`,
+  the marker `tasks:Open` (attached anew) and trays. A clone carries no deadline: set it again on
+  the copy where the copy has one of its own; a weighted deadline belongs to one matter and must not
+  stand twice in the deadline book;
 - taken over: everything else, among it `subject`, `description`, the dates (`due`, `dueDate`,
   `deferredTo`, `followUpAt`, `plannedAt`; a clone of an overdue task is overdue at once), `origin`,
-  `recurrence`, `role`, `assignees`, `escalateTo`, `editor`, `concerns` and a deadline
-  (`tasks:Deadline`); the kernel leaves out links to objects the caller cannot read, so a clone
+  `recurrence`, `role`, `assignees`, `escalateTo`, `editor` and `concerns`; the kernel leaves out links to objects the caller cannot read, so a clone
   starts without the assignees and escalation targets its caller cannot see
   ([operations](operations.md#ontaskstep-object-hook));
 - a clone of an occurrence is a single task; a clone of a template is the template of a series of
-  its own (its rule comes along, its occurrences do not), run by whoever cloned it.
+  its own (its rule comes along, its occurrences do not), run by whoever cloned it; a cloned
+  template of a series of deadlines runs without deadlines until `tasks:Deadline` is attached to it
+  again.
 
 **Search and mixed lists** (since 0.8.0-alpha.5). `tasks:Task` has a default view, so tasks count
 in the kernel's search (`GET /v1/search`) and show in its mixed lists with an icon, the subject
@@ -81,7 +85,11 @@ no default view: the facets show as part of their task, the tray not at all.
 
 A task attached to another module's object is not cloned with that object: `tasks:Task` carries
 `@noClone`, and the kernel leaves the type out when the object also carries a type of another
-module without that marker. A clone of a subtask hangs at the same parent. Cloning needs the right to create every type taken
+module without that marker. Every facet that requires `tasks:Task` (`tasks:Deadline`,
+`tasks:Open`, `tasks:Escalation`) carries `@noClone` as well, so it goes out with the task; before
+0.8.0-alpha.6 the deadline stayed and the clone of such an object failed with 409
+`integrity.violated` (`tasks:Deadline requires tasks:Task`). A module that brings a facet of its
+own on `tasks:Task` gives it `@noClone` too, or such clones fail the same way. A clone of a subtask hangs at the same parent. Cloning needs the right to create every type taken
 over in the target room. The module needs no hook of its own: the kernel runs the create hooks
 with `clonedFrom` ([operations](operations.md#ontaskstep-object-hook)).
 
@@ -354,6 +362,8 @@ the module would keep for that rights holder.
 A weighted deadline: a facet (`@requires(Task)`) attached to a task, not an object of its own.
 The date is the task's `due`; the facet adds the direction, an advance reminder and what happens
 when the deadline passes.
+It carries `@noClone` (since 0.8.0-alpha.6): a clone carries no deadline, neither the clone of the
+task nor that of an object the task hangs at. Set it again on the copy where needed.
 
 | Attribute | Type | Meaning |
 |---|---|---|
