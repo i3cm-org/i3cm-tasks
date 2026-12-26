@@ -411,19 +411,7 @@ test("tasks:Task has a default view with checked icons, views of the module and 
   const statuses = types.match(/status!: Enum<([^>]+)>/)[1].match(/"([^"]+)"/g).map((v) => v.slice(1, -1));
   for (const k of Object.keys(ruleMap)) assert.ok(statuses.includes(k), `iconRule key ${k} is a status`);
   // every icon named is a plain vector file of i3cm/ui/icons/ in currentColor
-  const allowed = new Set(["svg", "g", "path", "circle", "ellipse", "line", "polyline", "polygon", "rect", "title", "desc"]);
-  for (const file of [icon, ...Object.values(ruleMap)]) {
-    assert.match(file, /^[A-Za-z0-9._-]+\.svg$/);
-    const svg = readFileSync(root + "i3cm/ui/icons/" + file, "utf8");
-    assert.ok(Buffer.byteLength(svg) <= 32 * 1024, `${file} at most 32 KiB`);
-    assert.match(svg, /^<svg xmlns="http:\/\/www\.w3\.org\/2000\/svg"[^>]*>/, `${file}: svg root`);
-    for (const m of svg.matchAll(/<\/?([A-Za-z:]+)/g)) assert.ok(allowed.has(m[1]), `${file}: element ${m[1]}`);
-    assert.doesNotMatch(svg, /\bstyle\b|\bon\w+=|<!|href|url\(/, `${file}: no style, handlers, DOCTYPE or references`);
-    for (const m of svg.matchAll(/\b(?:fill|stroke|color|stop-color)="([^"]*)"/g)) {
-      assert.ok(["currentColor", "none"].includes(m[1]), `${file}: colour ${m[1]}`);
-    }
-    assert.doesNotMatch(svg.replace(/<[^>]*>/g, ""), /\S/, `${file}: no text`);
-  }
+  for (const file of [icon, ...Object.values(ruleMap)]) checkIcon(file);
   // views: aspects of the module whose entry type is tasks:Task, each once
   const aspects = stripComments(readFileSync(root + "i3cm/aspects/tasks.ts", "utf8"));
   const views = def.match(/views:\s*\[([^\]]*)\]/)[1].match(/"([^"]+)"/g).map((v) => v.slice(1, -1));
@@ -451,4 +439,47 @@ test("tasks:Task has a default view with checked icons, views of the module and 
   // the versions in the package and the docs agree
   const version = stripComments(moduleTs).match(/version:\s*"([^"]+)"/)[1];
   assert.match(readFileSync(root + "CHANGELOG.md", "utf8"), new RegExp(`^## ${version.replace(/\./g, "\\.")} `, "m"));
+});
+
+/** A file of i3cm/ui/icons/ that the kernel's allowlist accepts: plain vector SVG in currentColor,
+ *  without style, handlers, references or text, at most 32 KiB. */
+function checkIcon(file) {
+  const allowed = new Set(["svg", "g", "path", "circle", "ellipse", "line", "polyline", "polygon", "rect", "title", "desc"]);
+  assert.match(file, /^[A-Za-z0-9._-]+\.svg$/);
+  const svg = readFileSync(root + "i3cm/ui/icons/" + file, "utf8");
+  assert.ok(Buffer.byteLength(svg) <= 32 * 1024, `${file} at most 32 KiB`);
+  assert.match(svg, /^<svg xmlns="http:\/\/www\.w3\.org\/2000\/svg"[^>]*>/, `${file}: svg root`);
+  for (const m of svg.matchAll(/<\/?([A-Za-z:]+)/g)) assert.ok(allowed.has(m[1]), `${file}: element ${m[1]}`);
+  assert.doesNotMatch(svg, /\bstyle\b|\bon\w+=|<!|href|url\(/, `${file}: no style, handlers, DOCTYPE or references`);
+  for (const m of svg.matchAll(/\b(?:fill|stroke|color|stop-color)="([^"]*)"/g)) {
+    assert.ok(["currentColor", "none"].includes(m[1]), `${file}: colour ${m[1]}`);
+  }
+  assert.doesNotMatch(svg.replace(/<[^>]*>/g, ""), /\S/, `${file}: no text`);
+}
+
+test("the work page main has a checked icon, its template and a title in both languages", () => {
+  const pages = block(moduleTs, "pages");
+  const defs = [...pages.matchAll(/\{\s*name:\s*"([^"]+)"([^}]*)\}/g)];
+  assert.equal(defs.length, 1, "one page");
+  const [, name, rest] = defs[0];
+  assert.equal(name, "main");
+  assert.match(rest, /level:\s*"work"/);
+  assert.match(rest, /title:\s*"[^"]+"/);
+  assert.doesNotMatch(rest, /requires/, "no requires: listed for everyone who sees the module");
+  const icon = rest.match(/icon:\s*"([^"]+)"/);
+  assert.ok(icon, "a work page needs an icon");
+  checkIcon(icon[1]);
+  const key = rest.match(/titleKey:\s*"([^"]+)"/)[1];
+  for (const lang of ["de", "en"]) {
+    const ftl = readFileSync(root + `i3cm/i18n/${lang}.ftl`, "utf8");
+    assert.match(ftl, new RegExp(`^${key} = \\S`, "m"), `${lang}: ${key}`);
+  }
+  // the page main is the template without data-name, with the same title and key
+  const html = readFileSync(root + "i3cm/ui/tasks.html", "utf8");
+  const tpl = [...html.matchAll(/<template data-page="tasks"([^>]*)>/g)];
+  assert.equal(tpl.length, 1, "one page template");
+  assert.doesNotMatch(tpl[0][1], /data-name=/);
+  assert.match(tpl[0][1], new RegExp(`data-title-key="${key}"`));
+  assert.match(tpl[0][1], new RegExp(`data-title="${rest.match(/title:\s*"([^"]+)"/)[1]}"`));
+  assert.match(stripComments(moduleTs), /import type \{[^}]*\bPageDef\b[^}]*\} from "@i3cm\/lib"/);
 });
