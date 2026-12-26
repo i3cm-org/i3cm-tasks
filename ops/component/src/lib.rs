@@ -113,6 +113,10 @@ impl Host for Kernel<'_> {
         parse(self.conn().transactions(&request.to_string()))
     }
 
+    fn blockers(&self, ids: &[String]) -> Result<Value, String> {
+        parse(self.conn().blockers(ids))
+    }
+
     fn elapsed_ms(&self) -> u64 {
         STARTED
             .with(|s| s.get())

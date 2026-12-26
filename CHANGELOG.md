@@ -42,6 +42,29 @@ works as in 0.8.0-alpha.3.
   object a module's account or another person deletes. A closed task goes with its object as before;
   whoever sees the task deletes it knowingly. Deleting a top task takes its subtasks along without
   this check (parts deleted with their whole run no hooks of their own).
+- Deleting the template of a series works again on kernels where references protect their target
+  (kernel 0.13.0-beta.1): such a kernel shows no ends of a deleted object, so the hook found no
+  occurrences and the delete was refused with 409 `object.referenced`. The hook now finds them
+  through the kernel's `blockers`, asked as the module's account, and unlinks `series` at those the
+  deleter may write, in the deleter's identity, in orders of 100 until none is left (at most 500
+  per delete, `UNLINK_MAX`, raised from 200, and none after 4 s of the call). On kernels that still
+  show the ends it reads them first, as before. A template whose occurrence the deleter may not
+  write (or cannot read) stays undeletable until that occurrence is unlinked: unlink `series` at
+  that occurrence first, or in the same order before the delete. The module's account does not
+  unlink for the deleter. A frozen occurrence keeps its reference and holds nothing back.
+- A task's rights alone no longer delete another module's object under the kernel's transition
+  rule for deleting (kernel 0.13.0-beta.1), where `may(id, "delete")` follows from the right on one
+  type the object has carried since its creation: a document created together with its task, or a
+  task to which a document was attached later, went with `delete` on `tasks:Task`. For an object
+  that carries another module's type (as the deleter or the module's account sees it), the guard
+  no longer counts `may(id, "delete")`; it passes only an identity that may delete one of those
+  types (`delete@<type>`) or that module's carrier, and refuses anyone else with
+  `tasks.delete_reserved`. An object with only this module's and the kernel's types stays
+  deletable by whoever the kernel lets delete it, frozen or not. A type the deleter cannot see is
+  now also found where the object is not frozen and the deleter or the module's account may write
+  every type it sees but not the whole object. Left to the kernel: a frozen object whose other
+  module's type neither the deleter nor the module's account can see; it is protected by the
+  kernel's rule and that module's own `delete` hook.
 - Writing `waitingFor` while the task's resulting status is not `waiting` is refused with
   `tasks.waiting_for_needs_waiting` (422, `params`: `id`, `status`) instead of answering `updated`
   and dropping the value. Write `status: "waiting"` in the same step. Sending back the value the task

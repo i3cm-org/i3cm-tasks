@@ -98,8 +98,9 @@ export const operations: OperationDef[] = [
    *  account and impersonates it only to tell whether it already runs as it. */
   { name: "freezeClosed", impersonates: ["system"] },
   /** Before a delete it reads the object and the deleter's account also as the module's account
-   *  (whose types the object carries, whose carrier deletes); it writes only in the deleter's
-   *  identity. */
+   *  (whose types the object carries, whose carrier deletes); after a template is deleted it asks
+   *  the kernel's `blockers` as the module's account to find the occurrences. It writes only in
+   *  the deleter's identity. */
   { name: "onTaskDelete", hookOnly: true, impersonates: ["system"] },
   { name: "unlinkRoleSeries", hookOnly: true },
   { name: "markOpenTasks", hookOnly: true },
@@ -124,10 +125,10 @@ export const hooks: HookDef[] = [
   { type: "tasks:Task", on: "detach", phase: "before", op: "onTaskStep" },
   { type: "tasks:Task", phase: "transaction", on: ["create", "update", "attach", "detach", "link", "part"], op: "checkTasks" },
   /** Before deleting an object that carries a task: deleting an object that carries types of other
-   *  modules needs the right to delete one of those (or that module's carrier); a task's rights
-   *  alone never delete another module's object. After a task is deleted, in the identity of the
-   *  order: deleting a template unlinks `series` at the occurrences the deleter may write, so the
-   *  series dissolves. */
+   *  modules needs the right to delete one of those (or that module's carrier), whatever the right
+   *  to delete the whole; a task's rights alone never delete another module's object. After a
+   *  task is deleted, in the identity of the order: deleting a template unlinks `series` at the
+   *  occurrences the deleter may write, so the series dissolves. */
   { type: "tasks:Task", on: "delete", phase: "before", op: "onTaskDelete" },
   { type: "tasks:Task", on: "delete", phase: "after", op: "onTaskDelete" },
   { filter: "@seriesRoot", on: "enter", op: "onSeriesStart" },

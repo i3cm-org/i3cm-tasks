@@ -109,6 +109,12 @@ pub trait Host {
     fn transactions(&self, request: &Value) -> Result<Value, String>;
     /// Milliseconds since the kernel started this call; module code has 10 s per call.
     fn elapsed_ms(&self) -> u64;
+    /// What would stand in the way of deleting `ids` if the open order deleted them now:
+    /// `{"blockers": [{"object", "type", "field", "target"}], "total", "more_hidden"}`, at most
+    /// 100 references from live objects the handle's identity may read (`total` the number it may
+    /// see). An id the order deleted already needs no read right. Read-only: the order goes on
+    /// unchanged.
+    fn blockers(&self, ids: &[String]) -> Result<Value, String>;
 }
 
 /// A module error as the kernel expects it: `error_id`, `description`, `hint`, `params` and an
@@ -3454,23 +3460,87 @@ fn check_open_task_seen(host: &dyn Host, id: &str, view: &Value) -> Result<(), S
     Ok(())
 }
 
+/// The types of other modules the object carries (not `tasks` nor `base`), with their namespace.
+fn foreign_types(view: &Value) -> Vec<&str> {
+    let listed = view["types"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .map(|t| &t["type"]);
+    let parts = view["parts"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .map(|p| &p["type"]);
+    let mut out: Vec<&str> = listed
+        .chain(parts)
+        .filter_map(Value::as_str)
+        .filter(|t| {
+            t.split_once(':')
+                .is_some_and(|(ns, _)| ns != "tasks" && ns != "base")
+        })
+        .collect();
+    out.sort_unstable();
+    out.dedup();
+    out
+}
+
+/// Whether an object that shows no type of another module to the identity or the module's account
+/// carries a type one of them cannot see, as far as the kernel's answers tell:
+///
+/// - `may(id, "delete")` is `false` though the identity may delete every type it sees
+///   (`hides_type_by` with `delete`; kernels that ask the right on every type, and on kernels with
+///   the transition rule an object whose original types the identity may not delete);
+/// - where `may(id, "delete")` is `true` and the object is not frozen: the identity, or the
+///   module's account, may write every type it sees but not the object as a whole
+///   (`hides_type_by` with `write`, which asks every type the object carries on any kernel).
+///
+/// A frozen object answers `write` with `false` whatever the rights: there a type nobody here can
+/// see is left to the kernel. A block on the object makes the whole `false` too, so `true` can
+/// also mean one; the kernel refuses deleting a blocked object as well.
+fn hides_type_for_delete(host: &dyn Host, id: &str, view: &Value) -> bool {
+    if !host.may(id, "delete").unwrap_or(false) {
+        return hides_type_by(host, id, view, "delete");
+    }
+    if is_frozen(view) {
+        return false;
+    }
+    if hides_type_by(host, id, view, "write") {
+        return true;
+    }
+    let Ok(carrier) = host.as_carrier("system") else {
+        return false;
+    };
+    carrier
+        .get(id)
+        .is_ok_and(|own| hides_type_by(carrier.as_ref(), id, &own, "write"))
+}
+
 /// Phase `before` of deleting an object that carries `tasks:Task`, on the state before the delete:
 /// the rights of a task alone never delete another module's object. Nothing here rests on `write`,
 /// which is `false` on a frozen object whatever the rights; a frozen object is deleted as any other.
 ///
-/// - Whoever may delete the object as a whole (`may(id, "delete")`: the right on every explicit
-///   type it carries, seen or not, which is what the kernel itself asks of a delete) deletes it.
-/// - Otherwise, an object that carries no type of another module (not `tasks`, not `base`) as the
-///   identity or the module's account sees it, and none the identity cannot see (`hides_type_by`
-///   with `delete`), is left to the kernel, which answers for the missing right itself.
-/// - An object that carries one passes for the carrier of another module whose type it carries
-///   (not the module's own account `tasks:system`), and for an identity that may delete one of the
-///   other types it sees (`may(id, "delete@<type>")`); anyone else gets `tasks.delete_reserved`,
-///   naming only the modules the identity sees, and `hidden: true` where it sees none of them.
+/// - An open task the identity cannot see is not deleted with its object (`check_open_task_seen`).
+/// - An object that carries a type of another module (not `tasks`, not `base`) as the identity or
+///   the module's account sees it passes only for the carrier of one of those modules (never the
+///   module's own account `tasks:system`) and for an identity that may delete one of those types
+///   (`may(id, "delete@<type>")`). `may(id, "delete")` does not count there: kernels with the
+///   transition rule for deleting answer it from one type the object has carried since its
+///   creation, so the right on `tasks:Task` alone would delete the other module's object (one
+///   created together with its task, or a task to which the other type was attached later).
+///   Anyone else gets `tasks.delete_reserved`, naming only the modules the identity sees, and
+///   `hidden: true` where it sees none of them.
+/// - An object that shows only types of this module and the kernel is left to the kernel, unless
+///   it carries a type the identity or the module's account cannot see (`hides_type_for_delete`):
+///   then `tasks.delete_reserved` with `hidden: true`. On a frozen object, a type of another module
+///   that neither the identity nor the module's account can see is left to the kernel's rule and
+///   that module's own `delete` hook: on kernels with the transition rule nothing here can tell it
+///   is there.
 ///
-/// So the guard refuses only deletes the kernel would refuse as well, and answers why. A part of a
-/// frozen whole deleted on its own is left to the kernel (`object.frozen`). Detaching `tasks:Task`
-/// (which runs the type's `delete` hooks too) is checked by `onTaskStep`, not here.
+/// So the guard refuses only deletes of another module's object that its rights do not cover, and
+/// answers why. A part of a frozen whole deleted on its own is left to the kernel
+/// (`object.frozen`). Detaching `tasks:Task` (which runs the type's `delete` hooks too) is checked
+/// by `onTaskStep`, not here.
 fn check_delete_before(host: &dyn Host, params: &Value) -> Result<(), String> {
     let (Some(id), Some("delete")) = (params["id"].as_str(), params["op"]["op"].as_str()) else {
         return Ok(());
@@ -3480,9 +3550,6 @@ fn check_delete_before(host: &dyn Host, params: &Value) -> Result<(), String> {
         return Ok(());
     };
     check_open_task_seen(host, id, &view)?;
-    if host.may(id, "delete").unwrap_or(false) {
-        return Ok(());
-    }
     // a part of a frozen whole: the kernel refuses deleting it on its own
     if is_frozen(&view)
         && first_end(&view, "parent")
@@ -3492,19 +3559,20 @@ fn check_delete_before(host: &dyn Host, params: &Value) -> Result<(), String> {
         return Ok(());
     }
     let carried = carried_view(host, id, &view);
-    let foreign = foreign_namespaces(&carried);
-    if foreign.is_empty() && !hides_type_by(host, id, &view, "delete") {
+    let foreign = foreign_types(&carried);
+    if foreign.is_empty() {
+        if hides_type_for_delete(host, id, &view) {
+            return Err(delete_reserved(id, foreign_namespaces(&view)));
+        }
         return Ok(());
     }
     // the carrier of another module on the object; never this module's own account, whose types
     // every such object carries, nor the kernel's `base`
-    if carrier_module(host).is_some_and(|m| m != "tasks" && foreign.contains(&m.as_str())) {
+    let namespaces = foreign_namespaces(&carried);
+    if carrier_module(host).is_some_and(|m| m != "tasks" && namespaces.contains(&m.as_str())) {
         return Ok(());
     }
-    let others = visible_types(&view)
-        .into_iter()
-        .filter(|t| !t.starts_with("tasks:") && !t.starts_with("base:"));
-    for t in others {
+    for t in foreign {
         if host.may(id, &format!("delete@{t}")).unwrap_or(false) {
             return Ok(());
         }
@@ -3517,46 +3585,63 @@ fn check_delete_before(host: &dyn Host, params: &Value) -> Result<(), String> {
 /// Occurrences unlinked per order of `onTaskDelete`.
 const UNLINK_BATCH: usize = 100;
 /// Most occurrences `onTaskDelete` looks at per delete; the rest are counted in `more`.
-pub const UNLINK_MAX: usize = 200;
+pub const UNLINK_MAX: usize = 500;
+/// Milliseconds into a call after which `onTaskDelete` looks at no further occurrence.
+pub const UNLINK_UNTIL_MS: u64 = 4_000;
 
-/// Object hook `onTaskDelete`, in the identity of the order. Phase `before`: guards deleting an
-/// object that carries types of other modules (`check_delete_before`). Phase `after` (a task was
-/// deleted): when the template of a series is deleted, the module unlinks `series` at its
-/// occurrences where the deleter may write them, so that no occurrence holds the deleted template;
-/// the occurrences stay as tasks of their own. The kernel ends the remaining links with the
-/// template (deleting an object ends its references at both ends); the hook only unlinks what an
-/// occurrence still shows, so it is a no-op where the kernel has done so already.
-///
-/// The hook never stands in the way of the delete: an end, an occurrence or a right it cannot read
-/// is passed over, an occurrence frozen or one the deleter may not write is left (named in `left`;
-/// a frozen one keeps its reference), and at most `UNLINK_MAX` occurrences are looked at (the rest
-/// counted in `more`, ended by the kernel). It sends only unlinkings the kernel's own checks clear:
-/// the link is still there, the occurrence is not frozen, the deleter may write it, and the delete
-/// has locked it already (an operation locks both ends of the references it changes), so no lock of
-/// another account meets the hook. An unlinking refused all the same fails the order, as any
-/// refused order of a hook does; nothing further is sent then.
-/// The template's generator goes with the template: it leaves `@seriesRoot` (`onSeriesEnd`), and a
-/// run of `advance` that finds no template removes it as well. Detaching `tasks:Task` (which runs
-/// the type's `delete` hooks too) changes nothing here. Answers `{changed, unlinked, left, more?}`.
-pub fn on_task_delete(host: &dyn Host, params: &Value) -> Result<Value, String> {
-    if params["phase"] == "before" {
-        check_delete_before(host, params)?;
-        return Ok(json!({ "changed": false }));
+/// What the hook after deleting a template did with its occurrences.
+#[derive(Default)]
+struct Dissolved {
+    unlinked: Vec<String>,
+    left: Vec<String>,
+    more: usize,
+    /// An unlinking was refused: the order fails, nothing more is sent.
+    failed: bool,
+}
+
+impl Dissolved {
+    fn full(&self, host: &dyn Host) -> bool {
+        self.unlinked.len() + self.left.len() >= UNLINK_MAX || host.elapsed_ms() >= UNLINK_UNTIL_MS
     }
-    let (Some(id), "delete") = (
-        params["id"].as_str(),
-        params["op"]["op"].as_str().unwrap_or(""),
-    ) else {
-        return Ok(json!({ "changed": false }));
-    };
-    // the kernel no longer shows the ends of the deleted object: nothing left to unlink
+
+    fn looked_at(&self, occ: &str) -> bool {
+        self.unlinked.iter().chain(&self.left).any(|o| o == occ)
+    }
+
+    /// Unlinks `series` at `todo` in the deleter's identity, at most `UNLINK_BATCH` per order.
+    fn unlink(&mut self, host: &dyn Host, todo: Vec<String>) {
+        for chunk in todo.chunks(UNLINK_BATCH) {
+            if self.failed {
+                self.left.extend(chunk.iter().cloned());
+                continue;
+            }
+            let ops: Vec<Value> = chunk
+                .iter()
+                .map(|o| json!({ "op": "unlink", "id": o, "end": "series" }))
+                .collect();
+            if host.order(&json!(ops)).is_err() {
+                // the kernel fails the order with its own error; nothing more is sent
+                self.left.extend(chunk.iter().cloned());
+                self.failed = true;
+                continue;
+            }
+            self.unlinked.extend(chunk.iter().cloned());
+        }
+    }
+}
+
+/// The occurrences the deleted template's end `occurrences` still shows (kernels that end the links
+/// of a deleted object, or show its ends): those still linked to it, not frozen, that the deleter
+/// may write are unlinked; the others are left.
+fn dissolve_by_ends(host: &dyn Host, id: &str, out: &mut Dissolved) {
+    // kernels where references protect their target show no ends of the deleted object
     let occurrences = all_ends(host, id, "occurrences").unwrap_or_default();
     let mut todo = vec![];
-    let mut left = vec![];
-    let mut more = 0;
     for occ in occurrences {
-        if todo.len() + left.len() >= UNLINK_MAX {
-            more += 1;
+        if out.unlinked.len() + out.left.len() + todo.len() >= UNLINK_MAX
+            || host.elapsed_ms() >= UNLINK_UNTIL_MS
+        {
+            out.more += 1;
             continue;
         }
         // deleted in the same order, or not readable: nothing the deleter can do
@@ -3569,30 +3654,113 @@ pub fn on_task_delete(host: &dyn Host, params: &Value) -> Result<Value, String> 
         }
         // a reference from a frozen object holds nothing back, and cannot be ended
         if is_frozen(&view) {
-            left.push(occ);
+            out.left.push(occ);
             continue;
         }
         match host.may(&occ, &format!("write@{TASK}")) {
             Ok(true) => todo.push(occ),
-            _ => left.push(occ),
+            _ => out.left.push(occ),
         }
     }
-    let mut unlinked = vec![];
-    for chunk in todo.chunks(UNLINK_BATCH) {
-        let ops: Vec<Value> = chunk
-            .iter()
-            .map(|o| json!({ "op": "unlink", "id": o, "end": "series" }))
+    out.unlink(host, todo);
+}
+
+/// The occurrences that still stand in the way of the delete, as the kernel's `blockers` names
+/// them (kernels where references protect their target): asked as the module's account, which
+/// reads every occurrence, at most 100 per answer, again after each round of unlinking until no
+/// occurrence is left that was not looked at. Only the references `series` of `tasks:Task` count;
+/// those the deleter may write are unlinked in the deleter's identity, the others are left: they
+/// keep standing in the way, and the kernel refuses the delete with `object.referenced`. An answer
+/// the hook cannot read ends the search.
+fn dissolve_by_blockers(host: &dyn Host, id: &str, out: &mut Dissolved) {
+    let carrier = host.as_carrier("system").ok();
+    let finder: &dyn Host = carrier.as_deref().unwrap_or(host);
+    let ids = [id.to_string()];
+    while !out.failed && !out.full(host) {
+        let Ok(answer) = finder.blockers(&ids) else {
+            return;
+        };
+        let fresh: Vec<String> = answer["blockers"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter(|b| b["type"] == TASK && b["field"] == "series" && b["target"] == id)
+            .filter_map(|b| b["object"].as_str())
+            .filter(|o| !out.looked_at(o))
+            .map(String::from)
             .collect();
-        if host.order(&json!(ops)).is_err() {
-            // the kernel fails the order with its own error; nothing more is sent
-            left.extend(chunk.iter().cloned());
-            break;
+        if fresh.is_empty() {
+            return;
         }
-        unlinked.extend(chunk.iter().cloned());
+        let left_before = out.left.len();
+        let mut todo = vec![];
+        let mut seen = 0;
+        for occ in fresh {
+            if out.unlinked.len() + out.left.len() + todo.len() >= UNLINK_MAX
+                || host.elapsed_ms() >= UNLINK_UNTIL_MS
+            {
+                break;
+            }
+            seen += 1;
+            match host.may(&occ, &format!("write@{TASK}")) {
+                Ok(true) => todo.push(occ),
+                _ => out.left.push(occ),
+            }
+        }
+        let total = answer["total"].as_u64().unwrap_or(0) as usize;
+        out.unlink(host, todo);
+        if out.full(host) {
+            // what the kernel counted beyond the occurrences left before and those looked at now
+            out.more = total.saturating_sub(left_before + seen);
+            return;
+        }
     }
-    let mut out = json!({ "changed": !unlinked.is_empty(), "unlinked": unlinked, "left": left });
-    if more > 0 {
-        out["more"] = json!(more);
+}
+
+/// Object hook `onTaskDelete`, in the identity of the order. Phase `before`: guards deleting an
+/// object that carries types of other modules (`check_delete_before`). Phase `after` (a task was
+/// deleted): when the template of a series is deleted, the module unlinks `series` at its
+/// occurrences where the deleter may write them, so that no occurrence holds the deleted template;
+/// the occurrences stay as tasks of their own.
+///
+/// The hook finds the occurrences at the template's end `occurrences` where the kernel still shows
+/// it (`dissolve_by_ends`; kernels that end the links of a deleted object leave nothing there),
+/// then through the kernel's `blockers` (`dissolve_by_blockers`; kernels where references protect
+/// their target, which show no ends of a deleted object and refuse the order at its end while a
+/// live reference points at it). An occurrence the deleter may not write is not unlinked, not even
+/// by the module's account: it keeps standing in the way, and such a kernel refuses the delete
+/// (`object.referenced`) until someone who may write it unlinks `series` there. A frozen occurrence
+/// keeps its reference, which holds nothing back.
+///
+/// The hook never stands in the way of the delete itself: an end, an answer, an occurrence or a
+/// right it cannot read is passed over, an occurrence frozen or one the deleter may not write is
+/// left (named in `left`), and at most `UNLINK_MAX` occurrences are looked at, none after
+/// `UNLINK_UNTIL_MS` (the rest counted in `more`). It sends only unlinkings the kernel's own checks
+/// clear (the link is there, the occurrence is not frozen, the deleter may write it); one refused
+/// all the same (a lock of another account) fails the order, as any refused order of a hook does,
+/// and nothing further is sent then. The template's generator goes with the template: it leaves
+/// `@seriesRoot` (`onSeriesEnd`), and a run of `advance` that finds no template removes it as well.
+/// Detaching `tasks:Task` (which runs the type's `delete` hooks too) changes nothing here. Answers
+/// `{changed, unlinked, left, more?}`.
+pub fn on_task_delete(host: &dyn Host, params: &Value) -> Result<Value, String> {
+    if params["phase"] == "before" {
+        check_delete_before(host, params)?;
+        return Ok(json!({ "changed": false }));
+    }
+    let (Some(id), "delete") = (
+        params["id"].as_str(),
+        params["op"]["op"].as_str().unwrap_or(""),
+    ) else {
+        return Ok(json!({ "changed": false }));
+    };
+    let mut done = Dissolved::default();
+    dissolve_by_ends(host, id, &mut done);
+    if done.more == 0 {
+        dissolve_by_blockers(host, id, &mut done);
+    }
+    let mut out = json!({ "changed": !done.unlinked.is_empty(), "unlinked": done.unlinked, "left": done.left });
+    if done.more > 0 {
+        out["more"] = json!(done.more);
     }
     Ok(out)
 }
@@ -3760,6 +3928,10 @@ impl Host for Counted<'_> {
     }
     fn elapsed_ms(&self) -> u64 {
         self.inner.elapsed_ms()
+    }
+    fn blockers(&self, ids: &[String]) -> Result<Value, String> {
+        self.read();
+        self.inner.blockers(ids)
     }
 }
 

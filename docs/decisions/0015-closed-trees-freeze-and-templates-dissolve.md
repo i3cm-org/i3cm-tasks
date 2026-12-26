@@ -47,13 +47,23 @@ deleter's rights.
    target (checked at the end of the order, after the delete hooks), this frees the template;
    occurrences the deleter may not write keep holding it, and a dry run of the order names them.
    The occurrences stay as single tasks; the generator goes with the template.
+   *(Refined in 0.8.0-alpha.4: kernels where references protect their target show no ends of a
+   deleted object and leave its links standing. There the hook finds the occurrences through the
+   kernel's `blockers`, asked as the module's account, and still unlinks only those the deleter
+   may write, in the deleter's identity. A template whose occurrence the deleter may not write
+   stays undeletable until `series` is unlinked at that occurrence.)*
 5. A task's rights alone never delete another module's object. Before an object that carries
    `tasks:Task` is deleted, `onTaskDelete` asks that the deleter may delete the object as a whole,
    or one of its types outside `tasks` and `base`, or is the carrier of a module whose type it
    carries; a type the deleter cannot see counts as another module's (the refusal then says that a
    hidden type holds the delete back, `hidden: true`, rather than naming no module). The check rests on the right
    to delete, not on `write`, so frozen objects are judged like any other. This holds also where
-   the kernel lets a right on one type of an object delete the whole object. For the same reason the workers' `delete` and the module account's
+   the kernel lets a right on one type of an object delete the whole object. *(Refined in
+   0.8.0-alpha.4: under the kernel's transition rule `may(id, "delete")` follows from one type the
+   object has carried since its creation, so it no longer counts for an object that carries
+   another module's type; only the right to delete one of those types or that module's carrier
+   does. A frozen object whose other module's type neither the deleter nor the module's account
+   can see is left to the kernel's rule and that module's own `delete` hook.)* For the same reason the workers' `delete` and the module account's
    `freeze` are given only in the module's rooms `tasks` and `tasks-trays`, not at `root`.
 6. The record of an escalation names its targets as text, not as references, so it holds nobody back
    from being deleted ([0007](0007-escalation-model.md), since 0.8.0-alpha.2).

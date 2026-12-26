@@ -12,7 +12,7 @@ code is in the kernel's
 | `advance` | the generator of each series, hourly | `advance` |
 | `escalate` | the schedule, hourly, as `tasks:system` only (`impersonates: ["system"]`, to tell that identity) | `escalate` |
 | `freezeClosed` | the schedule, hourly, as `tasks:system` only (`impersonates: ["system"]`, to tell that identity) | `freeze_closed` |
-| `onTaskDelete` | object hook only (`hookOnly`, `impersonates: ["system"]`, to read the object and the deleter's account also as the module's account): `tasks:Task`, phases `before` and `after`, on `delete` | `on_task_delete` |
+| `onTaskDelete` | object hook only (`hookOnly`, `impersonates: ["system"]`, to read the object and the deleter's account also as the module's account, and to ask the kernel's `blockers` as it after a template is deleted): `tasks:Task`, phases `before` and `after`, on `delete` | `on_task_delete` |
 | `onTaskStep` | object hook only (`hookOnly`, `impersonates: ["system"]`): `tasks:Task`, phase `after`, on `create`, `update`, `attach`, `detach`, and `link` at the ends `parent` and `subtasks`; phase `before` on `update` and `detach` (only reads) | `on_task_step` |
 | `checkTasks` | transaction hook only (`hookOnly`): `tasks:Task`, phase `transaction`, on `create`, `update`, `attach`, `detach`, `link` and `part` | `check_tasks` |
 | `onSeriesStart` | filter hook only (`hookOnly`): `@seriesRoot`, `enter` | `on_series_start` |
@@ -284,66 +284,89 @@ its name. Answer `{"changed": true | false}`.
 
 **Before deleting an object that carries `tasks:Task`**, on the state before the delete, in the
 identity of the order: a task's rights alone never delete another module's object. The check rests
-on the right to delete, never on `write` (which is `false` on a frozen object whatever the rights),
-so a frozen object is judged like any other.
+on the right to delete, never on `write` alone (which is `false` on a frozen object whatever the
+rights), so a frozen object is judged like any other.
 
-- Whoever may delete the object as a whole (`may(id, "delete")`: the right on every explicit type
-  the object carries, also types the deleter cannot see; the kernel asks the same of a delete)
-  deletes it. A frozen task of the module's own is deleted by whoever may delete it.
-- Otherwise, an object that carries no type of another module (outside `tasks` and the kernel's
-  `base`), as the deleter or the module's account sees it, and none the deleter cannot see, is left
-  to the kernel, which answers for the missing right itself (`rights.denied`).
 - An open task does not go unseen: deleting an object with an open task (not `done`, not
   `cancelled`) is refused with `tasks.open_task_hidden` (422, `params`: `id`, nothing of the task)
   when the deleter cannot see `tasks:Task` on it, for instance a module's account deleting its
   own object or a person without a right on tasks. This comes first, before every other check.
   Whoever sees the task deletes it knowingly; a closed task goes with its object.
-- A type the deleter cannot see is found without reading it: the deleter holds `delete` on every
-  type it sees (`may(id, "delete@<type>")`), but not on the object as a whole. A block on the object
-  makes the whole `false` as well and is answered the same way; the kernel would refuse such a
-  delete too.
-- An object that carries another module's type is deleted by an identity that may delete one of
-  the other types it sees (`may(id, "delete@<type>")`, `base` types not counted), or by the carrier
-  of another module whose type the object carries. The module's own account `tasks:system` is no
-  such carrier: its rights on tasks never delete another module's object either. Anyone else gets
-  `tasks.delete_reserved` (422, `params`: `id`, `modules` with only the modules the deleter sees).
-  Where the deleter sees none of them, what holds the delete back is a type on the object the
-  deleter cannot see (another module's or the kernel's, such as `base:Person` without the right
-  to read it): `params` then carry `hidden: true`, and the message says so.
+- An object that carries another module's type (outside `tasks` and the kernel's `base`), as the
+  deleter or the module's account sees it, is deleted only by an identity that may delete one of
+  those types (`may(id, "delete@<type>")`) or by the carrier of a module whose type the object
+  carries. The right to delete the object as a whole (`may(id, "delete")`) does not count here:
+  under the kernel's transition rule for deleting (kernel 0.13) it follows from the right on one
+  type the object has carried since its creation, so `delete` on `tasks:Task` alone would delete a
+  document created together with its task, or a task to which a document was attached later,
+  document and all. The module's own account `tasks:system` is no such carrier: its rights on
+  tasks never delete another module's object either. Anyone else gets `tasks.delete_reserved`
+  (422, `params`: `id`, `modules` with only the modules the deleter sees). Where the deleter sees
+  none of them, `params` carry `hidden: true`, and the message says that a type the deleter
+  cannot see holds the delete back.
+- An object that shows only types of this module and the kernel is left to the kernel: whoever
+  the kernel lets delete it deletes it, a frozen task of the module's own included; a missing right
+  is the kernel's answer (`rights.denied`). The exception is an object that carries a type the
+  deleter or the module's account cannot see, found without reading it:
+  - the deleter holds `delete` on every type it sees (`may(id, "delete@<type>")`) but not on the
+    object as a whole; or
+  - the object is not frozen, and the deleter, or the module's account, may write every type it
+    sees but not the object as a whole (`write` asks every type the object carries).
+
+  Such a delete gets `tasks.delete_reserved` with `hidden: true` (another module's type or the
+  kernel's, such as `base:Person` without the right to read it). A block on the object makes the
+  whole `false` as well and is answered the same way; the kernel refuses such a delete too.
+- **Left to the kernel:** a frozen object whose other module's type neither the deleter nor the
+  module's account can see. On a frozen object `write` says nothing, and under the transition rule
+  `delete` does not tell a hidden type either; such an object is protected only by the kernel's
+  rule and by that module's own `delete` hook.
 - A part of a frozen whole deleted on its own is left to the kernel, which refuses it
   (`object.frozen`).
 - Detaching `tasks:Task` (which runs the type's `delete` hooks too) is not checked here but by
   `onTaskStep` (`tasks.part_reserved`).
-- So the check refuses only deletes the kernel would refuse as well, and says why.
 - Deleting a top task deletes the subtasks under it with it, as parts of the whole, at every level.
   That includes old subtasks on another module's object, from before subtasks there were refused;
   parts deleted with a whole run no hooks of their own, so the check does not see them.
 
 **After a task is deleted**, in the identity of the order. When a template is deleted, the module
-unlinks its occurrences from the series where the deleter may write them; the kernel ends the
-remaining links with the template (deleting an object ends its references at both ends). The hook
-reads the occurrences the template still shows and appends an `unlink` of `series`
-(`{"op": "unlink", "id": <occurrence>, "end": "series"}`) for each one that still shows the link,
-is not frozen and that the deleter may write (`write@tasks:Task`), in orders of 100. Where the
-kernel has ended the links already, it sends nothing. The occurrences stay as tasks of their own;
-the generator is removed by `onSeriesEnd` (the template leaves `@seriesRoot`), and a run of
-`advance` that finds no template removes it as well. There is no separate step "dissolve a series".
+unlinks its occurrences from the series where the deleter may write them, appending
+`{"op": "unlink", "id": <occurrence>, "end": "series"}` to the deleting order, in orders of 100.
+The occurrences stay as tasks of their own; the generator is removed by `onSeriesEnd` (the template
+leaves `@seriesRoot`), and a run of `advance` that finds no template removes it as well. There is
+no separate step "dissolve a series". The hook finds the occurrences in two ways:
 
-- The hook never stands in the way of the delete (the kernel itself still may, see below): an end,
-  an occurrence or a right it cannot read is passed over; a frozen occurrence, and one the deleter may not write, is left as it is and
-  named in `left`.
-- It looks at no more than 200 occurrences per delete (`UNLINK_MAX`); the rest are counted in
-  `more`. Where deleting ends all references, the kernel ends their links with the template.
-- It sends only unlinkings the kernel's own checks clear; the delete locks the occurrences itself
-  (an operation locks both ends of the references it changes). Where someone else holds a lock on
-  an occurrence, the kernel refuses the delete of the template as a whole (409 `lock.held`, with
-  the `id` of the locked occurrence) before the hook runs: delete it again once the lock is gone.
-  An unlinking refused all the same fails the order, as any refused order of a hook does.
-- On kernels where references protect their target, the check runs on the end state of the order,
-  after the delete hooks: the unlinking frees the template, while occurrences the deleter may not
-  write (or beyond `UNLINK_MAX`) keep holding it and the delete is refused. A dry run of the order
-  (hooks run with it) shows the exact outcome; a list of blockers taken before the order names
-  every occurrence, as it sees the state before the hooks.
+1. **The template's end `occurrences`**, where the kernel still shows it: each occurrence that
+   still shows the link, is not frozen and that the deleter may write (`write@tasks:Task`) is
+   unlinked. On kernels that end the references of a deleted object at both ends nothing is left
+   there, and nothing is sent.
+2. **The kernel's `blockers`**, on kernels where references protect their target (kernel 0.13):
+   such a kernel shows no ends of a deleted object, leaves its links standing and refuses the
+   order at its end, after the delete hooks, with 409 `object.referenced` while a live reference
+   points at it. The hook asks `blockers([template])` as the module's account (which reads every
+   occurrence; the answer names at most 100), takes the references `series` of `tasks:Task`,
+   unlinks those the deleter may write in the deleter's identity, and asks again until no
+   occurrence is left that it has not looked at.
+
+An occurrence the deleter may not write (or cannot read) is not unlinked, not even by the module's
+account: it keeps pointing at the template, and a kernel where references protect their target
+refuses the delete of the template (`object.referenced`, naming that occurrence where the deleter
+may read it). Such a template stays undeletable until `series` is unlinked at that occurrence:
+someone who may write it unlinks it first, or in the same order before the delete
+(`[{"op": "unlink", "id": <occurrence>, "end": "series"}, {"op": "delete", "id": <template>}]`).
+A frozen occurrence keeps its reference, which holds nothing back.
+
+- The hook never stands in the way of the delete (the kernel itself still may, see above): an end,
+  an answer, an occurrence or a right it cannot read is passed over; a frozen occurrence, and one
+  the deleter may not write, is left as it is and named in `left`.
+- It looks at no more than 500 occurrences per delete (`UNLINK_MAX`), and at none after 4 s of the
+  call; the rest are counted in `more`. On kernels where references protect their target those
+  keep the template from being deleted; delete it again, and each delete gets further.
+- It sends only unlinkings the kernel's own checks clear (the link is there, the occurrence is not
+  frozen, the deleter may write it). One refused all the same, for instance where someone else
+  holds a lock on an occurrence, fails the order, as any refused order of a hook does (409
+  `lock.held`): delete the template again once the lock is gone.
+- A dry run of the order (hooks run with it) shows the exact outcome; a list of blockers taken
+  before the order names every occurrence, as it sees the state before the hooks.
 - Detaching `tasks:Task` (which runs the type's `delete` hooks as well) changes nothing:
   `{"changed": false}`.
 - A template deleted along with its parent task (as a part of the whole) runs no hook of its own
@@ -819,7 +842,7 @@ with `more: true` and `state: {since}` while it goes on and `deferred` when it l
 | `tasks.module_account_only` | 422 | `escalate` or `freezeClosed` run by any identity but the module's account `tasks:system` |
 | `tasks.waiting_for_needs_waiting` | 422 | `waitingFor` written with a new value while the task's resulting status is not `waiting` (`params`: `id`, `status`); write `status: "waiting"` in the same step |
 | `tasks.open_task_hidden` | 422 | an object with an open task deleted by an identity that cannot see `tasks:Task` on it (`params`: `id`); close or detach the task first, or let someone who sees it delete the object |
-| `tasks.delete_reserved` | 422 | an object that carries types of other modules deleted by an identity that may not delete it as a whole, may delete none of those types and is no carrier of those modules (`params`: `id`, `modules` the caller sees; `hidden: true` where the caller sees none of them, so a type it cannot see holds the delete back) |
+| `tasks.delete_reserved` | 422 | an object that carries types of other modules deleted by an identity that may delete none of those types and is no carrier of those modules, whatever its right to delete the object as a whole; or an object that carries a type the identity or the module's account cannot see (`params`: `id`, `modules` the caller sees; `hidden: true` where the caller sees none of them, so a type it cannot see holds the delete back) |
 | `tasks.part_not_allowed` | 422 | the task part of another module's object was hung under a task (`params`: `id`, `type`, `parent`) |
 | `tasks.subtask_not_allowed` | 422 | a subtask was hung under the task of another module's object (`params`: `id`, `type`, `subtask`) |
 | `tasks.escalation_reserved` | 422 | `tasks:Escalation` updated by someone other than the module's account; detaching it stays open (`params`: `id`) |
