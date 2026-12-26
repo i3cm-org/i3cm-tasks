@@ -36,6 +36,8 @@ const ROOM_TASKS: &str = "room-tasks";
 const ROOM_TRAYS: &str = "room-trays";
 const SYSTEM: &str = "tasks:system";
 const HOLDER: &str = "base:Carrier";
+/// The ends of `tasks:Task` marked `@weak`: they protect no target, a delete ends their links.
+const WEAK_ENDS: [&str; 4] = ["assignees", "escalateTo", "concerns", "editor"];
 const GROUP: &str = "base:Group";
 const ASSIGNMENT: &str = "base:Assignment";
 const PROFILE: &str = "base:Profile";
@@ -769,13 +771,7 @@ impl Kernel {
     fn check_deleted_refs(&self) -> Result<(), String> {
         let objects = self.objects.borrow();
         for id in self.deleted_in_order.borrow().iter() {
-            let by = objects.iter().find(|(_, o)| {
-                o["frozen"] != json!(true)
-                    && o["references"].as_object().is_some_and(|ends| {
-                        ends.values()
-                            .any(|l| l.as_array().is_some_and(|a| a.iter().any(|x| x == id)))
-                    })
-            });
+            let by = objects.iter().find(|(_, o)| Kernel::protects(o, id));
             if let Some((by, _)) = by {
                 return Err(json!({ "error_id": "object.referenced", "status": 409, "params": { "id": id, "by": by } }).to_string());
             }
@@ -983,6 +979,40 @@ impl Kernel {
 
     fn bump(o: &mut Value) {
         o["_version"] = json!(o["_version"].as_u64().unwrap_or(0) + 1);
+    }
+
+    /// Whether `o` holds a link to `id` that protects it: any end but the weak ones of a task.
+    fn protects(o: &Value, id: &str) -> bool {
+        o["frozen"] != json!(true)
+            && o["references"].as_object().is_some_and(|ends| {
+                ends.iter().any(|(end, l)| {
+                    !WEAK_ENDS.contains(&end.as_str())
+                        && l.as_array().is_some_and(|a| a.iter().any(|x| x == id))
+                })
+            })
+    }
+
+    /// A delete ends the weak links to `id` held by live objects that are not frozen: each holder
+    /// gets a version, no hook runs.
+    fn end_weak_links(&self, id: &str) {
+        for o in self.objects.borrow_mut().values_mut() {
+            if o["frozen"] == json!(true) {
+                continue;
+            }
+            let mut ended = false;
+            if let Some(ends) = o["references"].as_object_mut() {
+                for end in WEAK_ENDS {
+                    if let Some(a) = ends.get_mut(end).and_then(Value::as_array_mut) {
+                        let n = a.len();
+                        a.retain(|x| x != id);
+                        ended |= a.len() != n;
+                    }
+                }
+            }
+            if ended {
+                Kernel::bump(o);
+            }
+        }
     }
 
     // ---------- rooms and rights ----------
@@ -1910,14 +1940,9 @@ impl<'a> As<'a> {
         }
         if k.refs_block_delete {
             let objects = k.objects.borrow();
-            let by = objects.iter().find(|(other, o)| {
-                other.as_str() != id
-                    && o["frozen"] != json!(true)
-                    && o["references"].as_object().is_some_and(|ends| {
-                        ends.values()
-                            .any(|l| l.as_array().is_some_and(|a| a.iter().any(|x| x == id)))
-                    })
-            });
+            let by = objects
+                .iter()
+                .find(|(other, o)| other.as_str() != id && Kernel::protects(o, id));
             if let Some((by, _)) = by {
                 return Err(json!({ "error_id": "object.referenced", "status": 409, "params": { "id": id, "by": by } }).to_string());
             }
@@ -2392,7 +2417,9 @@ impl<'a> As<'a> {
                     k.placements.borrow_mut().remove(&id);
                     // deleting an object ends its references at both ends (unless the test
                     // models references that protect their target)
-                    if !k.refs_block_at_end && !k.refs_block_delete {
+                    if k.refs_block_at_end || k.refs_block_delete {
+                        k.end_weak_links(&id);
+                    } else {
                         for o in k.objects.borrow_mut().values_mut() {
                             if let Some(ends) = o["references"].as_object_mut() {
                                 for l in ends.values_mut() {
@@ -7365,6 +7392,10 @@ fn shared_object(id: &str, types: &[&str]) -> Value {
 fn the_task_of_another_modules_object_is_attached_and_detached_only_by_its_modules() {
     let drone = json!({ "id": "dms-drone", "parts": [{ "type": "base:Registered",
         "attributes": { "key": "dms:drone:intake" } }], "references": {}, "_version": 1 });
+    // a drone account a tenant made itself, under a login that looks like a form's: the kernel
+    // registers none, so it counts as no carrier
+    let lookalike = json!({ "id": "lookalike-drone", "parts": [{ "type": "base:Account",
+        "attributes": { "login": "drone:dms:intake" } }], "references": {}, "_version": 1 });
     let mut k = Kernel::with(vec![
         shared_object("doc", &["dms:Document", "tpl:Rendering"]),
         shared_object("mail", &["mail:Mail", "dms:Document"]),
@@ -7374,6 +7405,7 @@ fn the_task_of_another_modules_object_is_attached_and_detached_only_by_its_modul
         carrier("mail-carrier", "mail"),
         carrier("crm-carrier", "crm"),
         drone,
+        lookalike,
         other("p1"),
     ]);
     // nobody here may write the whole objects: the modules' carriers only write their own types
@@ -7384,6 +7416,7 @@ fn the_task_of_another_modules_object_is_attached_and_detached_only_by_its_modul
         "mail-carrier",
         "crm-carrier",
         "dms-drone",
+        "lookalike-drone",
     ]
     .into();
     let attach =
@@ -7406,6 +7439,7 @@ fn the_task_of_another_modules_object_is_attached_and_detached_only_by_its_modul
         assert!(by("tpl-carrier", "doc").is_ok());
         assert!(by("dms-carrier", "doc").is_ok());
         assert!(by("dms-drone", "doc").is_ok());
+        assert_eq!(err_id(by("lookalike-drone", "doc")), "tasks.part_reserved");
         // a person, or a module the object has nothing of
         assert_eq!(err_id(by("p1", "doc")), "tasks.part_reserved");
         assert_eq!(err_id(by("crm-carrier", "doc")), "tasks.part_reserved");
@@ -8481,16 +8515,107 @@ fn deleting_a_target_named_in_an_escalation_is_not_blocked() {
     assert_eq!(run_escalate(&k)["escalated"], json!(["t"]));
     assert_eq!(escalation(&k, "t")["escalationTargets"], json!(["e"]));
     let delete = json!([{ "op": "delete", "id": "e" }]);
-    // the references of the task protect the target; the record of the escalation does not
-    assert_eq!(err_id(k.order_as("admin", &delete)), "object.referenced");
-    k.order_as(
-        "worker",
-        &json!([{ "op": "unlink", "id": "t", "end": "escalateTo" }, { "op": "unlink", "id": "t", "end": "assignees" }]),
-    )
-    .unwrap();
+    // `escalateTo` and `assignees` are weak: the delete ends both links; the record names the
+    // target as text and keeps it
+    let version = k.obj("t")["_version"].clone();
     k.order_as("admin", &delete).unwrap();
     assert!(!k.objects.borrow().contains_key("e"));
+    assert_eq!(k.obj("t")["references"]["escalateTo"], json!([]));
+    assert_eq!(k.obj("t")["references"]["assignees"], json!([]));
+    assert_ne!(k.obj("t")["_version"], version);
     assert_eq!(escalation(&k, "t")["escalationTargets"], json!(["e"]));
+}
+
+#[test]
+fn deleting_an_assignee_or_a_concerned_object_ends_only_its_link() {
+    for at_end in [false, true] {
+        let mut k = world();
+        if at_end {
+            k.refs_block_at_end = true;
+        } else {
+            k.refs_block_delete = true;
+        }
+        k.profiles
+            .insert("admin", vec![(vec!["read", "delete"], vec![HOLDER])]);
+        k.assign("admin", "admin", ROOT);
+        k.add_task(
+            "t",
+            "r1",
+            json!({ "subject": "s", "status": "open" }),
+            json!({ "assignees": ["h", "m"], "escalateTo": ["e"], "concerns": ["n"], "editor": ["h"] }),
+        );
+        k.add_task(
+            "lone",
+            "r1",
+            json!({ "subject": "s", "status": "in_progress" }),
+            json!({ "assignees": ["h"] }),
+        );
+        // a frozen task keeps its link, which protects nothing
+        k.add_task(
+            "old",
+            "r1",
+            json!({ "subject": "s", "status": "done" }),
+            json!({ "assignees": ["h"] }),
+        );
+        k.objects.borrow_mut().get_mut("old").unwrap()["frozen"] = json!(true);
+        k.order_as("admin", &json!([{ "op": "delete", "id": "h" }]))
+            .unwrap();
+        // in a list only the link to the deleted target ends
+        assert_eq!(
+            k.obj("t")["references"]["assignees"],
+            json!(["m"]),
+            "{at_end}"
+        );
+        assert_eq!(k.obj("t")["references"]["editor"], json!([]));
+        assert_eq!(k.obj("t")["references"]["escalateTo"], json!(["e"]));
+        // a task that lost its last assignee stays open, with its marker; the module adds nobody
+        assert_eq!(k.obj("lone")["references"]["assignees"], json!([]));
+        assert_eq!(k.attr("lone", "status"), "in_progress");
+        assert!(part(&k.obj("lone"), OPEN).is_some());
+        assert_eq!(k.obj("old")["references"]["assignees"], json!(["h"]));
+        // any object the task is about: its delete ends `concerns`
+        k.order_as("admin", &json!([{ "op": "delete", "id": "n" }]))
+            .unwrap();
+        assert_eq!(k.obj("t")["references"]["concerns"], json!([]));
+        // a series link is no weak end: the occurrence still protects its template
+        k.add_task(
+            "tpl",
+            "r1",
+            json!({ "subject": "s", "status": "open" }),
+            json!({}),
+        );
+        k.add_task(
+            "occ",
+            "r1",
+            json!({ "subject": "s", "status": "open" }),
+            json!({ "series": ["tpl"] }),
+        );
+        assert!(Kernel::protects(&k.obj("occ"), "tpl"));
+        assert!(!Kernel::protects(&k.obj("t"), "m"));
+    }
+}
+
+#[test]
+fn an_attached_task_whose_last_assignee_the_kernel_unlinked_passes_the_end_check() {
+    // the kernel ends a weak link without hooks; should the order's check see the task, it
+    // finds nothing to refuse: only attaching a task needs someone responsible
+    let k = Kernel::with(vec![opened(attached(
+        "doc",
+        "dms:Document",
+        json!({ "subject": "s", "status": "open" }),
+        json!({ "assignees": [] }),
+    ))]);
+    for kinds in [&["unlink"][..], &["reference"][..], &[][..]] {
+        assert!(
+            check_end(&k, json!([entry("doc", kinds)])).is_ok(),
+            "{kinds:?}"
+        );
+    }
+    // attaching it so is refused, as before
+    assert_eq!(
+        err_id(check_end(&k, json!([attached_entry("doc")]))),
+        "tasks.no_responsible"
+    );
 }
 
 #[test]

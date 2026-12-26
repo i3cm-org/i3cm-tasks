@@ -29,8 +29,8 @@ The kernel's documentation explains the concepts these pages build on:
 
 ## State
 
-These pages describe module version 0.8.0-alpha.5, a pre-release for kernel 0.13.0-beta.1 or
-later (features `clone` and `blockers`; see the [CHANGELOG](../CHANGELOG.md)). Since 0.7.0 other
+These pages describe module version 0.8.0-alpha.6, a pre-release for kernel 0.13.0-beta.2 or
+later (features `clone`, `blockers` and `weak-references`; see the [CHANGELOG](../CHANGELOG.md)). Since 0.7.0 other
 modules attach tasks to their objects ([Tasks from other modules](developer/types.md#tasks-from-other-modules)),
 with the status `cancelled` and tasks due on a day (`dueDate`); 0.8.0 adds frozen tasks, the
 marker `tasks:Open`, escalation records and cloning. As since 0.6.0, the module does not yet place

@@ -221,9 +221,23 @@ test("the upgrade converts escalatedAt of earlier versions last, after the other
   }
 });
 
-test("the module needs kernel 0.13.0-beta.1 and its features clone and blockers", () => {
-  assert.match(stripComments(moduleTs), /minKernel:\s*"0\.13\.0-beta\.1"/);
-  assert.match(stripComments(moduleTs), /kernelFeatures:\s*\["clone",\s*"blockers"\]/);
+test("the module needs kernel 0.13.0-beta.2 and its features clone, blockers and weak-references", () => {
+  assert.match(stripComments(moduleTs), /minKernel:\s*"0\.13\.0-beta\.2"/);
+  assert.match(stripComments(moduleTs), /kernelFeatures:\s*\["clone",\s*"blockers",\s*"weak-references"\]/);
+});
+
+test("a task's links to people and objects are weak; its own structure is not", () => {
+  const types = stripComments(readFileSync(root + "i3cm/types/tasks.ts", "utf8"));
+  assert.match(types, /import \{[^}]*\bweak\b[^}]*\} from "@i3cm\/lib"/);
+  for (const end of ["assignees", "escalateTo", "concerns", "editor"]) {
+    assert.match(types, new RegExp(`@weak\\s+${end}[!?]: Ref<`), end);
+  }
+  // the parent is a whole (the kernel refuses @weak on @partOf); the series links are dissolved
+  // by the module with the deleter's rights; the trays' rooms are required ends
+  for (const end of ["parent", "series", "current", "taskRoom", "watchRoom"]) {
+    assert.doesNotMatch(types, new RegExp(`@weak[^;]*\\b${end}[!?]:`), end);
+  }
+  assert.equal((types.match(/@weak\b/g) ?? []).length, 4);
 });
 
 test("a clone leaves out the run of a task, its series links, the marker, the escalation and trays", () => {

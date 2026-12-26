@@ -254,8 +254,15 @@ date. The supported rules are listed under [supported rules](../developer/operat
 - **Closed tasks freeze after 30 days** (since 0.8.0-alpha.3). Once a task and all its subtasks have
   been closed for 30 days, the module freezes them together, once a day: they can no longer be
   reopened or changed; open a new task instead. A project with one open or recently closed
-  subtask waits as a whole; the template of a running series waits until the series ends. A frozen
-  task no longer keeps the documents, people or groups it names from being deleted.
+  subtask waits as a whole; the template of a running series waits until the series ends.
+- **Tasks never keep people or objects from being deleted** (since 0.8.0-alpha.6, kernel
+  0.13.0-beta.2). Deleting a person, an account, a group, or a document, mail or customer a task is
+  about is no longer refused because a task names it as assignee, escalation target, editor or in
+  "Concerns": the delete takes it out of those tasks, which get a new version. You need no right on
+  the tasks for that. A task whose last assignee is deleted stays open without one: look for such
+  tasks in "Open" and assign someone. An escalation record keeps naming whom it escalated to.
+  Series still hold together: an occurrence keeps its template, and a template its current
+  occurrence, from being deleted (for the template see "Ending a series" above).
 
 What the screens look like and how module authors extend them is in [../developer/ui.md](../developer/ui.md).
 

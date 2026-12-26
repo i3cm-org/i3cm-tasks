@@ -1691,7 +1691,7 @@ fn check_role_writer(
 /// The task part of another module's object is that module's: it is attached or detached there by
 /// whoever may write the whole object (every type it carries, as the kernel's `may` answers, e.g.
 /// a module's operation in its user's identity), or by the carrier of one of its modules (from
-/// kernel 0.12.9 also a drone). Otherwise a holder of `tasks:worker` could put a task on the object
+/// kernel 0.13.0-beta.2 also a drone account the kernel made for one of its drone forms). Otherwise a holder of `tasks:worker` could put a task on the object
 /// before the module does, or take the module's task away. An object whose types the identity may
 /// each write but not all together carries a type it cannot see, and counts as another module's.
 /// Deleting the whole object is left to the kernel's rights.

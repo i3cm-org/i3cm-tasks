@@ -133,7 +133,9 @@ order:
   `tasks.role_reserved` (422, `params`: `id`). Whoever holds the role works on the task (status,
   notes) but does not hand it on; the module does. The carrier is recognised by `base:Registered`
   on the order's account (`<module>:<name>`; a drone account of the module's form,
-  `<module>:drone:<form>`, counts like the carrier), which `onTaskStep` reads as the carrier of
+  `<module>:drone:<form>`, which the kernel gives from 0.13.0-beta.2 on to the accounts it makes
+  for a module's drone forms, counts like the carrier; a login of that form without the
+  registration does not), which `onTaskStep` reads as the carrier of
   `tasks` (a carrier does not see that part on its own account); an account that cannot be read
   counts as no carrier. An update that writes the value the role has changes nothing and passes. A
   tenant administrator cannot change the role either; the module's own operations do;
@@ -264,6 +266,14 @@ the end state of a task in `changed`:
 An order that only attached or detached types other than `tasks:Task` (the marker, another
 module's type) is held to the marker only. Answer `{"ok": true, "checked", "page"}`. A deleted
 object is skipped, and so is one the carrier cannot read (see above).
+
+**Links the kernel ends** (since 0.8.0-alpha.6). Deleting an assignee, an escalation target, the
+editor or an object a task concerns ends that link of the task (the ends are `@weak`, see
+[types](types.md#reference-ends)); the task gets a version, and no link or unlink hook runs. The
+module has no hook on these ends and needs none: nothing it keeps depends on them. Where such an
+order reaches `checkTasks` with the task, the rules above hold on the task as before; losing the
+last assignee is never refused (`tasks.no_responsible` asks only an attach). The task stays open
+and unassigned; the record `tasks:Escalation` keeps the IDs it named.
 
 ## Series
 

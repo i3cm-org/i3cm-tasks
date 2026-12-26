@@ -3,6 +3,38 @@
 Notable changes per version of the `tasks` module, newest first. i3cm is not stable before 1.0;
 read the entry of every version you skip.
 
+## 0.8.0-alpha.6 (unreleased) — references of tasks no longer block deleting people and objects
+
+Needs kernel 0.13.0-beta.2 or later with the features `clone`, `blockers` and `weak-references`
+(`kernelFeatures: ["clone", "blockers", "weak-references"]`). On an older kernel the mark would be
+ignored and the references would protect their targets again; such a kernel refuses the install
+(`module.kernel_too_old`, `module.kernel_feature_missing`).
+
+- `@weak` on the ends `assignees`, `escalateTo`, `concerns` and `editor` of `tasks:Task`. Since
+  kernel 0.13.0-beta.1 every reference protected its target: an open task kept its assignees, its
+  escalation targets, its editor and every document, mail or customer it concerns from being
+  deleted (409 `object.referenced`), until someone unlinked them or the task was frozen. Now a
+  delete of such a target ends the link in the same order, in a list only the link to the
+  deleted target; the task gets a new version (kind `reference`), without the deleter's right to
+  write it. A frozen task keeps its link, which protects nothing, as before.
+- No link or unlink hook runs when the kernel ends such a link, and the module needs none: it
+  does not react to an end of `assignees`, `escalateTo`, `concerns` or `editor`. A task that loses
+  its last assignee stays open, unassigned, with its marker `tasks:Open`; it still shows in "Open"
+  and is escalated as before. `tasks.no_responsible` is asked only when a task is attached to an
+  existing object, not when its last assignee goes later. The record `tasks:Escalation` keeps the
+  IDs of the targets it escalated to, also of a deleted one.
+- Not weak, on purpose: `parent` (a subtask is a part of its task; the kernel refuses `@weak` on
+  `@partOf`), `series` (deleting a template dissolves its series in the deleter's identity, only
+  at the occurrences the deleter may write, see `onTaskDelete`), `current` (the template's latest
+  occurrence: the series would otherwise lose track of where it stands), and the room ends of the
+  trays (required ends; the module keeps no trays yet).
+- Drone accounts the kernel makes for a module's drone form carry `base:Registered` with the key
+  `<module>:drone:<form>` from kernel 0.13.0-beta.2 on. The module already counted such an account
+  like that module's carrier (attaching and detaching `tasks:Task` on the module's objects,
+  writing its roles, the delete guard); now the kernel delivers it. An account that only carries
+  a login of that form, without the registration, counts as no carrier, as before.
+- Module code: no change to hooks, operations or rights. The WIT is the kernel's of 0.13.0.
+
 ## 0.8.0-alpha.5 (2026-12-26) — tasks show up in the search
 
 Needs kernel 0.13.0-beta.1 or later with the features `clone` and `blockers`, as 0.8.0-alpha.4.

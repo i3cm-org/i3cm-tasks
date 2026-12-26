@@ -29,8 +29,9 @@ whole tree of tasks (a top task with all its subtasks) once all of it has been c
 counted from `doneAt`, for a task created closed from its creation. From then on the tree can no
 longer be reopened or changed; open a new task instead. Left alone: the template and the current
 occurrence of a running series (until the series ends), tasks with a `role`, tasks on objects of
-another module. A reference from a frozen task (`concerns`, `assignees`, `escalateTo`, `editor`,
-`series`) holds nothing back from being deleted. See
+another module. A reference from a frozen task (`series`, `current`) holds nothing back from being
+deleted; `concerns`, `assignees`, `escalateTo` and `editor` hold nothing back in any case
+([weak ends](#reference-ends)). See
 [operations](operations.md#freezeclosed).
 
 **Deleting another module's object** (since 0.8.0-alpha.3): deleting an object that carries types
@@ -140,13 +141,28 @@ written by anyone with write on the task. `escalatedAt` is no longer written by 
 
 | End at `Task` | Target | Opposite end at target | Cardinality here | Meaning |
 |---|---|---|---|---|
-| `assignees` | `base:Carrier` | `assignedTasks` | 0..n | Who is responsible: persons, groups, agent accounts. Drives the view `mine` and the profile `tasks:assignee` |
-| `editor` | `base:Person` | `taskEdits` | 0..1 | The person working on the task |
+| `assignees` | `base:Carrier` | `assignedTasks` | 0..n | Who is responsible: persons, groups, agent accounts. Drives the view `mine` and the profile `tasks:assignee`. `@weak` |
+| `editor` | `base:Person` | `taskEdits` | 0..1 | The person working on the task. `@weak` |
 | `parent` | `tasks:Task` | `subtasks` | 0..1 | The task this one is a subtask of. `@partOf`: subtasks follow their parent (same room, deleted with it). `@ordered`: the order of `subtasks` is kept (checklists) |
 | `series` | `tasks:Task` | `occurrences` | 0..1 | On an occurrence: the template of its series. `@noClone`: a clone of an occurrence is a single task |
 | `current` | `tasks:Task` | `currentOf` | 0..1 | On a template: its latest occurrence (empty while the template is the only one). `@noClone`: a clone of a template starts a series of its own |
-| `concerns` | any object (`AnyObject`) | `relatedTasks` | 0..n | Objects the task is about (a document, a customer, a mail) |
-| `escalateTo` | `base:Carrier` | `escalationTasks` | 0..n | Who is added to `assignees` when the task is escalated; drives `escalatedToMe` and the profile `tasks:escalation` |
+| `concerns` | any object (`AnyObject`) | `relatedTasks` | 0..n | Objects the task is about (a document, a customer, a mail). `@weak` |
+| `escalateTo` | `base:Carrier` | `escalationTasks` | 0..n | Who is added to `assignees` when the task is escalated; drives `escalatedToMe` and the profile `tasks:escalation`. `@weak` |
+
+**Weak ends** (since 0.8.0-alpha.6, kernel feature `weak-references`). `assignees`, `escalateTo`,
+`concerns` and `editor` are marked `@weak`: a task never keeps an account, a group, a person or
+the object it concerns from being deleted. Whoever may delete the target deletes it; the kernel
+ends the link in the same order (in a list only the link to the deleted target) and gives the
+task a new version, without the deleter's right to write it. A frozen task keeps its link, which
+protects nothing. No link or unlink hook runs for such an end, and the module does not react to
+it: a task that loses its last assignee stays open and unassigned (it still shows in `open` and is
+escalated as before); `tasks.no_responsible` is asked only when a task is attached to an existing
+object. The other ends are not weak: `parent` is a part's link to its whole (`@partOf`); `series`
+is dissolved by the module when its template is deleted, only where the deleter may write the
+occurrence ([operations](operations.md#ontaskdelete-object-hook)); `current` names where a running
+series stands, so the template keeps its current occurrence from being deleted until the next
+occurrence follows or someone who may write the template unlinks `current` there (a frozen
+template protects nothing).
 
 `parent` does not carry `@inheritsRights`: rights on a project do not reach its subtasks.
 
@@ -252,7 +268,7 @@ Checked by `onTaskStep` after each step and by `checkTasks` at the end of each o
 
 - on an object that carries another module's type, only whoever may write the whole object (a
   module's operation in its user's identity, for instance) or the carrier of one of those modules
-  (from kernel 0.12.9 also its drones) attaches or detaches `tasks:Task` (`tasks.part_reserved`,
+  (from kernel 0.13.0-beta.2 also the drone accounts the kernel made for its drone forms) attaches or detaches `tasks:Task` (`tasks.part_reserved`,
   since 0.7.0-alpha.12); on an object that carries types of `dms` and `tpl`, the carrier of either
   module may. A person's own task about such an object is a `tasks:Task` object of its own that
   refers to it with `concerns`;
