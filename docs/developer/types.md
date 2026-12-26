@@ -60,7 +60,9 @@ with its subtasks at every level cloned along and hanging at the clone. A clone 
   starts without the assignees and escalation targets its caller cannot see
   ([operations](operations.md#ontaskstep-object-hook));
 - a clone of an occurrence is a single task; a clone of a template is the template of a series of
-  its own (its rule comes along, its occurrences do not), run by whoever cloned it.
+  its own (its rule comes along, its occurrences do not), run by whoever cloned it; a cloned
+  template of a series of deadlines runs without deadlines until `tasks:Deadline` is attached to it
+  again.
 
 **Search and mixed lists** (since 0.8.0-alpha.5). `tasks:Task` has a default view, so tasks count
 in the kernel's search (`GET /v1/search`) and show in its mixed lists with an icon, the subject
@@ -86,7 +88,8 @@ A task attached to another module's object is not cloned with that object: `task
 module without that marker. Every facet that requires `tasks:Task` (`tasks:Deadline`,
 `tasks:Open`, `tasks:Escalation`) carries `@noClone` as well, so it goes out with the task; before
 0.8.0-alpha.6 the deadline stayed and the clone of such an object failed with 409
-`integrity.violated` (`tasks:Deadline requires tasks:Task`). A clone of a subtask hangs at the same parent. Cloning needs the right to create every type taken
+`integrity.violated` (`tasks:Deadline requires tasks:Task`). A module that brings a facet of its
+own on `tasks:Task` gives it `@noClone` too, or such clones fail the same way. A clone of a subtask hangs at the same parent. Cloning needs the right to create every type taken
 over in the target room. The module needs no hook of its own: the kernel runs the create hooks
 with `clonedFrom` ([operations](operations.md#ontaskstep-object-hook)).
 

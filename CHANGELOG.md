@@ -16,7 +16,9 @@ Needs kernel 0.13.0-beta.1 or later with the features `clone` and `blockers`, as
   facet marked `@noClone` out). The copy keeps the due date and is a plain task; attach
   `tasks:Deadline` to it again where it has a deadline of its own. A weighted deadline belongs to one
   matter and must not stand twice in the deadline book. Before, a clone of a task took its deadline
-  over.
+  over; clones made before keep the deadline they took over. Values for `tasks:Deadline` in `types`
+  of a clone are now refused (`clone.unknown_type`); attach the deadline in the same order instead.
+  A cloned template of a series of deadlines runs without deadlines until one is attached again.
 - No change to hooks, operations or rights; the module code is unchanged apart from its version.
 
 ## 0.8.0-alpha.5 (2026-12-26) — tasks show up in the search
