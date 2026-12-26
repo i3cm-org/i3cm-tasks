@@ -71,13 +71,13 @@ as the name and the status as the description:
 - views to open a task in: `mine`, `open`, `projects` and `roles`, each only where the view
   would show the task;
 - `@iconWeight(0)`, the lowest weight: a task attached to another module's object shows after
-  that object's own entry whenever the object's type names a weight (the kernel's types weigh 100
+  that object's own entry whenever the object's type names a weight above 0 (the kernel's types weigh 100
   to 600); a host type without a weight weighs 0 too, and then the type names decide.
-- A closed task (`done`, `cancelled`) offers no view in its entry, since the views show open
-  tasks; it opens by its link.
+- A closed task (`done`, `cancelled`) offers no view in its entry, unless it is a top-level task
+  with subtasks (`projects` shows those in any status); otherwise it opens by its link.
 
-The facets `tasks:Deadline`, `tasks:Open`, `tasks:Escalation` and `tasks:Tray` have no default
-view: they show as part of their task, or not at all.
+The facets of a task (`tasks:Deadline`, `tasks:Open`, `tasks:Escalation`) and `tasks:Tray` have
+no default view: the facets show as part of their task, the tray not at all.
 
 A task attached to another module's object is not cloned with that object: `tasks:Task` carries
 `@noClone`, and the kernel leaves the type out when the object also carries a type of another

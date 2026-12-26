@@ -24,9 +24,10 @@ import { Carrier, Person, Room } from "@i3cm/base";
  *
  * Search and mixed lists: the default view makes tasks count in the kernel's search; the subject
  * (also the display name), the description and whom the task waits for go into the full-text
- * index. The icon follows the status. The weight 0, the lowest, puts a task's entry after the entries of
- * the object it is attached to whenever that type names any weight; at equal weights the type
- * names decide. A closed task offers no view (the views show open tasks); it opens by its link.
+ * index. The icon follows the status. The weight 0, the lowest, puts a task's entry after the
+ * entries of the object it is attached to whenever that type names a weight above 0; at equal
+ * weights the type names decide. A closed task offers no view unless it is a top-level task with
+ * subtasks (`projects` shows those in any status); otherwise it opens by its link.
  */
 @ns("tasks")
 @defaultView({

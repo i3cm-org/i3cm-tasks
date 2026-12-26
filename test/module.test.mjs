@@ -374,7 +374,7 @@ test("tasks:Task has a default view with checked icons, views of the module and 
   assert.ok(head, "@defaultView and @iconWeight on tasks:Task");
   const def = head[1];
   const weight = Number(head[2]);
-  assert.equal(weight, 0, "a task's entry comes after its host's");
+  assert.equal(weight, 0, "the lowest icon weight, so a host type with a weight comes first");
   // only the fields the kernel knows; no provider: the attributes suffice
   const fields = [...def.matchAll(/^\s*(\w+):/gm)].map((m) => m[1]);
   assert.deepEqual(fields, ["icon", "iconRule", "views"]);
