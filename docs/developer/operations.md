@@ -220,7 +220,8 @@ the carrier:
   back; add them in the same order or later, with the right to read them.
   A clone carries no deadline (since 0.8.0-alpha.6; `tasks:Deadline` is `@noClone`): the step
   attaches none, and the clone of a task with a deadline is a plain task. Attach the deadline to
-  the copy in the same order or later where the copy has one of its own; a weighted deadline
+  the copy in the same order or later where the copy has one of its own (not through `types` of
+  the clone, which the kernel refuses with `clone.unknown_type`); a weighted deadline
   belongs to one matter and must not stand twice in the deadline book.
 
 **Where the carrier cannot read the object** (a room of another module that `tasks:system` holds
