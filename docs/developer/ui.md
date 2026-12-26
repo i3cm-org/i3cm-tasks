@@ -58,15 +58,26 @@ shown above the tabs of a node. They contain no code:
 
 ## Icons
 
-`i3cm/ui/icons/` holds the icons of the default view of `tasks:Task` (see
+`i3cm/ui/icons/` holds the icon of the work page and the icons of the default view of `tasks:Task` (see
 [types](types.md#taskstask)): plain vector SVG in `currentColor`, checked by the kernel's `typecat`
 against its allowlist. `task.svg` is an empty box, `task-waiting.svg` a box with a clock,
 `task-done.svg` a box with a check mark, `task-cancelled.svg` a crossed box.
 
+`tasks.svg` is the icon of the work page `main` (a checklist: two ticked rows and an empty box),
+declared in `module.ts` (`pages`) and shown by the frame before the page's title.
+The kernel's `typecat` refuses a `work` page without an icon (`page.no_icon`) and an icon that is
+no checked file of `i3cm/ui/icons/` (`icon.missing`); `GET /v1/ui/pages` gives it as the address
+the file is served at.
+
 ## Calendar
 
-The page template `<template data-page="tasks" data-title="Calendar">` gives the frame a header
-button "Calendar" (address `#p=tasks`) and contains the styles and one `<tasks-calendar>`.
+The work page `main` is declared in `module.ts`:
+`{ name: "main", level: "work", title: "Task calendar", titleKey: "tasks-page-main", icon: "tasks.svg" }`.
+Its body is the template without `data-name`
+(`<template data-page="tasks" data-title="Task calendar" data-title-key="tasks-page-main">`), which
+is the page `main` (address `#p=tasks`); it contains the styles and one `<tasks-calendar>`. The
+page has no `requires`: the kernel lists it for everyone who sees the module (since 0.8.0-alpha.8;
+before, as an undeclared tool page, for every signed-in account).
 
 | File | Role |
 |---|---|
@@ -116,10 +127,12 @@ caller may read:
 | `tasks-<aspect>--label-<key>` | labels of node attributes, tabs, folders and the `data-label` keys of the snippets (`doneAction`), per view |
 | `tasks-<aspect>--label-_none` | group of nodes without a value |
 | `tasks-calendar-*` | the calendar: toolbar, loading and truncation notes, `tasks-calendar-kind-<kind>` |
+| `tasks-page-main` | title of the work page `main` (the task calendar) |
 
 Labels are per view, so every view repeats the full set of keys its node uses; a new attribute,
 tab or `data-label` in a node needs its key in every view that uses that node, in both files. The
-page title `Calendar` comes from `data-title` and is not translated.
+page title comes from `tasks-page-main` ("Task calendar", "Aufgabenkalender"), the `titleKey` of
+the declared page; `title` is the fallback.
 
 ## Tests
 

@@ -37,13 +37,13 @@ flowchart TB
 
 | File | Content |
 |---|---|
-| `module.ts` | Name `tasks`, `requires: ["base"]`, `mandatory: true`, `version: "0.8.0-alpha.7"`, `minKernel: "0.13.0-beta.2"`, `kernelFeatures: ["clone", "blockers", "weak-references"]`; the rooms `tasks` and `tasks-trays`; the module colour (`color`, starting at entry 1 of the colour set the modules share; declared for the kernel to come, the current kernel ignores it); five profiles; the carrier `system`; the named filters `seriesRoot`, `open` and `freezeCandidates`; thirteen operations (`onTaskStep`, `checkTasks`, `unlinkRoleSeries`, `markOpenTasks` and `migrateEscalations` among those for hooks only), nineteen hooks (six of them lifecycle hooks), two schedules |
+| `module.ts` | Name `tasks`, `requires: ["base"]`, `mandatory: true`, `version: "0.8.0-alpha.8"`, `minKernel: "0.13.0-beta.2"`, `kernelFeatures: ["clone", "blockers", "weak-references"]`; the rooms `tasks` and `tasks-trays`; the work page `main` (`pages`: the task calendar, with the icon `tasks.svg`); the module colour (`color`, starting at entry 1 of the colour set the modules share; declared for the kernel to come, the current kernel ignores it); five profiles; the carrier `system`; the named filters `seriesRoot`, `open` and `freezeCandidates`; thirteen operations (`onTaskStep`, `checkTasks`, `unlinkRoleSeries`, `markOpenTasks` and `migrateEscalations` among those for hooks only), nineteen hooks (six of them lifecycle hooks), two schedules |
 | `types/tasks.ts` | `tasks:Task`, the facets `tasks:Deadline` and `tasks:Open` (the marker of open tasks), and `tasks:Tray` ([types](developer/types.md)) |
 | `index.ts` | Re-exports the types, so other modules import them from `@i3cm/tasks` |
 | `aspects/tasks.ts` | Thirteen views ([ui](developer/ui.md#views)) |
 | `i18n/{de,en}.ftl` | Display texts of types, enum values, view labels and the calendar |
 | `ui/tasks.html` | Snippet templates per view and type, and the page `tasks` (calendar) |
-| `ui/icons/` | Icons of the default view of `tasks:Task`: `task.svg`, `task-waiting.svg`, `task-done.svg`, `task-cancelled.svg` |
+| `ui/icons/` | Icon of the work page `main`: `tasks.svg`; icons of the default view of `tasks:Task`: `task.svg`, `task-waiting.svg`, `task-done.svg`, `task-cancelled.svg` |
 | `ui/tasks.ts`, `calendar.ts`, `calendar-model.ts` | Browser code: the component `<tasks-calendar>` |
 
 ## Module code (`ops/`)
