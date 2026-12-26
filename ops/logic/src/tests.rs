@@ -6911,6 +6911,63 @@ fn a_task_with_a_role_is_not_closed_by_anyone() {
 }
 
 #[test]
+fn waiting_for_written_while_the_task_does_not_wait_is_refused_not_dropped() {
+    let k = Kernel::with(vec![
+        task_view("o", json!({ "subject": "s", "status": "open" })),
+        task_view(
+            "w",
+            json!({ "subject": "s", "status": "waiting", "waitingFor": "the customer" }),
+        ),
+    ]);
+    let update = |id: &str, values: Value| {
+        k.order_as(
+            "caller",
+            &json!([{ "op": "update", "id": id, "types": { TASK: values } }]),
+        )
+    };
+    // on an open task: refused with the reason, nothing written
+    let e = err(update("o", json!({ "waitingFor": "the customer" })));
+    assert_eq!(
+        (
+            e["error_id"].clone(),
+            e["status"].clone(),
+            e["params"].clone()
+        ),
+        (
+            json!("tasks.waiting_for_needs_waiting"),
+            json!(422),
+            json!({ "id": "o", "status": "open" })
+        )
+    );
+    assert!(k.attr("o", "waitingFor").is_null());
+    // together with status waiting it is kept
+    update(
+        "o",
+        json!({ "status": "waiting", "waitingFor": "the customer" }),
+    )
+    .unwrap();
+    assert_eq!(k.attr("o", "waitingFor"), "the customer");
+    // a new value while the status leaves waiting: refused
+    assert_eq!(
+        err_id(update(
+            "w",
+            json!({ "status": "open", "waitingFor": "the supplier" })
+        )),
+        "tasks.waiting_for_needs_waiting"
+    );
+    // the value it has, sent back with the new status: passes and is cleared as before
+    update(
+        "w",
+        json!({ "status": "open", "waitingFor": "the customer" }),
+    )
+    .unwrap();
+    assert!(k.attr("w", "waitingFor").is_null());
+    // clearing it is always fine
+    update("o", json!({ "status": "open", "waitingFor": null })).unwrap();
+    assert!(k.attr("o", "waitingFor").is_null());
+}
+
+#[test]
 fn waiting_for_is_cleared_once_the_task_waits_no_more() {
     let k = Kernel::with(vec![
         task_view(

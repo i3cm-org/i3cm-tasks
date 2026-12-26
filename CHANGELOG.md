@@ -42,6 +42,10 @@ works as in 0.8.0-alpha.3.
   object a module's account or another person deletes. A closed task goes with its object as before;
   whoever sees the task deletes it knowingly. Deleting a top task takes its subtasks along without
   this check (parts deleted with their whole run no hooks of their own).
+- Writing `waitingFor` while the task's resulting status is not `waiting` is refused with
+  `tasks.waiting_for_needs_waiting` (422, `params`: `id`, `status`) instead of answering `updated`
+  and dropping the value. Write `status: "waiting"` in the same step. Sending back the value the task
+  has, or `null`, passes as before.
 - `unlinkRoleSeries` unlinks each task in a transaction of its own: a task the kernel refuses is
   named in `failed` and no longer holds the upgrade back. On a kernel that refuses such
   transactions in a lifecycle hook, or on which none opens, it unlinks in the order of the section

@@ -859,6 +859,7 @@ pub fn on_task_step(host: &dyn Host, params: &Value) -> Result<Value, String> {
             Some("update") => {
                 check_role_before(host, params, id)?;
                 check_escalated_at_before(host, params, id)?;
+                check_waiting_for_before(host, params, id)?;
             }
             Some("detach") if params["typeName"] == TASK => check_detach_before(host, id)?,
             _ => {}
@@ -1026,6 +1027,39 @@ fn check_escalated_at_before(host: &dyn Host, params: &Value, id: &str) -> Resul
         return Ok(());
     }
     Err(escalated_at_reserved(id))
+}
+
+/// Phase `before` of an update that writes `waitingFor`: whom a task waits for is kept only while
+/// it waits, so a value written while the resulting status is not `waiting` would be cleared at
+/// once. Instead of dropping it unseen, such a write is refused (`tasks.waiting_for_needs_waiting`);
+/// writing `status: "waiting"` in the same step passes. Writing the value the task has already
+/// (a whole task sent back while its status changes) passes too, and is cleared as before.
+fn check_waiting_for_before(host: &dyn Host, params: &Value, id: &str) -> Result<(), String> {
+    let Some(new) = written(params)
+        .and_then(|w| w.get("waitingFor"))
+        .filter(|v| !v.is_null())
+    else {
+        return Ok(());
+    };
+    let old = host.get(id).ok();
+    let task = old.as_ref().and_then(|v| part(v, TASK));
+    if task.and_then(|t| t.get("waitingFor")) == Some(new) {
+        return Ok(());
+    }
+    let status = written(params)
+        .and_then(|w| w.get("status"))
+        .and_then(Value::as_str)
+        .or_else(|| task.and_then(|t| text(t, "status")));
+    if status == Some("waiting") {
+        return Ok(());
+    }
+    Err(error_with(
+        "tasks.waiting_for_needs_waiting",
+        422,
+        "whom a task waits for is kept only while its status is waiting",
+        "Write status \"waiting\" in the same step, or leave waitingFor out.",
+        json!({ "id": id, "status": status }),
+    ))
 }
 
 /// Whether two values of a `DateTime` attribute name the same instant: equal JSON, or two RFC 3339
