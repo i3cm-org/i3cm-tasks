@@ -30,6 +30,10 @@ ignored and the references would protect their targets again; such a kernel refu
   at the occurrences the deleter may write, see `onTaskDelete`), `current` (the template's latest
   occurrence: the series would otherwise lose track of where it stands), and the room ends of the
   trays (required ends; the module keeps no trays yet).
+- Docs: on the supported kernel, `ends` still answers in the order that deleted a template, so
+  `onTaskDelete` finds the occurrences the deleter may read at the template's end `occurrences`
+  and only the rest through `blockers`; deleting the only assignee in an order that attaches
+  `tasks:Task` to an existing object is refused with `tasks.no_responsible`.
 - Drone accounts the kernel makes for a module's drone form carry `base:Registered` with the key
   `<module>:drone:<form>` from kernel 0.13.0-beta.2 on. The module already counted such an account
   like that module's carrier (attaching and detaching `tasks:Task` on the module's objects,

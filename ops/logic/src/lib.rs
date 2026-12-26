@@ -3662,11 +3662,13 @@ impl Dissolved {
     }
 }
 
-/// The occurrences the deleted template's end `occurrences` still shows (kernels that end the links
-/// of a deleted object, or show its ends): those still linked to it, not frozen, that the deleter
-/// may write are unlinked; the others are left.
+/// The occurrences the deleted template's end `occurrences` still shows: in the order that deleted
+/// it, the kernel's `ends` lists its links as they are now (strong `series` links stay), with the
+/// rights the deleter had before the order, so this finds every occurrence the deleter may read.
+/// Those still linked to it, not frozen, that the deleter may write are unlinked; the others are
+/// left.
 fn dissolve_by_ends(host: &dyn Host, id: &str, out: &mut Dissolved) {
-    // kernels where references protect their target show no ends of the deleted object
+    // an end the hook cannot read is passed over; `dissolve_by_blockers` looks at the rest
     let occurrences = all_ends(host, id, "occurrences").unwrap_or_default();
     let mut todo = vec![];
     for occ in occurrences {
@@ -3698,7 +3700,7 @@ fn dissolve_by_ends(host: &dyn Host, id: &str, out: &mut Dissolved) {
 }
 
 /// The occurrences that still stand in the way of the delete, as the kernel's `blockers` names
-/// them (kernels where references protect their target): asked as the module's account, which
+/// them, for those the deleter cannot read: asked as the module's account, which
 /// reads every occurrence, at most 100 per answer, again after each round of unlinking until no
 /// occurrence is left that was not looked at. Only the references `series` of `tasks:Task` count;
 /// those the deleter may write are unlinked in the deleter's identity, the others are left: they
@@ -3755,14 +3757,13 @@ fn dissolve_by_blockers(host: &dyn Host, id: &str, out: &mut Dissolved) {
 /// occurrences where the deleter may write them, so that no occurrence holds the deleted template;
 /// the occurrences stay as tasks of their own.
 ///
-/// The hook finds the occurrences at the template's end `occurrences` where the kernel still shows
-/// it (`dissolve_by_ends`; kernels that end the links of a deleted object leave nothing there),
-/// then through the kernel's `blockers` (`dissolve_by_blockers`; kernels where references protect
-/// their target, which show no ends of a deleted object and refuse the order at its end while a
-/// live reference points at it). An occurrence the deleter may not write is not unlinked, not even
-/// by the module's account: it keeps standing in the way, and such a kernel refuses the delete
-/// (`object.referenced`) until someone who may write it unlinks `series` there. A frozen occurrence
-/// keeps its reference, which holds nothing back.
+/// The hook finds the occurrences the deleter may read at the template's end `occurrences`, which
+/// the kernel still lists in the deleting order (`dissolve_by_ends`), then the rest through the
+/// kernel's `blockers` (`dissolve_by_blockers`; references protect their target, so the kernel
+/// refuses the order at its end while a live reference points at it). An occurrence the deleter
+/// may not write is not unlinked, not even by the module's account: it keeps standing in the way,
+/// and the kernel refuses the delete (`object.referenced`) until someone who may write it unlinks
+/// `series` there. A frozen occurrence keeps its reference, which holds nothing back.
 ///
 /// The hook never stands in the way of the delete itself: an end, an answer, an occurrence or a
 /// right it cannot read is passed over, an occurrence frozen or one the deleter may not write is

@@ -52,6 +52,10 @@ deleter's rights.
    kernel's `blockers`, asked as the module's account, and still unlinks only those the deleter
    may write, in the deleter's identity. A template whose occurrence the deleter may not write
    stays undeletable until `series` is unlinked at that occurrence.)*
+   *(Refined in 0.8.0-alpha.7: from the minimum kernel 0.13.0-beta.2 on, `ends` also answers for
+   an object the same order deleted, with its links as they are now, and strong `series` links
+   stay. The hook so finds the occurrences the deleter may read at the template's end
+   `occurrences`; `blockers` only finds the rest, those the deleter cannot read.)*
 5. A task's rights alone never delete another module's object. Before an object that carries
    `tasks:Task` is deleted, `onTaskDelete` asks that the deleter may delete the object as a whole,
    or one of its types outside `tasks` and `base`, or is the carrier of a module whose type it

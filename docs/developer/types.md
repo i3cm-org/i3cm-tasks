@@ -345,8 +345,9 @@ adds the targets to `assignees` ([operations](operations.md#escalate)).
   candidate of `escalate`. Detaching it arms the escalation again: the next run escalates the task
   anew if it is still overdue.
 - **No references.** `escalationTargets` names the targets by ID as text, so the record holds nobody back
-  from being deleted; the reference `escalateTo` of the task still does while the task is not
-  frozen.
+  from being deleted, and the reference `escalateTo` of the task is weak and holds nobody back
+  either ([weak ends](#reference-ends)): deleting a target ends that link, while the record keeps
+  its ID.
 - **Rights.** Profiles give `read` (`tasks:reader`, and the tray profiles), `write` and `delete`
   (`tasks:worker`, so that whoever may write or delete a task may still write or delete the whole
   object — `may(id, "write")` asks every type of the object, as `adoptSeries` does —

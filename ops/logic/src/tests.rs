@@ -2827,7 +2827,9 @@ impl Host for As<'_> {
             .ends_log
             .borrow_mut()
             .push((id.to_string(), end.to_string()));
-        // a kernel where references protect their target shows no ends of a deleted object
+        // the supported kernel lists the ends of an object the same order deleted
+        // (`deleted_ends_shown`); without it the mock plays an older kernel that showed none, so
+        // that `dissolve_by_blockers` alone is tested
         if self.k.refs_block_at_end
             && !self.k.deleted_ends_shown
             && !self.k.objects.borrow().contains_key(id)
