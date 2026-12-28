@@ -117,6 +117,19 @@ impl Host for Kernel<'_> {
         parse(self.conn().blockers(ids))
     }
 
+    /// The kernel's `seat_holders(room, seat)` comes with the WIT of the kernel that has seats;
+    /// this file binds the WIT of kernel 0.13.0-beta.2, which has none. Until the WIT is taken
+    /// over, reconciling deputies fails with this error and nothing is seated.
+    fn seat_holders(&self, room: &str, seat: &str) -> Result<Vec<String>, String> {
+        Err(tasks_logic::error_with(
+            "tasks.seats_unavailable",
+            409,
+            "the kernel interface this build binds offers no seat holders",
+            "Build the module against the kernel interface with seats.",
+            json!({ "room": room, "seat": seat }),
+        ))
+    }
+
     fn elapsed_ms(&self) -> u64 {
         STARTED
             .with(|s| s.get())
@@ -145,6 +158,12 @@ impl Guest for Tasks {
             "unlinkRoleSeries" => tasks_logic::unlink_role_series(&host, &params),
             "markOpenTasks" => tasks_logic::mark_open_tasks(&host, &params),
             "migrateEscalations" => tasks_logic::migrate_escalations_hook(&host, &params),
+            "ensureTray" => tasks_logic::ensure_tray_hook(&host, &params),
+            "trayForAccount" => tasks_logic::tray_for_account(&host, &params),
+            "setUpTrays" => tasks_logic::set_up_trays(&host, &params),
+            "repairTrays" => tasks_logic::repair_trays(&host),
+            "onAbsence" => tasks_logic::on_absence(&host, &params),
+            "syncDeputies" => tasks_logic::sync_deputies(&host),
             other => Err(tasks_logic::error_with(
                 "tasks.unknown_operation",
                 404,

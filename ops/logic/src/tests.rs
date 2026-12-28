@@ -40,6 +40,8 @@ const HOLDER: &str = "base:Carrier";
 const WEAK_ENDS: [&str; 4] = ["assignees", "escalateTo", "concerns", "editor"];
 const GROUP: &str = "base:Group";
 const ASSIGNMENT: &str = "base:Assignment";
+/// The kernel's type of a membership in a group; a seat is one (granted with `grant` on it).
+const MEMBERSHIP: &str = "base:GroupMembership";
 const PROFILE: &str = "base:Profile";
 /// Levels of wholes whose rights and rooms a part gets.
 const INHERIT_DEPTH: usize = 4;
@@ -56,7 +58,25 @@ struct Ctx {
     read_only: bool,
 }
 
-const OPS: [Ctx; 16] = [
+const OPS: [Ctx; 19] = [
+    Ctx {
+        op: "trayForAccount",
+        hook_only: true,
+        impersonates: true,
+        read_only: false,
+    },
+    Ctx {
+        op: "onAbsence",
+        hook_only: true,
+        impersonates: true,
+        read_only: false,
+    },
+    Ctx {
+        op: "syncDeputies",
+        hook_only: false,
+        impersonates: true,
+        read_only: false,
+    },
     Ctx {
         op: "migrateEscalations",
         hook_only: true,
@@ -142,7 +162,7 @@ const OPS: [Ctx; 16] = [
         read_only: false,
     },
     Ctx {
-        op: "migrate",
+        op: "setUpTrays",
         hook_only: true,
         impersonates: false,
         read_only: false,
@@ -495,6 +515,8 @@ struct Kernel {
     /// With `refs_block_at_end`: the kernel still shows the ends of an object deleted in the
     /// order (as one may again), instead of none.
     deleted_ends_shown: bool,
+    /// (room, seat) of every `seat_holders` call.
+    seat_reads: RefCell<Vec<(String, String)>>,
 }
 
 /// The facets of the module: they never count for the transition rule of deleting.
@@ -1195,8 +1217,8 @@ impl Kernel {
         for (id, o) in objects.iter().filter(|(_, o)| part(o, TASK).is_some()) {
             let mut want: Vec<(String, String)> = vec![];
             for (end, room_end, origin) in [
-                ("assignees", "taskRoom", "rule:tasks:assigned"),
-                ("escalateTo", "watchRoom", "rule:tasks:watched"),
+                ("assignees", "taskRoom", "rule:tasks:tray"),
+                ("escalateTo", "watchRoom", "rule:tasks:watch"),
             ] {
                 for h in o["references"][end]
                     .as_array()
@@ -1316,6 +1338,8 @@ impl Kernel {
         let (task_room, watch_room) = (format!("{holder}-tasks"), format!("{holder}-watch"));
         self.add_room(&task_room, "tasks", Some(ROOM_TRAYS));
         self.add_room(&watch_room, "watch", Some(ROOM_TRAYS));
+        self.set_kind(&task_room, TRAY_KIND);
+        self.set_kind(&watch_room, WATCH_KIND);
         {
             let mut objects = self.objects.borrow_mut();
             let h = objects.get_mut(holder).unwrap();
@@ -1327,8 +1351,62 @@ impl Kernel {
             Kernel::bump(h);
         }
         self.assign(holder, "assignee", &task_room);
+        self.assign(holder, "absenceOwner", &task_room);
         self.assign(holder, "escalation", &watch_room);
         self.apply_rules();
+    }
+
+    /// Gives an existing room a kind; a task tray carries `base:Folder` as well.
+    fn set_kind(&self, room: &str, kind: &str) {
+        let mut objects = self.objects.borrow_mut();
+        let o = objects.get_mut(room).unwrap();
+        o["parts"][0]["attributes"]["kind"] = json!(kind);
+        if kind == TRAY_KIND {
+            o["parts"]
+                .as_array_mut()
+                .unwrap()
+                .push(json!({ "type": FOLDER, "attributes": {} }));
+        }
+    }
+
+    /// The profiles of a seat of a room kind, as `module.ts` declares them.
+    fn seat_profiles(kind: &str, seat: &str) -> Option<&'static [&'static str]> {
+        match (kind, seat) {
+            (TRAY_KIND, SEAT_HOLDER) => Some(&["assignee", "absenceOwner"]),
+            (TRAY_KIND, SEAT_DEPUTY) => Some(&["deputy"]),
+            (WATCH_KIND, SEAT_HOLDER) => Some(&["escalation"]),
+            _ => None,
+        }
+    }
+
+    /// The kind of a room, if it has one.
+    fn kind_of(&self, room: &str) -> Option<String> {
+        self.objects
+            .borrow()
+            .get(room)
+            .and_then(|o| part(o, ROOM).and_then(|r| r.get("kind").cloned()))
+            .and_then(|k| k.as_str().map(String::from))
+    }
+
+    /// Who sits on a seat: as the kernel keeps it, a membership in the seat's group, which holds
+    /// the seat's profiles at the room; here the first profile of the seat at the room.
+    fn seated(&self, room: &str, seat: &str) -> Vec<String> {
+        let Some(profiles) = self
+            .kind_of(room)
+            .and_then(|k| Kernel::seat_profiles(&k, seat))
+        else {
+            return vec![];
+        };
+        let mut out: Vec<String> = self
+            .assignments
+            .borrow()
+            .iter()
+            .filter(|(_, p, r)| *p == profiles[0] && r == room)
+            .map(|(h, _, _)| h.clone())
+            .collect();
+        out.sort();
+        out.dedup();
+        out
     }
 
     /// Assignments as the kernel derives them from `base:Assignment` objects (holder, profile, room).
@@ -1442,10 +1520,10 @@ fn world() -> Kernel {
             ],
         ),
         (
-            // the rights of `worker` and `system` given at the module's rooms `tasks` and
-            // `tasks-trays`: deleting tasks, and freezing them for the module's account
+            // `delete` of the worker at `tasks` and of the module's account at `tasks` and
+            // `tasks-trays`: on the room alone (`*`), and typed on the module's types for detaching
             "deleter",
-            vec![(vec!["delete"], vec![TASK, DEADLINE, OPEN, ESCALATION])],
+            vec![(vec!["delete"], vec![TASK, DEADLINE, OPEN, ESCALATION, "*"])],
         ),
         (
             "freezer",
@@ -1466,6 +1544,17 @@ fn world() -> Kernel {
             ],
         ),
         (
+            "absenceOwner",
+            vec![(vec!["read", "create", "write"], vec![ABSENCE])],
+        ),
+        (
+            "deputy",
+            vec![
+                (vec!["read"], task_types.clone()),
+                (vec!["read"], vec![OPEN, ESCALATION, ABSENCE]),
+            ],
+        ),
+        (
             "accounts",
             vec![(vec!["read"], vec![HOLDER, GROUP, PROFILE])],
         ),
@@ -1481,18 +1570,32 @@ fn world() -> Kernel {
                     vec![OPEN, ESCALATION],
                 ),
                 (vec!["read"], vec![HOLDER, "base:Registered"]),
+                (
+                    vec!["read"],
+                    vec![
+                        "base:Account",
+                        ACCOUNT,
+                        "base:AgentAccount",
+                        "base:DroneAccount",
+                        GROUP,
+                        "base:Delegation",
+                    ],
+                ),
                 (vec!["read", "write", "create", "delete"], vec![TRAY]),
+                // the checks find absences wherever they lie
+                (vec!["read"], vec![ABSENCE]),
             ],
         ),
         (
+            // as module.ts declares it at `tasks-trays`: rooms (a task tray is a folder too),
+            // placing for the rules, seating, the absences, and deleting on the room alone
             "trays",
             vec![
                 (vec!["place"], vec!["*"]),
-                (
-                    vec!["read", "write", "create", "remove", "delete"],
-                    vec![ROOM],
-                ),
-                (vec!["grant"], vec![ASSIGNMENT]),
+                (vec!["read", "create"], vec![ROOM, FOLDER]),
+                (vec!["grant"], vec![MEMBERSHIP]),
+                (vec!["read", "create", "write"], vec![ABSENCE]),
+                (vec!["delete"], vec!["*"]),
             ],
         ),
     ]
@@ -1509,8 +1612,9 @@ fn world() -> Kernel {
     for room in [ROOM_TASKS, ROOM_TRAYS] {
         k.assign(SYSTEM, "deleter", room);
         k.assign(SYSTEM, "freezer", room);
-        k.assign("worker", "deleter", room);
     }
+    // workers delete only at `tasks`, never in the trays
+    k.assign("worker", "deleter", ROOM_TASKS);
     k.assign("reader", "reader", ROOT);
     k.assign(EVERYONE, "accounts", ROOT);
     for h in ["h", "e", "m", "n"] {
@@ -1543,7 +1647,10 @@ fn dispatch(h: &As, op: &str, params: &Value) -> Result<Value, String> {
         "markOpenTasks" => mark_open_tasks(h, params),
         "migrateEscalations" => migrate_escalations_hook(h, params),
         "ensureTray" => ensure_tray_hook(h, params),
-        "migrate" => migrate(h, params),
+        "setUpTrays" => set_up_trays(h, params),
+        "trayForAccount" => tray_for_account(h, params),
+        "onAbsence" => on_absence(h, params),
+        "syncDeputies" => sync_deputies(h),
         "repairTrays" => repair_trays(h),
         other => panic!("no dispatch for {other}"),
     }
@@ -1608,6 +1715,15 @@ impl<'a> As<'a> {
         let assignments = self.k.assignments.borrow().clone();
         let out = self.apply(&ops).and_then(|created| {
             self.k.sync_assignments();
+            // a tray without its rooms: the placement rules find no target
+            if self.k.world
+                && self.k.objects.borrow().values().any(|o| {
+                    part(o, TRAY).is_some()
+                        && (first(o, "taskRoom").is_none() || first(o, "watchRoom").is_none())
+                })
+            {
+                return Err(kernel_error("placement.no_target"));
+            }
             self.link_hooks(&ops, &created)?;
             if self.k.rules_on_attach
                 && ops
@@ -2126,6 +2242,16 @@ impl<'a> As<'a> {
                     if !allowed {
                         return Err(kernel_error("rights.denied"));
                     }
+                    // a room of a kind: only the kinds of this module, with a folder where the kind
+                    // has one
+                    if let Some(kind) = op["types"][ROOM]["kind"].as_str() {
+                        if ![TRAY_KIND, WATCH_KIND].contains(&kind) {
+                            return Err(kernel_error("room.kind_foreign"));
+                        }
+                        if kind == TRAY_KIND && !types.iter().any(|t| t == FOLDER) {
+                            return Err(kernel_error("room.kind_needs_folder"));
+                        }
+                    }
                     *k.created.borrow_mut() += 1;
                     let id = format!("new-{}", k.created.borrow());
                     let parts: Vec<Value> = op["types"]
@@ -2240,6 +2366,47 @@ impl<'a> As<'a> {
                         }
                     }
                     Kernel::bump(o);
+                }
+                "seat" | "unseat" => {
+                    // `{"op": "seat" | "unseat", "room", "seat", "holder"}`: seats of this module
+                    // are filled only by its carrier from its code (`fill: "operation"`), with
+                    // `grant` on memberships at the room and the seat's profiles held itself
+                    let room = resolve(created, &op["room"]);
+                    let holder = resolve(created, &op["holder"]);
+                    let seat = op["seat"].as_str().unwrap();
+                    let Some(profiles) = k
+                        .kind_of(&room)
+                        .and_then(|kind| Kernel::seat_profiles(&kind, seat))
+                    else {
+                        return Err(kernel_error("seat.unknown"));
+                    };
+                    if self.who != SYSTEM || self.ctx.op.is_empty() {
+                        return Err(kernel_error("seat.operation_only"));
+                    }
+                    if !k.granted(self.who, "grant", MEMBERSHIP, std::slice::from_ref(&room)) {
+                        return Err(kernel_error("rights.denied"));
+                    }
+                    let Some(h) = k.objects.borrow().get(&holder).cloned() else {
+                        return Err(not_found());
+                    };
+                    if is_delegated(&h) {
+                        return Err(kernel_error("seat.holder_invalid"));
+                    }
+                    let sits = k.seated(&room, seat).contains(&holder);
+                    if op["op"] == "seat" {
+                        if !sits {
+                            for p in profiles {
+                                k.assign(&holder, p, &room);
+                            }
+                        }
+                    } else {
+                        if !sits {
+                            return Err(kernel_error("seat.not_holder"));
+                        }
+                        k.assignments.borrow_mut().retain(|(h, p, r)| {
+                            !(h == &holder && r == &room && profiles.contains(p))
+                        });
+                    }
                 }
                 "place" => {
                     // `place` needs read on the object: without it the object is not found
@@ -2709,8 +2876,13 @@ impl Host for As<'_> {
             MARK_FILTER,
             LEGACY_ESCALATED,
             FREEZE_FILTER,
+            ACCOUNTS_WHERE,
+            RUNNING_WHERE,
+            BEGUN_WHERE,
+            EXPIRED_WHERE,
         ]
         .contains(&wh.as_str());
+        let today = self.now().date_naive();
         let cutoff = self.now() - Duration::days(FREEZE_AFTER_DAYS);
         if !known {
             return Err(
@@ -2728,7 +2900,22 @@ impl Host for As<'_> {
             }
             match wh.as_str() {
                 "" => true,
-                HELD_FILTER => has(o, "assignees") || has(o, "escalateTo"),
+                HELD_FILTER => {
+                    part(o, TASK).is_some_and(|t| !is_closed(t))
+                        && (has(o, "assignees") || has(o, "escalateTo"))
+                }
+                ACCOUNTS_WHERE => true,
+                RUNNING_WHERE | BEGUN_WHERE | EXPIRED_WHERE => {
+                    let a = part(o, ABSENCE).cloned().unwrap_or_default();
+                    let (from, until) = (day(a.get("from")), day(a.get("until")));
+                    match wh.as_str() {
+                        RUNNING_WHERE => {
+                            from.is_some_and(|f| f <= today) && until.is_some_and(|u| u >= today)
+                        }
+                        BEGUN_WHERE => from.is_some_and(|f| f <= today),
+                        _ => until.is_some_and(|u| u < today - Duration::days(30)),
+                    }
+                }
                 MARK_FILTER => is_open_attrs(&json!(part(o, TASK).cloned().unwrap_or_default())),
                 LEGACY_ESCALATED => {
                     o["frozen"] != json!(true)
@@ -3174,6 +3361,20 @@ impl Host for As<'_> {
     /// list, what the order deleted) that are not frozen and point into them, sorted by field and
     /// object, at most 100 of those the identity may read; an id deleted in this order needs no
     /// read right, any other unreadable one is `object.not_found`.
+    fn seat_holders(&self, room: &str, seat: &str) -> Result<Vec<String>, String> {
+        let k = self.k;
+        k.seat_reads
+            .borrow_mut()
+            .push((room.to_string(), seat.to_string()));
+        if !k.sees_room(self.who, room) && !k.reads_room(self.who, room) {
+            return Err(not_found());
+        }
+        if k.kind_of(room).is_none() {
+            return Err(kernel_error("seat.unknown"));
+        }
+        Ok(k.seated(room, seat))
+    }
+
     fn blockers(&self, ids: &[String]) -> Result<Value, String> {
         let k = self.k;
         let set: Vec<String> = if ids.is_empty() {
@@ -4265,7 +4466,7 @@ fn assigning_places_the_task_in_the_holders_task_room() {
     k.order_as("worker", &assign_op("t", "h")).unwrap();
     assert_eq!(
         k.placements_of("t"),
-        placed(&[("r1", ""), ("h-tasks", "rule:tasks:assigned")])
+        placed(&[("r1", ""), ("h-tasks", "rule:tasks:tray")])
     );
     // h reads and writes the task, and sees only the room it may read
     assert_eq!(h.get("t").unwrap()["rooms"], json!(["h-tasks"]));
@@ -4394,8 +4595,8 @@ fn an_escalated_task_lies_in_both_rooms_of_the_target() {
         k.placements_of("t"),
         placed(&[
             ("r1", ""),
-            ("e-watch", "rule:tasks:watched"),
-            ("e-tasks", "rule:tasks:assigned")
+            ("e-watch", "rule:tasks:watch"),
+            ("e-tasks", "rule:tasks:tray")
         ])
     );
     assert!(e.may("t", "write").unwrap());
@@ -4471,7 +4672,7 @@ fn a_task_left_in_no_room_goes_to_the_fallback_room() {
         .retain(|p| !p.1.is_empty());
     assert_eq!(
         k.placements_of("t"),
-        placed(&[("h-tasks", "rule:tasks:assigned")])
+        placed(&[("h-tasks", "rule:tasks:tray")])
     );
     k.order_as("worker", &unassign_op("t", "h")).unwrap();
     assert_eq!(k.placements_of("t"), placed(&[(ROOM_TASKS, "fallback")]));
@@ -5044,7 +5245,7 @@ fn rules_are_evaluated_once_at_the_end_of_the_order() {
     out.unwrap();
     assert_eq!(
         k.placements_of("t"),
-        placed(&[("r1", ""), ("h-tasks", "rule:tasks:assigned")])
+        placed(&[("r1", ""), ("h-tasks", "rule:tasks:tray")])
     );
 }
 
@@ -5076,7 +5277,7 @@ fn attaching_a_tray_by_order_places_the_holders_tasks() {
     k.order_as(SYSTEM, &attach).unwrap();
     assert_eq!(
         k.placements_of("t"),
-        placed(&[("r1", ""), ("h-tasks", "rule:tasks:assigned")])
+        placed(&[("r1", ""), ("h-tasks", "rule:tasks:tray")])
     );
     let e = err(k.order_as(SYSTEM, &json!([{ "op": "attach", "id": "h", "type": TRAY, "values": { TRAY_SINCE: "2026-12-01T00:00:00Z" } }])));
     assert_eq!(e["error_id"], "type.already_attached");
@@ -5132,11 +5333,11 @@ fn a_first_assignment_gives_a_group_its_tray() {
     // both rooms lie in tasks-trays, named without the holder
     for (room, name) in [(&task_room, "tasks"), (&watch_room, "watch")] {
         assert_eq!(first(&k.obj(room), "parent").unwrap(), ROOM_TRAYS);
-        assert_eq!(k.obj(room)["parts"][0]["attributes"]["name"], name);
+        assert_eq!(part(&k.obj(room), ROOM).unwrap()["name"], name);
     }
     assert!(
         k.placements_of("t")
-            .contains(&(task_room, "rule:tasks:assigned".to_string()))
+            .contains(&(task_room, "rule:tasks:tray".to_string()))
     );
     assert!(k.who("m").may("t", "write").unwrap());
     k.order_as("m", &rename_op("t", "Ours")).unwrap();
@@ -5153,7 +5354,7 @@ fn an_escalation_target_reads_but_does_not_write() {
     let (_, watch_room) = k.trays_of("e");
     assert_eq!(
         k.placements_of("t"),
-        placed(&[("r1", ""), (watch_room.as_str(), "rule:tasks:watched")])
+        placed(&[("r1", ""), (watch_room.as_str(), "rule:tasks:watch")])
     );
     assert!(k.who("e").get("t").is_ok());
     assert!(!k.who("e").may("t", "write").unwrap());
@@ -5174,13 +5375,13 @@ fn the_tray_comes_in_one_order_and_its_attachment_places_the_task() {
     let attaches = ops.iter().filter(|o| o["op"] == "attach").count();
     assert_eq!(
         (creates, attaches),
-        (4, 1),
-        "two rooms, two assignments and the attached tray"
+        (2, 1),
+        "two rooms and the attached tray; the seats give the profiles"
     );
     let (task_room, _) = k.trays_of("h");
     assert_eq!(
         k.placements_of("t"),
-        placed(&[("r1", ""), (task_room.as_str(), "rule:tasks:assigned")])
+        placed(&[("r1", ""), (task_room.as_str(), "rule:tasks:tray")])
     );
     assert!(k.who("h").may("t", "write").unwrap());
     // the tray carries when it was attached
@@ -5289,8 +5490,8 @@ fn escalating_gives_the_target_its_tray_and_both_rooms() {
         k.placements_of("u"),
         placed(&[
             ("r1", ""),
-            (task_room.as_str(), "rule:tasks:assigned"),
-            (watch_room.as_str(), "rule:tasks:watched")
+            (task_room.as_str(), "rule:tasks:tray"),
+            (watch_room.as_str(), "rule:tasks:watch")
         ])
     );
     assert!(k.who("e").may("u", "write").unwrap());
@@ -5427,7 +5628,7 @@ fn put_subtasks(k: &Kernel, parent: &str, n: usize) {
 fn upgrade(k: &Kernel, from: Value, state: Value) -> Result<Value, String> {
     k.hook(
         SYSTEM,
-        "migrate",
+        "setUpTrays",
         &json!({ "on": "upgrade", "module": "tasks", "from": from, "to": "0.6.0", "state": state }),
     )
 }
@@ -5435,7 +5636,7 @@ fn upgrade(k: &Kernel, from: Value, state: Value) -> Result<Value, String> {
 fn activate(k: &Kernel) -> Result<Value, String> {
     k.hook(
         SYSTEM,
-        "migrate",
+        "setUpTrays",
         &json!({ "on": "activate", "module": "tasks", "version": "0.6.0" }),
     )
 }
@@ -5516,11 +5717,14 @@ fn the_migration_gives_every_holder_its_tray() {
         json!("done");
     k.freeze("t-c");
     k.apply_rules();
+    // only open tasks count: e holds only a done one and gets no tray here (as a person account
+    // it gets one in the accounts phase; here it is none)
     assert_eq!(
         upgrade(&k, Value::Null, json!({})).unwrap(),
-        json!({ "trays": 3, "tasks": 3 })
+        json!({ "trays": 2, "tasks": 2 })
     );
-    for h in ["h", "e", "g"] {
+    assert!(part(&k.obj("e"), TRAY).is_none());
+    for h in ["h", "g"] {
         assert_eq!(
             part(&k.obj(h), TRAY).unwrap()[TRAY_SINCE],
             "2026-11-27T15:00:00Z",
@@ -5541,7 +5745,7 @@ fn the_migration_gives_every_holder_its_tray() {
     let (_, watch) = k.trays_of("h");
     assert!(
         k.placements_of("t-c")
-            .contains(&(watch, "rule:tasks:watched".to_string()))
+            .contains(&(watch, "rule:tasks:watch".to_string()))
     );
     assert!(holders_without_tray(&k).is_empty());
 }
@@ -5557,7 +5761,7 @@ fn a_second_migration_writes_nothing_and_a_current_one_reads_nothing() {
     );
     assert_eq!(carrier_orders(&k).len(), orders);
     let queries = k.query_log.borrow().len();
-    for from in ["0.6.0", "0.7.1", "1.0.0"] {
+    for from in ["0.9.0-alpha.1", "0.9.1", "1.0.0"] {
         assert_eq!(
             upgrade(&k, json!(from), json!({})).unwrap(),
             json!({ "skipped": "current" })
@@ -5601,7 +5805,10 @@ fn the_migration_goes_in_sections_by_cost_and_by_reads() {
     }
     k.apply_rules();
     let r = upgrade(&k, Value::Null, json!({})).unwrap();
-    assert_eq!(r, json!({ "more": true, "state": { "after": "t299" } }));
+    assert_eq!(
+        r,
+        json!({ "more": true, "state": { "phase": "tasks", "after": "t299" } })
+    );
     assert!(carrier_orders(&k).is_empty());
     assert_eq!(
         upgrade(&k, Value::Null, r["state"].clone()).unwrap(),
@@ -5637,45 +5844,45 @@ fn a_refused_tray_ends_the_migration_with_the_kernels_error() {
 }
 
 #[test]
-fn activate_guards_without_writing_what_does_not_fit() {
-    // 30 holders do not fit one section: refused before any order, every time
-    let k = holders_with_one_task(30);
-    for _ in 0..3 {
-        let e = err(activate(&k));
-        assert_eq!(e["error_id"], "tasks.migrate_incomplete");
-        assert_eq!(e["status"], 409);
-        assert_eq!(e["params"]["holders"], 20);
-        assert_eq!(
-            (
-                e["params"]["reason"].clone(),
-                e["params"]["truncated"].clone(),
-                e["params"]["scanned"].clone()
-            ),
-            (json!("budget"), json!(false), json!(20))
-        );
-        assert!(carrier_orders(&k).is_empty());
+fn activate_works_in_sections_like_the_upgrade() {
+    /// Runs `activate` section by section; the trays each section created.
+    fn activate_all(k: &Kernel) -> Vec<usize> {
+        let mut state = json!({});
+        let mut sections = vec![];
+        loop {
+            let before = carrier_orders(k).len();
+            let r = k
+                .hook(
+                    SYSTEM,
+                    "setUpTrays",
+                    &json!({ "on": "activate", "module": "tasks", "version": "0.9.0", "state": state }),
+                )
+                .unwrap();
+            sections.push(carrier_orders(k).len() - before);
+            if r["more"] != json!(true) {
+                return sections;
+            }
+            assert!(sections.len() < 50, "activate does not end");
+            state = r["state"].clone();
+        }
     }
-    // as an upgrade from no version it runs through in sections
-    assert_eq!(upgrade_all(&k, Value::Null), vec![19, 11]);
-
-    // five holders fit: activate sets them up; a new tenant ends at once
+    // 30 holders do not fit one section: two sections, as for an upgrade
+    let k = holders_with_one_task(30);
+    assert_eq!(activate_all(&k), vec![19, 11]);
+    assert!(holders_without_tray(&k).is_empty());
+    // five holders fit one section; a new tenant ends at once
     let k = holders_with_one_task(5);
     assert_eq!(activate(&k).unwrap(), json!({ "trays": 5, "tasks": 5 }));
     let k = world();
     assert_eq!(activate(&k).unwrap(), json!({ "trays": 0, "tasks": 0 }));
     assert!(carrier_orders(&k).is_empty());
-
     // an unreadable `from` migrates
     let k = holders_with_one_task(2);
     assert_eq!(
         upgrade(&k, json!("not-a-version"), json!({})).unwrap(),
         json!({ "trays": 2, "tasks": 2 })
     );
-}
-
-#[test]
-fn the_guard_reads_far_and_writes_little() {
-    // 2,000 tasks; all holders but three have their trays
+    // 2,000 tasks; all holders but three have their trays: sections of 300 tasks, few writes
     let k = world();
     for i in 0..20 {
         let h = format!("w{i:02}");
@@ -5694,7 +5901,7 @@ fn the_guard_reads_far_and_writes_little() {
         put_task(&k, &format!("u{i}"), "r1", json!({ "assignees": [h] }));
     }
     k.apply_rules();
-    assert_eq!(activate(&k).unwrap(), json!({ "trays": 3, "tasks": 2000 }));
+    assert_eq!(activate_all(&k).iter().sum::<usize>(), 3);
     assert!(holders_without_tray(&k).is_empty());
 }
 
@@ -5735,7 +5942,7 @@ fn queries_follow_no_reference_and_fall_back_without_the_named_filter() {
         k.query_log
             .borrow()
             .iter()
-            .all(|(_, w, _)| w == HELD_FILTER || w.is_empty())
+            .all(|(_, w, _)| w == HELD_FILTER || w == ACCOUNTS_WHERE || w.is_empty())
     );
     let c = k.handle(SYSTEM, declared("repairTrays"));
     assert_eq!(
@@ -6040,7 +6247,7 @@ fn repair_keeps_rooms_with_content_and_sees_only_the_first_500() {
 #[test]
 fn queries_give_references_only_when_asked() {
     let k = holders_with_one_task(1);
-    let c = k.handle(SYSTEM, declared("migrate"));
+    let c = k.handle(SYSTEM, declared("setUpTrays"));
     let plain = c.query(TASK, &json!({ "where": HELD_FILTER })).unwrap();
     assert!(plain["items"][0].get("references").is_none());
     let asked = c
@@ -9015,8 +9222,11 @@ fn only_the_module_writes_the_record_and_escalated_at_is_only_cleared() {
     let e = k.who("worker").order(&update).unwrap_err();
     assert!(e.contains("tasks.escalation_reserved"), "{e}");
     assert_eq!(escalation(&k, "t")["escalationReason"], "overdue");
-    // detaching it arms the escalation again, for whoever may
+    // detaching it arms the escalation again, for whoever may delete at a room of the task: a
+    // worker only at `tasks`, so not here, unless given the right at the task's room
     let detach = json!([{ "op": "detach", "id": "t", "type": ESCALATION }]);
+    assert!(k.who("worker").order(&detach).is_err());
+    k.assign("worker", "deleter", "r1");
     assert!(k.who("worker").order(&detach).is_ok());
     assert_eq!(escalation(&k, "t"), Value::Null);
 }
@@ -10082,31 +10292,6 @@ fn whoever_may_delete_a_task_of_the_modules_own_deletes_it() {
 }
 
 #[test]
-fn a_tasks_rights_alone_never_delete_another_modules_object() {
-    // the type of the other module hidden from the worker, or seen without the right to delete it
-    for read in [false, true] {
-        let k = mail_world();
-        if read {
-            k.assign("worker", "mailread", ROOT);
-        }
-        let e = err(delete_as(&k, "worker", "doc"));
-        assert_eq!(
-            (e["error_id"].clone(), e["status"].clone()),
-            (json!("tasks.delete_reserved"), json!(422)),
-            "read: {read}"
-        );
-        // the modules are named only to who sees them; who sees none is told of a hidden type
-        let params = if read {
-            json!({ "id": "doc", "modules": ["mail"] })
-        } else {
-            json!({ "id": "doc", "modules": [], "hidden": true })
-        };
-        assert_eq!(e["params"], params, "read: {read}");
-        assert!(k.objects.borrow().contains_key("doc"));
-    }
-}
-
-#[test]
 fn an_open_task_the_deleter_cannot_see_is_not_deleted_with_its_object() {
     // the carrier of mail may delete its object but cannot see the task on it
     let k = mail_world();
@@ -10150,47 +10335,76 @@ fn an_open_task_the_deleter_cannot_see_is_not_deleted_with_its_object() {
 }
 
 #[test]
-fn the_right_to_delete_the_other_type_or_that_modules_carrier_deletes_the_object() {
-    let k = mail_world();
-    k.assign("worker", "maildel", ROOT);
-    delete_as(&k, "worker", "doc").unwrap();
-    assert!(!k.objects.borrow().contains_key("doc"));
-    // the carrier of mail, with no right to delete on its own here: the guard lets it pass
+fn the_right_to_delete_at_the_room_deletes_another_modules_object_with_its_task() {
+    // deleting is a right on the room alone: the worker deletes at `tasks` whatever the object
+    // carries, whether it sees the other module's type or not, frozen or not
+    for (read, frozen) in [(false, false), (true, false), (false, true)] {
+        let k = mail_world();
+        if read {
+            k.assign("worker", "mailread", ROOT);
+        }
+        if frozen {
+            k.objects.borrow_mut().get_mut("doc").unwrap()["parts"][0]["attributes"]["status"] =
+                json!("done");
+            k.objects.borrow_mut().get_mut("doc").unwrap()["parts"]
+                .as_array_mut()
+                .unwrap()
+                .retain(|p| p["type"] != OPEN);
+            k.freeze("doc");
+        }
+        delete_as(&k, "worker", "doc").unwrap();
+        assert!(
+            !k.objects.borrow().contains_key("doc"),
+            "read: {read}, frozen: {frozen}"
+        );
+    }
+    // the hook lets every identity pass that sees the open task: the module's own account, the
+    // carrier of another module, a reader with the right to delete at `tasks`
     let k = mail_world();
     let before = json!({ "phase": "before", "on": "delete", "type": TASK, "id": "doc",
         "op": { "op": "delete", "id": "doc" } });
-    assert_eq!(
-        k.hook("mailer", "onTaskDelete", &before).unwrap(),
-        json!({ "changed": false })
-    );
-    // the carrier of a module the object has nothing of is refused
-    k.objects
-        .borrow_mut()
-        .insert("crm".into(), carrier("crm", "crm"));
-    k.placements
-        .borrow_mut()
-        .insert("crm".into(), vec![(ROOT.to_string(), String::new())]);
-    k.assign("crm", "reader", ROOT);
-    k.assign("crm", "mailread", ROOT);
-    assert_eq!(
-        err_id(k.hook("crm", "onTaskDelete", &before)),
-        "tasks.delete_reserved"
-    );
-    // the module's own account is no carrier of the other module: its rights on tasks never
-    // delete the object
-    assert_eq!(
-        err_id(k.hook(SYSTEM, "onTaskDelete", &before)),
-        "tasks.delete_reserved"
-    );
-    assert_eq!(
-        err_id(delete_as(&k, SYSTEM, "doc")),
-        "tasks.delete_reserved"
-    );
-    assert!(k.objects.borrow().contains_key("doc"));
+    for who in [SYSTEM, "mailer", "worker"] {
+        assert_eq!(
+            k.hook(who, "onTaskDelete", &before).unwrap(),
+            json!({ "changed": false }),
+            "{who}"
+        );
+    }
+    k.assign("reader", "deleter", ROOM_TASKS);
+    delete_as(&k, "reader", "doc").unwrap();
+    assert!(!k.objects.borrow().contains_key("doc"));
     // detaching the task is checked elsewhere
-    let detach = json!({ "phase": "before", "on": "delete", "type": TASK, "id": "doc",
-        "op": { "op": "detach", "id": "doc", "type": TASK } });
+    let detach = json!({ "phase": "before", "on": "delete", "type": TASK, "id": "own",
+        "op": { "op": "detach", "id": "own", "type": TASK } });
     assert!(k.hook("worker", "onTaskDelete", &detach).is_ok());
+}
+
+#[test]
+fn a_documents_task_goes_with_the_document_under_the_transition_rule() {
+    for id in ["together", "later", "docfirst"] {
+        let k = dms_world();
+        delete_as(&k, "worker", id).unwrap();
+        assert!(!k.objects.borrow().contains_key(id), "{id}");
+    }
+}
+
+#[test]
+fn workers_delete_nothing_in_the_trays() {
+    let k = world();
+    k.give_tray("h");
+    k.add_task(
+        "t",
+        "r1",
+        json!({ "status": "open" }),
+        json!({ "assignees": ["h"] }),
+    );
+    let (task_room, _) = k.trays_of("h");
+    assert!(k.rooms_of("t").contains(&task_room));
+    // the task lies in `r1` and in the tray: the worker deletes only at `tasks`
+    assert_eq!(err_id(delete_as(&k, "worker", "t")), "rights.denied");
+    // nor does the holder delete what lies in its tray
+    assert_eq!(err_id(delete_as(&k, "h", "t")), "rights.denied");
+    assert!(k.objects.borrow().contains_key("t"));
 }
 
 // ---------- the delete guard under the kernel's transition rule for deleting ----------
@@ -10239,61 +10453,6 @@ fn dms_world() -> Kernel {
 }
 
 #[test]
-fn a_task_right_alone_deletes_no_document_whether_created_with_its_task_or_attached_later() {
-    for id in ["together", "later", "docfirst"] {
-        for read in [false, true] {
-            let k = dms_world();
-            if read {
-                k.assign("worker", "dmsread", ROOT);
-            }
-            // the kernel's rule: the right on `tasks:Task` held since creation deletes the whole
-            assert_eq!(
-                k.who("worker").may(id, "delete").unwrap(),
-                id != "docfirst",
-                "{id}"
-            );
-            let e = err(delete_as(&k, "worker", id));
-            assert_eq!(
-                (e["error_id"].clone(), e["status"].clone()),
-                (json!("tasks.delete_reserved"), json!(422)),
-                "{id}, read: {read}"
-            );
-            let params = if read {
-                json!({ "id": id, "modules": ["dms"] })
-            } else {
-                json!({ "id": id, "modules": [], "hidden": true })
-            };
-            assert_eq!(e["params"], params, "{id}, read: {read}");
-            assert!(k.objects.borrow().contains_key(id));
-        }
-    }
-}
-
-#[test]
-fn the_right_to_delete_the_document_or_the_dms_carrier_deletes_it_with_its_task() {
-    for id in ["together", "later", "docfirst"] {
-        let k = dms_world();
-        k.assign("worker", "dmsdel", ROOT);
-        delete_as(&k, "worker", id).unwrap();
-        assert!(!k.objects.borrow().contains_key(id), "{id}");
-        // the carrier of dms passes the guard, never the module's own account
-        let k = dms_world();
-        let before = json!({ "phase": "before", "on": "delete", "type": TASK, "id": id,
-            "op": { "op": "delete", "id": id } });
-        assert_eq!(
-            k.hook("dmser", "onTaskDelete", &before).unwrap(),
-            json!({ "changed": false }),
-            "{id}"
-        );
-        assert_eq!(
-            err_id(k.hook(SYSTEM, "onTaskDelete", &before)),
-            "tasks.delete_reserved",
-            "{id}"
-        );
-    }
-}
-
-#[test]
 fn a_task_of_the_modules_own_stays_deletable_under_the_transition_rule_frozen_or_not() {
     let k = dms_world();
     delete_as(&k, "worker", "own").unwrap();
@@ -10309,23 +10468,6 @@ fn a_task_of_the_modules_own_stays_deletable_under_the_transition_rule_frozen_or
     assert!(!k.who("worker").may("own", "write").unwrap());
     delete_as(&k, "worker", "own").unwrap();
     assert!(!k.objects.borrow().contains_key("own"));
-}
-
-#[test]
-fn a_frozen_document_seen_by_the_deleter_stays_for_a_task_right_alone() {
-    let k = dms_world();
-    k.objects.borrow_mut().get_mut("together").unwrap()["parts"][0]["attributes"]["status"] =
-        json!("done");
-    k.objects.borrow_mut().get_mut("together").unwrap()["parts"]
-        .as_array_mut()
-        .unwrap()
-        .retain(|p| p["type"] != OPEN);
-    k.freeze("together");
-    k.assign("worker", "dmsread", ROOT);
-    let e = err(delete_as(&k, "worker", "together"));
-    assert_eq!(e["error_id"], "tasks.delete_reserved");
-    assert_eq!(e["params"]["modules"], json!(["dms"]));
-    assert!(k.objects.borrow().contains_key("together"));
 }
 
 // ---------- deleting a template, with the kernel ending its links ----------
@@ -10390,37 +10532,6 @@ fn a_frozen_task_of_the_modules_own_is_deleted_by_whoever_may_delete_it() {
 }
 
 #[test]
-fn a_frozen_object_of_another_module_stays_for_a_task_right_alone() {
-    // a kernel that asks the right on every type: the hidden type shows
-    let mut k = mail_world();
-    k.transition_delete = false;
-    k.freeze("doc");
-    let e = err(delete_as(&k, "worker", "doc"));
-    assert_eq!(e["error_id"], "tasks.delete_reserved");
-    assert_eq!(
-        e["params"],
-        json!({ "id": "doc", "modules": [], "hidden": true })
-    );
-    assert!(k.objects.borrow().contains_key("doc"));
-    // with the right to delete the other type it goes, frozen or not
-    k.assign("worker", "maildel", ROOT);
-    delete_as(&k, "worker", "doc").unwrap();
-    assert!(!k.objects.borrow().contains_key("doc"));
-}
-
-#[test]
-fn deleting_needs_no_write_and_a_hidden_type_is_found_without_it() {
-    // `reader` reads tasks and deletes them in the module's rooms, but writes nothing
-    let k = mail_world();
-    k.assign("reader", "deleter", ROOM_TASKS);
-    let e = err(delete_as(&k, "reader", "doc"));
-    assert_eq!(e["error_id"], "tasks.delete_reserved");
-    assert!(k.objects.borrow().contains_key("doc"));
-    delete_as(&k, "reader", "own").unwrap();
-    assert!(!k.objects.borrow().contains_key("own"));
-}
-
-#[test]
 fn a_part_of_a_frozen_whole_is_left_to_the_kernel() {
     let k = mail_world();
     k.add_task(
@@ -10432,57 +10543,6 @@ fn a_part_of_a_frozen_whole_is_left_to_the_kernel() {
     k.freeze("own");
     assert!(is_frozen_in(&k, "own1"));
     assert_eq!(err_id(delete_as(&k, "worker", "own1")), "object.frozen");
-}
-
-#[test]
-fn the_kernels_own_types_make_no_object_another_modules() {
-    // the right to delete a `base` type on the object does not stand for the other module's right
-    let mut k = mail_world();
-    k.profiles.insert(
-        "basedel",
-        vec![(vec!["read", "write", "delete"], vec!["base:Thing"])],
-    );
-    k.objects.borrow_mut().get_mut("doc").unwrap()["parts"]
-        .as_array_mut()
-        .unwrap()
-        .push(json!({ "type": "base:Thing", "attributes": {} }));
-    k.assign("worker", "basedel", ROOT);
-    let e = err(delete_as(&k, "worker", "doc"));
-    assert_eq!(e["error_id"], "tasks.delete_reserved");
-    // and `base` is named as no module
-    assert_eq!(e["params"]["modules"], json!([]));
-    assert!(k.objects.borrow().contains_key("doc"));
-}
-
-#[test]
-fn a_type_the_deleter_cannot_see_is_named_as_hidden_not_as_another_modules() {
-    // a kernel type the worker may not read on a task of the module's own
-    let k = mail_world();
-    k.objects.borrow_mut().get_mut("own").unwrap()["parts"]
-        .as_array_mut()
-        .unwrap()
-        .push(json!({ "type": "base:Person", "attributes": {} }));
-    let e = err(delete_as(&k, "worker", "own"));
-    assert_eq!(e["error_id"], "tasks.delete_reserved");
-    assert_eq!(e["status"], 422);
-    assert_eq!(
-        e["params"],
-        json!({ "id": "own", "modules": [], "hidden": true })
-    );
-    assert!(
-        e["description"].as_str().unwrap().contains("cannot see"),
-        "{e}"
-    );
-    assert!(k.objects.borrow().contains_key("own"));
-    // a type of another module the deleter sees names that module, and no hidden type
-    let k = mail_world();
-    k.assign("worker", "mailread", ROOT);
-    let e = err(delete_as(&k, "worker", "doc"));
-    assert_eq!(e["params"].get("hidden"), None);
-    assert!(
-        !e["description"].as_str().unwrap().contains("cannot see"),
-        "{e}"
-    );
 }
 
 #[test]
@@ -11237,4 +11297,495 @@ fn a_kernel_that_refuses_the_transactions_gets_the_unlinking_in_the_order_of_the
     assert_eq!(answers[0]["state"]["direct"], true);
     assert_eq!(k.txs.borrow().len(), 1);
     assert_eq!(still_linked(&k), 0);
+}
+
+// ---------- trays as room kinds with seats ----------
+
+/// Makes an existing holder a person's account (`base:PersonAccount`).
+fn person(k: &Kernel, id: &str) {
+    k.objects.borrow_mut().get_mut(id).unwrap()["parts"]
+        .as_array_mut()
+        .unwrap()
+        .push(json!({ "type": ACCOUNT, "attributes": { "login": id } }));
+}
+
+/// Makes an existing holder an agent a person invited (a delegated account).
+fn delegated(k: &Kernel, id: &str) {
+    let mut objects = k.objects.borrow_mut();
+    let o = objects.get_mut(id).unwrap();
+    o["parts"]
+        .as_array_mut()
+        .unwrap()
+        .push(json!({ "type": "base:AgentAccount", "attributes": { "login": id } }));
+    o["references"]["delegation"] = json!(["d-1"]);
+    drop(objects);
+    k.objects.borrow_mut().insert(
+        "d-1".into(),
+        json!({ "id": "d-1", "parts": [{ "type": "base:Delegation", "attributes": {} }], "references": {}, "_version": 1 }),
+    );
+    k.placements
+        .borrow_mut()
+        .insert("d-1".into(), vec![(ROOT.to_string(), String::new())]);
+}
+
+#[test]
+fn the_tray_order_makes_rooms_of_the_kinds_links_both_and_seats_the_holder() {
+    let k = hooked();
+    k.order_as("worker", &assign_op("t", "h")).unwrap();
+    let orders = carrier_orders(&k);
+    assert_eq!(orders.len(), 1);
+    let ops = orders[0].as_array().unwrap();
+    let kinds: Vec<&str> = ops.iter().map(|o| o["op"].as_str().unwrap()).collect();
+    assert_eq!(
+        kinds,
+        ["create", "create", "attach", "link", "link", "seat", "seat"]
+    );
+    // the task tray is a room of the kind `tasks:tray` and a folder; the watch room only a room
+    assert_eq!(ops[0]["types"][ROOM]["kind"], TRAY_KIND);
+    assert!(ops[0]["types"].get(FOLDER).is_some());
+    assert_eq!(ops[1]["types"][ROOM]["kind"], WATCH_KIND);
+    assert!(ops[1]["types"].get(FOLDER).is_none());
+    // the module neither places nor assigns: the kernel's rules place, the seats give the rights
+    assert!(!ops.iter().any(|o| o["op"] == "place"));
+    assert!(!orders[0].to_string().contains(ASSIGNMENT));
+    let (task_room, watch_room) = k.trays_of("h");
+    assert_eq!(k.seated(&task_room, SEAT_HOLDER), ["h"]);
+    assert_eq!(k.seated(&watch_room, SEAT_HOLDER), ["h"]);
+    assert!(k.seated(&task_room, SEAT_DEPUTY).is_empty());
+    assert_eq!(k.kind_of(&task_room).as_deref(), Some(TRAY_KIND));
+    assert!(part(&k.obj(&task_room), FOLDER).is_some());
+    assert!(
+        k.placements_of("t")
+            .contains(&(task_room, "rule:tasks:tray".to_string()))
+    );
+}
+
+#[test]
+fn a_tray_whose_rooms_are_not_linked_in_the_same_order_fails_the_rules() {
+    let k = world();
+    k.add_room("h-tasks", "tasks", Some(ROOM_TRAYS));
+    let e = err(k.order_as(
+        SYSTEM,
+        &json!([
+            { "op": "attach", "id": "h", "type": TRAY, "values": { TRAY_SINCE: "2026-12-01T00:00:00Z" } },
+            { "op": "link", "reference": "tasks:Tray.taskRoom", "from": "h", "to": "h-tasks" },
+        ]),
+    ));
+    assert_eq!(e["error_id"], "placement.no_target");
+    assert!(part(&k.obj("h"), TRAY).is_none());
+    // the module's order always links both
+    let ops = tray_ops(
+        "h",
+        DateTime::parse_from_rfc3339("2026-11-27T15:00:00Z")
+            .unwrap()
+            .with_timezone(&Utc),
+    );
+    let links: Vec<&Value> = ops
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|o| o["op"] == "link")
+        .collect();
+    assert_eq!(links.len(), 2);
+}
+
+#[test]
+fn only_the_modules_code_seats_and_never_a_delegated_account() {
+    let k = world();
+    k.give_tray("h");
+    let (task_room, _) = k.trays_of("h");
+    let seat = json!([{ "op": "seat", "room": task_room, "seat": SEAT_DEPUTY, "holder": "e" }]);
+    // the seats are filled only by the module's code, not by an order of anyone
+    assert_eq!(err_id(k.order_as("worker", &seat)), "seat.operation_only");
+    assert_eq!(err_id(k.order_as(SYSTEM, &seat)), "seat.operation_only");
+    // an invited agent gets no tray: it would sit on no seat
+    let k = hooked();
+    delegated(&k, "e");
+    k.order_as("worker", &assign_op("t", "e")).unwrap();
+    assert!(part(&k.obj("e"), TRAY).is_none());
+    assert_eq!(k.refs("t", "assignees"), json!(["e"]));
+    assert!(carrier_orders(&k).is_empty());
+}
+
+#[test]
+fn a_person_account_gets_its_tray_when_it_is_created() {
+    let k = world();
+    person(&k, "h");
+    let params = json!({ "phase": "after", "on": "create", "type": ACCOUNT, "id": "h" });
+    assert_eq!(
+        k.hook("admin", "trayForAccount", &params).unwrap(),
+        json!({ "tray": "created" })
+    );
+    let (task_room, watch_room) = k.trays_of("h");
+    assert_eq!(k.seated(&task_room, SEAT_HOLDER), ["h"]);
+    assert_eq!(k.seated(&watch_room, SEAT_HOLDER), ["h"]);
+    assert_eq!(
+        k.hook("admin", "trayForAccount", &params).unwrap(),
+        json!({ "tray": "exists" })
+    );
+    assert_eq!(
+        err_id(k.hook("admin", "trayForAccount", &json!({}))),
+        "tasks.bad_params"
+    );
+    // a failure refuses creating the account, naming only the kernel's error
+    let k = world();
+    person(&k, "h");
+    k.assignments
+        .borrow_mut()
+        .retain(|(h, p, _)| !(h == SYSTEM && *p == "trays"));
+    let e = err(k.hook("admin", "trayForAccount", &params));
+    assert_eq!(e["error_id"], "tasks.tray_failed");
+    assert_eq!(
+        e["params"],
+        json!({ "holder": "h", "error": "rights.denied" })
+    );
+    assert!(part(&k.obj("h"), TRAY).is_none());
+}
+
+#[test]
+fn escalating_to_a_target_without_a_tray_gives_it_one_through_the_link() {
+    let k = hooked();
+    k.add_task(
+        "u",
+        "r1",
+        json!({ "status": "open", "eligible": true }),
+        json!({ "escalateTo": ["e"] }),
+    );
+    // the target came in before trays existed: no tray yet
+    assert!(part(&k.obj("e"), TRAY).is_none());
+    k.request(SYSTEM, "escalate", &json!({})).unwrap();
+    let (task_room, _) = k.trays_of("e");
+    assert_eq!(k.seated(&task_room, SEAT_HOLDER), ["e"]);
+    assert!(k.rooms_of("u").contains(&task_room));
+}
+
+/// Runs `setUpTrays` for `on` section by section; the answers.
+fn set_up_all(k: &Kernel, on: &str, from: Value) -> Vec<Value> {
+    let mut state = json!({});
+    let mut out = vec![];
+    loop {
+        let r = k
+            .hook(
+                SYSTEM,
+                "setUpTrays",
+                &json!({ "on": on, "module": "tasks", "from": from, "state": state }),
+            )
+            .unwrap();
+        out.push(r.clone());
+        if r["more"] != json!(true) {
+            return out;
+        }
+        assert!(out.len() < 50, "setUpTrays does not end");
+        state = r["state"].clone();
+    }
+}
+
+#[test]
+fn the_lifecycle_gives_every_person_and_every_holder_of_an_open_task_its_trays() {
+    for on in ["activate", "upgrade"] {
+        let k = world();
+        for p in ["h", "e"] {
+            person(&k, p);
+        }
+        // a group with an open task, an account with only a closed one
+        k.add_task(
+            "open",
+            "r1",
+            json!({ "status": "open" }),
+            json!({ "assignees": ["g"] }),
+        );
+        k.add_task(
+            "closed",
+            "r1",
+            json!({ "status": "done" }),
+            json!({ "assignees": ["m"] }),
+        );
+        let answers = set_up_all(&k, on, json!("0.8.0-alpha.8"));
+        // the accounts and the open task fit one section
+        assert_eq!(answers.len(), 1, "{on}");
+        assert_eq!(answers[0], json!({ "trays": 3, "tasks": 1 }), "{on}");
+        for h in ["h", "e", "g"] {
+            let (task_room, _) = k.trays_of(h);
+            assert_eq!(k.seated(&task_room, SEAT_HOLDER), [h], "{on} {h}");
+        }
+        assert!(part(&k.obj("m"), TRAY).is_none(), "{on}");
+        assert!(part(&k.obj("n"), TRAY).is_none(), "{on}");
+        // the kernel places the open task into the group's tray
+        let (task_room, _) = k.trays_of("g");
+        assert!(k.rooms_of("open").contains(&task_room), "{on}");
+        // a second run writes nothing
+        let before = carrier_orders(&k).len();
+        set_up_all(&k, on, json!("0.8.0-alpha.8"));
+        assert_eq!(carrier_orders(&k).len(), before, "{on}");
+    }
+}
+
+#[test]
+fn an_upgrade_from_a_version_with_trays_ends_at_once() {
+    let k = world();
+    person(&k, "h");
+    for from in ["0.9.0-alpha.1", "0.9.0", "1.0.0"] {
+        let r = k
+            .hook(
+                SYSTEM,
+                "setUpTrays",
+                &json!({ "on": "upgrade", "module": "tasks", "from": from }),
+            )
+            .unwrap();
+        assert_eq!(r, json!({ "skipped": "current" }), "{from}");
+    }
+    assert!(part(&k.obj("h"), TRAY).is_none());
+}
+
+// ---------- absences and deputies ----------
+
+/// `world()` with the person accounts `h`, `e`, `m` and `n`, trays for `h` and the group `g`, and
+/// an open task `t` assigned to `h`.
+fn absent_world() -> Kernel {
+    let k = world();
+    for p in ["h", "e", "m", "n"] {
+        person(&k, p);
+    }
+    k.give_tray("h");
+    k.give_tray("g");
+    k.add_task(
+        "t",
+        "r1",
+        json!({ "status": "open" }),
+        json!({ "assignees": ["h"] }),
+    );
+    k
+}
+
+/// An absence `id` in `room` (an object that carries only `tasks:Absence`).
+fn put_absence(k: &Kernel, id: &str, room: &str, from: &str, until: &str, deputy: Option<&str>) {
+    let mut attrs = json!({ "from": from, "until": until });
+    if let Some(d) = deputy {
+        attrs["deputy"] = json!(d);
+    }
+    k.objects.borrow_mut().insert(
+        id.into(),
+        json!({ "id": id, "parts": [{ "type": ABSENCE, "attributes": attrs }], "references": {}, "_version": 1 }),
+    );
+    k.placements
+        .borrow_mut()
+        .insert(id.into(), vec![(room.to_string(), String::new())]);
+}
+
+fn set_today(k: &Kernel, day: &str) {
+    *k.today.borrow_mut() = Some(
+        DateTime::parse_from_rfc3339(&format!("{day}T12:00:00Z"))
+            .unwrap()
+            .with_timezone(&Utc),
+    );
+}
+
+fn sync(k: &Kernel) -> Value {
+    k.request(SYSTEM, "syncDeputies", &json!({})).unwrap()
+}
+
+#[test]
+fn a_running_absence_seats_its_deputy_and_its_end_unseats_it() {
+    let k = absent_world();
+    let (tray, _) = k.trays_of("h");
+    put_absence(&k, "a1", &tray, "2026-11-26", "2026-11-28", Some("e"));
+    // not yet begun: nothing
+    set_today(&k, "2026-11-25");
+    assert_eq!(sync(&k)["seated"], 0);
+    assert!(k.who("e").get("t").is_err());
+    // begun: the deputy sits and reads the tray, but writes nothing
+    set_today(&k, "2026-11-26");
+    let r = sync(&k);
+    assert_eq!(
+        (r["trays"].clone(), r["seated"].clone()),
+        (json!(1), json!(1))
+    );
+    assert_eq!(k.seated(&tray, SEAT_DEPUTY), ["e"]);
+    assert!(k.who("e").get("t").is_ok());
+    assert!(!k.who("e").may("t", "write").unwrap());
+    assert!(k.who("e").get("a1").is_ok());
+    // again: nothing changes
+    assert_eq!(sync(&k)["seated"], 0);
+    // the last day is included
+    set_today(&k, "2026-11-28");
+    assert_eq!(sync(&k)["unseated"], 0);
+    // ended: the deputy goes, in a transaction of its own
+    set_today(&k, "2026-11-29");
+    assert_eq!(sync(&k)["unseated"], 1);
+    assert!(k.seated(&tray, SEAT_DEPUTY).is_empty());
+    assert!(k.who("e").get("t").is_err());
+}
+
+#[test]
+fn overlapping_absences_keep_a_deputy_while_one_of_them_runs() {
+    let k = absent_world();
+    let (tray, _) = k.trays_of("h");
+    put_absence(&k, "a1", &tray, "2026-11-20", "2026-11-27", Some("e"));
+    put_absence(&k, "a2", &tray, "2026-11-25", "2026-11-30", Some("e"));
+    put_absence(&k, "a3", &tray, "2026-11-25", "2026-11-27", Some("m"));
+    sync(&k);
+    assert_eq!(k.seated(&tray, SEAT_DEPUTY), ["e", "m"]);
+    set_today(&k, "2026-11-28");
+    sync(&k);
+    assert_eq!(k.seated(&tray, SEAT_DEPUTY), ["e"]);
+}
+
+#[test]
+fn deputies_that_may_not_stand_in_are_passed_over() {
+    let k = absent_world();
+    delegated(&k, "n");
+    let (tray, _) = k.trays_of("h");
+    for (id, deputy) in [
+        ("a1", "gone"),
+        ("a2", "g"),
+        ("a3", "h"),
+        ("a4", "n"),
+        ("a5", "t"),
+    ] {
+        put_absence(&k, id, &tray, "2026-11-27", "2026-11-27", Some(deputy));
+    }
+    put_absence(&k, "a6", &tray, "2026-11-27", "2026-11-27", None);
+    let r = sync(&k);
+    assert_eq!(r["seated"], 0);
+    assert_eq!(r["failed"], json!([]));
+    assert!(k.seated(&tray, SEAT_DEPUTY).is_empty());
+}
+
+#[test]
+fn sync_deputies_runs_only_as_the_modules_account() {
+    let k = absent_world();
+    assert_eq!(
+        err_id(k.request("worker", "syncDeputies", &json!({}))),
+        "tasks.module_account_only"
+    );
+}
+
+#[test]
+fn writing_an_absence_seats_at_once_and_refuses_what_may_not_stand_in() {
+    let k = absent_world();
+    let (tray, _) = k.trays_of("h");
+    put_absence(&k, "a1", &tray, "2026-11-27", "2026-12-03", Some("e"));
+    let params = json!({ "phase": "after", "on": "create", "type": ABSENCE, "id": "a1" });
+    let r = k.hook("h", "onAbsence", &params).unwrap();
+    assert_eq!(r, json!({ "seated": 1, "unseated": 0 }));
+    assert_eq!(k.seated(&tray, SEAT_DEPUTY), ["e"]);
+    // shortened to yesterday: the deputy goes at once
+    k.objects.borrow_mut().get_mut("a1").unwrap()["parts"][0]["attributes"]["until"] =
+        json!("2026-11-26");
+    let r = k
+        .hook(
+            "h",
+            "onAbsence",
+            &json!({ "phase": "after", "on": "update", "type": ABSENCE, "id": "a1" }),
+        )
+        .unwrap();
+    assert_eq!(r, json!({ "seated": 0, "unseated": 1 }));
+    // a group as the deputy is refused before anything is seated
+    put_absence(&k, "a2", &tray, "2026-11-27", "2026-11-27", Some("g"));
+    let e = err(k.hook(
+        "h",
+        "onAbsence",
+        &json!({ "phase": "after", "on": "create", "type": ABSENCE, "id": "a2" }),
+    ));
+    assert_eq!(
+        (e["error_id"].clone(), e["params"]["reason"].clone()),
+        (json!("tasks.deputy_invalid"), json!("group"))
+    );
+    assert!(k.seated(&tray, SEAT_DEPUTY).is_empty());
+    // an invited agent's order seats nobody
+    delegated(&k, "n");
+    put_absence(&k, "a3", &tray, "2026-11-27", "2026-11-27", Some("e"));
+    assert_eq!(
+        err_id(k.hook(
+            "n",
+            "onAbsence",
+            &json!({ "phase": "after", "on": "create", "type": ABSENCE, "id": "a3" })
+        )),
+        "tasks.deputy_by_agent"
+    );
+    // a deleted absence the module can no longer read is left to the hourly run
+    assert_eq!(
+        k.hook(
+            "h",
+            "onAbsence",
+            &json!({ "phase": "after", "on": "delete", "type": ABSENCE, "id": "gone" })
+        )
+        .unwrap(),
+        json!({ "skipped": "gone" })
+    );
+}
+
+/// `checkTasks` on one absence entry written by `by`.
+fn check_absence_entry(k: &Kernel, id: &str, by: &str) -> Result<Value, String> {
+    let mut e = entry(id, &["create"]);
+    e["by"] = json!(by);
+    let params =
+        json!({ "phase": "transaction", "type": ABSENCE, "changed": [e], "page": 0, "pages": 1 });
+    k.atomic(|| check_tasks(&k.handle(SYSTEM, declared("checkTasks")), &params))
+}
+
+#[test]
+fn an_absence_lies_in_a_persons_tray_and_names_a_deputy_who_may_stand_in() {
+    let k = absent_world();
+    delegated(&k, "n");
+    let (tray, _) = k.trays_of("h");
+    let (group_tray, _) = k.trays_of("g");
+    put_absence(&k, "ok", &tray, "2026-11-27", "2026-11-30", Some("e"));
+    put_absence(&k, "none", &tray, "2026-11-27", "2026-11-27", None);
+    put_absence(&k, "loose", "r1", "2026-11-27", "2026-11-27", None);
+    put_absence(&k, "ingroup", &group_tray, "2026-11-27", "2026-11-27", None);
+    put_absence(&k, "reversed", &tray, "2026-11-28", "2026-11-27", None);
+    put_absence(&k, "self", &tray, "2026-11-27", "2026-11-27", Some("h"));
+    put_absence(&k, "group", &tray, "2026-11-27", "2026-11-27", Some("g"));
+    put_absence(&k, "agent", &tray, "2026-11-27", "2026-11-27", Some("n"));
+    put_absence(&k, "unknown", &tray, "2026-11-27", "2026-11-27", Some("x"));
+    assert!(check_absence_entry(&k, "ok", "h").is_ok());
+    assert!(check_absence_entry(&k, "none", "h").is_ok());
+    for id in ["loose", "ingroup"] {
+        assert_eq!(
+            err_id(check_absence_entry(&k, id, "h")),
+            "tasks.absence_misplaced",
+            "{id}"
+        );
+    }
+    assert_eq!(
+        err_id(check_absence_entry(&k, "reversed", "h")),
+        "tasks.absence_dates"
+    );
+    for (id, reason) in [
+        ("self", "holder"),
+        ("group", "group"),
+        ("agent", "delegated"),
+        ("unknown", "unknown"),
+    ] {
+        let e = err(check_absence_entry(&k, id, "h"));
+        assert_eq!(e["error_id"], "tasks.deputy_invalid", "{id}");
+        assert_eq!(e["params"]["reason"], reason, "{id}");
+    }
+    // an invited agent writes no absence, also a valid one
+    assert_eq!(
+        err_id(check_absence_entry(&k, "ok", "n")),
+        "tasks.deputy_by_agent"
+    );
+}
+
+#[test]
+fn the_repair_deletes_expired_absences_and_the_trays_of_holders_that_are_gone() {
+    let k = absent_world();
+    let (tray, _) = k.trays_of("h");
+    put_absence(&k, "old", &tray, "2026-10-01", "2026-10-27", Some("e"));
+    put_absence(&k, "recent", &tray, "2026-10-01", "2026-10-28", None);
+    // a tray room of a holder that is gone, with its absence left
+    k.add_room("gone-tasks", "tasks", Some(ROOM_TRAYS));
+    k.set_kind("gone-tasks", TRAY_KIND);
+    put_absence(&k, "orphan", "gone-tasks", "2026-11-20", "2026-11-30", None);
+    let r = k.request(SYSTEM, "repairTrays", &json!({})).unwrap();
+    assert_eq!(r["expired"], 1);
+    assert!(!k.objects.borrow().contains_key("old"));
+    assert!(k.objects.borrow().contains_key("recent"));
+    assert_eq!(r["rooms"], 1, "{r}");
+    assert!(!k.objects.borrow().contains_key("gone-tasks"));
+    assert!(!k.objects.borrow().contains_key("orphan"));
+    // the trays of living holders stay
+    assert!(k.objects.borrow().contains_key(&tray));
 }
