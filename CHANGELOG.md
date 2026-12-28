@@ -5,7 +5,7 @@ read the entry of every version you skip.
 
 ## 0.9.0-alpha.1 (unreleased) — trays: assigning gives access again; absences with a deputy
 
-Needs kernel 0.13.0-beta.4 or later with the features `clone`, `blockers`, `weak-references`,
+Needs kernel 0.13.0-beta.5 or later with the features `clone`, `blockers`, `weak-references`,
 `room-kinds`, `seats` and `folders`; an older kernel refuses the install
 ([0016](docs/decisions/0016-trays-as-room-kinds-with-seats.md)).
 

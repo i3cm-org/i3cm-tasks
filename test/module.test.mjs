@@ -274,8 +274,8 @@ test("the upgrade converts escalatedAt of earlier versions last, after the other
   }
 });
 
-test("the module needs kernel 0.13.0-beta.4 with room kinds, seats and folders", () => {
-  assert.match(stripComments(moduleTs), /minKernel:\s*"0\.13\.0-beta\.4"/);
+test("the module needs kernel 0.13.0-beta.5 with room kinds, seats and folders", () => {
+  assert.match(stripComments(moduleTs), /minKernel:\s*"0\.13\.0-beta\.5"/);
   assert.match(stripComments(moduleTs), /kernelFeatures:\s*\["clone",\s*"blockers",\s*"weak-references",\s*"room-kinds",\s*"seats",\s*"folders"\]/);
 });
 

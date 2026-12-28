@@ -21,7 +21,7 @@ Nobody can work with tasks until you give them a profile of the module.
 ## Profiles
 
 **Since 0.9.0-alpha.1 assigning a task gives access again**, through the trays the module keeps
-([Trays and absences](#trays-and-absences)); it needs the kernel 0.13.0-beta.4 or later. Versions 0.6.0
+([Trays and absences](#trays-and-absences)); it needs the kernel 0.13.0-beta.5 or later. Versions 0.6.0
 to 0.8 were interim versions in which assigning a task or naming an escalation target gave nobody
 access to it ([Interim version 0.6.0](#interim-version-060)).
 
