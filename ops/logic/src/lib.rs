@@ -115,8 +115,9 @@ pub trait Host {
     /// see). An id the order deleted already needs no read right. Read-only: the order goes on
     /// unchanged.
     fn blockers(&self, ids: &[String]) -> Result<Value, String>;
-    /// The holders (accounts and groups) sitting on seat `seat` of `room`, as far as the handle's
-    /// identity may read them (the kernel's `seat_holders(room, seat)`).
+    /// The ids of the direct holders (accounts and groups) of seat `seat` of `room` (the kernel's
+    /// `seat-holders(room, seat)`): named whether or not the handle's identity reads them; a room
+    /// it cannot read is `object.not_found`, a seat the room's kind lacks `seat.unknown`.
     fn seat_holders(&self, room: &str, seat: &str) -> Result<Vec<String>, String>;
 }
 

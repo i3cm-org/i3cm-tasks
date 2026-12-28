@@ -893,7 +893,8 @@ tray.
   for every tray with a running or recently ended absence, seats whoever should sit and unseats
   whoever should not, one transaction per tray. Answers `{trays, seated, unseated, failed}`.
 
-The seats are read through the kernel's `seat_holders`.
+The seats are read through the kernel's host function `seat-holders` (the direct holders of the
+seat `deputy`; the module's account reads every tray).
 
 ## Errors
 
