@@ -10,10 +10,12 @@ Needs kernel 0.13.0-beta.5 or later with the features `clone`, `blockers`, `weak
 ([0016](docs/decisions/0016-trays-as-room-kinds-with-seats.md)). The component binds the kernel
 interface with `seat-holders`, `seats-of` and `may-caller`.
 
-**Known gap:** `tasks:worker` and `tasks:system` hold rights on the room alone (`delete`, `freeze`
-without `types`). The kernel with room kinds and seats still requires `types` in every right and
-refuses to load such a module part (`module.bad_part`); the module loads once the kernel reads rights
-on the room alone. The placement rules `tray` and `watch` step from a task over `assignees` and
+**Known gap:** `tasks:worker` and `tasks:system` are meant to hold rights on the room alone
+(`delete`, `freeze` without `types`). The kernel with room kinds and seats still requires `types` in
+every right, so until it reads rights on the room alone these rights name every type (`types: ["*"]`).
+For testing against the kernel branch the module declares `minKernel` 0.13.0-beta.4; the features
+`room-kinds`, `seats` and `folders` keep it off any kernel without seats. The release raises
+`minKernel` to 0.13.0-beta.5. The placement rules `tray` and `watch` step from a task over `assignees` and
 `escalateTo` (which point at `base:Carrier`) to `taskRoom` and `watchRoom` of the facet `tasks:Tray`;
 that kernel resolves the second end only on the type the first end points at, not on its facets, and
 refuses both rules (`placement.bad_target`, reason `unknown end`).

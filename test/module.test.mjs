@@ -274,8 +274,8 @@ test("the upgrade converts escalatedAt of earlier versions last, after the other
   }
 });
 
-test("the module needs kernel 0.13.0-beta.5 with room kinds, seats and folders", () => {
-  assert.match(stripComments(moduleTs), /minKernel:\s*"0\.13\.0-beta\.5"/);
+test("the module needs kernel 0.13.0-beta.4 or later with room kinds, seats and folders", () => {
+  assert.match(stripComments(moduleTs), /minKernel:\s*"0\.13\.0-beta\.4"/);
   assert.match(stripComments(moduleTs), /kernelFeatures:\s*\["clone",\s*"blockers",\s*"weak-references",\s*"room-kinds",\s*"seats",\s*"folders"\]/);
 });
 
@@ -406,7 +406,7 @@ test("closed trees are frozen hourly by the module's account, with freeze only o
   assert.equal(freeze.length, 2);
   // a right on the room alone, only at the module's rooms; the code freezes only closed trees
   for (const [i, room] of ["tasks", "tasks-trays"].entries()) {
-    assert.match(freeze[i], new RegExp(`art:\\s*\\["delete", "freeze"\\],\\s*room:\\s*"${room}"`));
+    assert.match(freeze[i], new RegExp(`art:\\s*\\["delete", "freeze"\\],\\s*(types:\\s*\\["\\*"\\],\\s*)?room:\\s*"${room}"`));
   }
   // nobody else is given freeze by this module
   for (const name of ["reader", "worker", ...ROOMLESS]) assert.doesNotMatch(rights(name), /"freeze"/, name);
@@ -438,11 +438,11 @@ test("delete on the room alone and freeze are given only at the module's rooms, 
       if (/"freeze"/.test(r)) assert.match(r, /room:\s*"tasks(-trays)?"/, `${name}: ${r}`);
       if (name !== "system" && /"delete"/.test(r)) assert.match(r, /room:\s*"tasks"/, `${name}: ${r}`);
       // a right without types is a right on the room: never at root
-      if (!/types:/.test(r)) assert.match(r, /room:\s*"tasks(-trays)?"/, `${name}: ${r}`);
+      if (!/types:/.test(r) || (/types:\s*\["\*"\]/.test(r) && !/"place"/.test(r))) assert.match(r, /room:\s*"tasks(-trays)?"/, `${name}: ${r}`);
     }
   }
   // the worker deletes on the room at tasks, and its four types there to detach them
-  assert.ok(rights("worker").some((r) => /art:\s*\["delete"\],\s*room:\s*"tasks"/.test(r)));
+  assert.ok(rights("worker").some((r) => /art:\s*\["delete"\],\s*(types:\s*\["\*"\],\s*)?room:\s*"tasks"/.test(r)));
   assert.ok(rights("worker").some((r) => /art:\s*\["delete"\]/.test(r) && r.includes(`room: "tasks"`) && /"tasks:Task", "tasks:Deadline", "tasks:Open", "tasks:Escalation"/.test(r)));
   assert.ok(!rights("worker").some((r) => r.includes(`room: "tasks-trays"`)));
   // the module's account attaches and detaches the marker and the record at tasks in any room

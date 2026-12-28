@@ -1,8 +1,10 @@
 import type { ProfileDef, RightDef, OperationDef, HookDef, ScheduleDef, CarrierDef, FilterDef, PageDef, RoomKindDef } from "@i3cm/lib";
 
 /** Mandatory module: delivered with the base and active in every tenant from its creation. Needs a
- *  kernel with room kinds, seats and folders. */
-export const module = { name: "tasks", requires: ["base"], mandatory: true, version: "0.9.0-alpha.1", minKernel: "0.13.0-beta.5",
+ *  kernel with room kinds, seats and folders. `minKernel` is 0.13.0-beta.4 so the module can be
+ *  tested on the kernel branch with seats; the features keep it off any kernel without them. The
+ *  release raises it to 0.13.0-beta.5. */
+export const module = { name: "tasks", requires: ["base"], mandatory: true, version: "0.9.0-alpha.1", minKernel: "0.13.0-beta.4",
   kernelFeatures: ["clone", "blockers", "weak-references", "room-kinds", "seats", "folders"] };
 /** The work page `main`: the task calendar (template without `data-name` in `ui/tasks.html`), shown
  *  by the frame with its icon. Without `requires`: listed for everyone who sees the module. */
@@ -18,8 +20,8 @@ export const color = { start: 1 };
 /** A right as the kernel is to read it: `place`, `remove`, `delete` and `freeze` may leave out
  *  `types` and are then rights on the room alone, for every object in it. Not there yet: the
  *  library's `RightDef` and the kernel with room kinds and seats still require `types`, and that
- *  kernel refuses to load a module part with a right without them. This form follows the planned
- *  declaration; the module needs a kernel that reads it. */
+ *  kernel refuses to load a module part with a right without them. Until it reads them, these rights
+ *  name every type (`types: ["*"]`). */
 type RoomRightDef = Omit<RightDef, "types"> & { types?: string[] };
 /** A profile whose rights may be rights on the room alone (see `RoomRightDef`). */
 type RoomProfileDef = Omit<ProfileDef, "rights"> & { rights: RoomRightDef[] };
@@ -55,7 +57,7 @@ export const profiles: RoomProfileDef[] = [
     { sign: "+", art: ["write", "create"], types: ["tasks:Task", "tasks:Deadline"], room: "root" },
     { sign: "+", art: ["write"], types: ["tasks:Open", "tasks:Escalation"], room: "root" },
     { sign: "+", art: ["delete"], types: ["tasks:Task", "tasks:Deadline", "tasks:Open", "tasks:Escalation"], room: "tasks" },
-    { sign: "+", art: ["delete"], room: "tasks" } ] },
+    { sign: "+", art: ["delete"], types: ["*"], room: "tasks" } ] },
   /** Seat `holder` of a task tray: reads and writes the tasks assigned to the holder. */
   { name: "assignee", rights: [
     { sign: "+", art: ["read", "write"], types: ["tasks:Task", "tasks:Deadline", "tasks:Open", "tasks:Escalation"] } ] },
@@ -92,8 +94,8 @@ export const profiles: RoomProfileDef[] = [
     { sign: "+", art: ["place"], types: ["*"], room: "tasks-trays" },
     { sign: "+", art: ["grant"], types: ["base:GroupMembership"], room: "tasks-trays" },
     { sign: "+", art: ["read", "create", "write"], types: ["tasks:Absence"], room: "tasks-trays" },
-    { sign: "+", art: ["delete", "freeze"], room: "tasks" },
-    { sign: "+", art: ["delete", "freeze"], room: "tasks-trays" } ] },
+    { sign: "+", art: ["delete", "freeze"], types: ["*"], room: "tasks" },
+    { sign: "+", art: ["delete", "freeze"], types: ["*"], room: "tasks-trays" } ] },
 ];
 /**
  * The trays. `tray`: the room of the tasks assigned to a rights holder, a folder at once, with the
