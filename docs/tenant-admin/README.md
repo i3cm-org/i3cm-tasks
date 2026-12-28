@@ -12,20 +12,18 @@ operations in [../developer/operations.md](../developer/operations.md).
 
 `tasks` is a mandatory module: it is active from the tenant's creation and cannot be deactivated.
 There is nothing to activate. It brings the rooms `tasks` and `tasks-trays` (both below the root room;
-this version places nothing in `tasks-trays`), its profiles and its
-account `tasks:system`, which escalates overdue tasks. `GET /v1/modules` shows it with
+since 0.9.0-alpha.1 `tasks-trays` holds the trays, see [Trays and absences](#trays-and-absences)), its
+profiles and its account `tasks:system`, which escalates overdue tasks and keeps the trays. `GET /v1/modules` shows it with
 `mandatory: true`.
 
 Nobody can work with tasks until you give them a profile of the module.
 
 ## Profiles
 
-**Version 0.6.0 is an interim version.** It loads on the kernel 0.12, which no longer accepts rights
-with conditions, but it does not yet keep the rooms through which assigning a task will give access
-(planned for the next version, see [Planned](#planned-in-progress)). Until then, **assigning a task or
-naming an escalation target gives nobody access to it.** Read [Interim version 0.6.0](#interim-version-060)
-before you install it; it is meant for test instances, not for tenants in which people work on their
-tasks with `tasks:assignee` alone.
+**Since 0.9.0-alpha.1 assigning a task gives access again**, through the trays the module keeps
+([Trays and absences](#trays-and-absences)); it needs the kernel 0.13.0-beta.4 or later. Versions 0.6.0
+to 0.8 were interim versions in which assigning a task or naming an escalation target gave nobody
+access to it ([Interim version 0.6.0](#interim-version-060)).
 
 **Tasks of other modules (since 0.7.0-alpha.1; views since 0.7.0-alpha.2).** A module can attach a task to one of its objects and name
 a responsible role: one of its own profiles, such as `mail:processOwner`. Whoever holds that profile
@@ -33,18 +31,23 @@ is responsible for that module's tasks, and the profile, not `tasks`, gives them
 `open` and `roles` (by role), not yet in `mine` ([Where the task shows](../developer/types.md#where-the-task-shows)). Assign it like any
 profile of that module; the module's documentation names it.
 
-| Profile | Grants (0.6.0) | Give it to |
+| Profile | Grants (0.9.0-alpha.1) | Give it to |
 |---|---|---|
 | `tasks:reader` | read on all tasks and deadlines in the tenant | people who must see all tasks without changing them (controlling, auditors) |
-| `tasks:worker` | everything of `tasks:reader`, and write and create on all tasks and deadlines; delete only in the module's rooms `tasks` and `tasks-trays` (since 0.8.0-alpha.3); no longer place or remove | people who create, assign and manage tasks for others (team leads, dispatchers, the office) |
-| `tasks:assignee` | read and write on tasks and deadlines in the module room `tasks-trays`, where this version places nothing: in practice nothing | nobody for now; see below |
-| `tasks:escalation` | read on tasks and deadlines in `tasks-trays`: in practice nothing | nobody for now; see below |
-| `tasks:system` | what `tasks:worker` may, and read on accounts and groups (`base:Carrier`) | nobody: it belongs to the module's account |
+| `tasks:worker` | everything of `tasks:reader`, and write and create on all tasks and deadlines; delete only in the module room `tasks` (since 0.9.0-alpha.1 no longer in `tasks-trays`); no place or remove | people who create, assign and manage tasks for others (team leads, dispatchers, the office) |
+| `tasks:assignee` | read and write on tasks and deadlines, at the room of its seat | nobody: the module seats each holder in its own tray |
+| `tasks:absenceOwner` | read, create and write absences, at the room of its seat | nobody: comes with the seat in the own tray |
+| `tasks:escalation` | read on tasks and deadlines, at the room of its seat | nobody: the module seats each holder in its own watch room |
+| `tasks:deputy` | read on tasks, deadlines and absences, at the room of its seat | nobody: the module seats a deputy while an absence runs |
+| `tasks:absenceOffice` | read, create and write absences | the office that records absences for others: assign it **at** the room `tasks-trays` (or at one person's tray) |
+| `tasks:absenceReader` | read absences | people who plan with absences: assign it at `tasks-trays` |
+| `tasks:system` | what `tasks:worker` may, read on accounts and groups (`base:Carrier`), and keeping the trays in `tasks-trays` | nobody: it belongs to the module's account |
 
-No profile carries a condition any more. The rights of `reader` and `worker` apply from the root room
-down, so they cover tasks in every room. `tasks:assignee` and `tasks:escalation` name the module room
-`tasks-trays`: in the next version the module keeps a room per account or group there and assigns these
-profiles itself.
+No profile carries a condition. The rights of `reader` and `worker` apply from the root room down, so
+they cover tasks in every room. The profiles of the seats and the absence profiles name no room: they
+act at the room where they are given, by the seat or by your assignment. Assigned without a room, at
+the root room, `tasks:absenceOffice` would reach every absence in the tenant; that is allowed but
+rarely meant.
 
 **Workers also need to read accounts and groups.** Assigning a task, or naming an escalation target,
 links the task to an account or group, and linking needs read on the other end. Give workers
@@ -56,7 +59,43 @@ one, or hang an existing task under a parent that lies in other rooms. A subtask
 parent in the order that creates it; that needs write on the parent. Moving tasks between rooms is left
 to tenant administrators.
 
+## Trays and absences
+
+Since 0.9.0-alpha.1 the module keeps two rooms per holder of tasks in `tasks-trays`: a **task tray**
+(of the kind `tasks:tray`, also a folder) and a **watch room** (of the kind `tasks:watch`). The kernel
+places every task into the task tray of each assignee and the watch room of each escalation target, and
+takes it out again when the link goes. Each room has seats; a seat gives fixed profiles to whoever sits
+on it, at that room:
+
+- seat `holder` of the task tray: `tasks:assignee` and `tasks:absenceOwner`;
+- seat `deputy` of the task tray: `tasks:deputy`;
+- seat `holder` of the watch room: `tasks:escalation`.
+
+Only the module fills the seats. You do not assign `tasks:assignee` or `tasks:escalation` yourself any
+more; an earlier assignment of them without a room gives nothing and may be ended.
+
+**Who gets trays.** Every person account, when it is created and, for accounts that exist already,
+when the module is upgraded to 0.9.0-alpha.1; any other account or group at its first assignment or
+as an escalation target. An account an agent uses on behalf of a person (a delegated account) gets no
+tray: it cannot sit on a seat, so assigning a task to it gives it no access. Anyone who may write a
+task can give any account or group read and write on it and its subtasks by assigning it.
+
+**Absences.** A person records an absence (`tasks:Absence`: first day `from`, last day `until`, both
+whole days in the tenant's time zone, and optionally a `deputy`, the ID of another account)
+in their own task tray. While it runs, the deputy sits on the seat `deputy` of that tray and reads the
+tasks in it, without writing. The module seats and unseats at once when an absence is written and
+checks every hour. The deputy must be another account: not the person themselves, not a group,
+not an account used by an agent on behalf of a person. An agent acting for a person cannot record an
+absence. Absences that ended more than 30 days ago are deleted by the module.
+
+**Deleting.** `tasks:worker` deletes only in the room `tasks`. A task in another room (beside a
+document, in a project's room) is deleted by someone with a right to delete at that room; since
+0.9.0-alpha.1 such a right also deletes another module's object together with its task. The trays of
+an account or group that is deleted are removed by the module's daily repair.
+
 ## Interim version 0.6.0
+
+*Applies to the versions 0.6.0 to 0.8; superseded by [Trays and absences](#trays-and-absences).*
 
 | Who | 0.5 | 0.6.0 | Next version (planned) |
 |---|---|---|---|
@@ -273,25 +312,8 @@ date. The supported rules are listed under [supported rules](../developer/operat
 
 What the screens look like and how module authors extend them is in [../developer/ui.md](../developer/ui.md).
 
-## Planned (in progress)
+## Background
 
-In 0.6.0 the profiles `tasks:assignee` and `tasks:escalation` have lost their conditions, which the
-kernel 0.12 no longer accepts, and give nothing yet. For the next version the design is decided: the module keeps
-two rooms per account or group that receives tasks or is named as escalation target (in the module
-room `tasks-trays`), assigns these profiles there by itself and lets the kernel place assigned tasks in
-those rooms. For tenant administrators this means:
-
-- You no longer assign `tasks:assignee` and `tasks:escalation` yourself.
-- Anyone who may write a task can give any account or group — people, groups, agent and service
-  accounts — read and write on it and its subtasks by assigning it, but only rights they hold
-  themselves.
-- Rights on a task, including delete and freeze, reach its subtasks.
-- Since 0.8.0-alpha.3 `tasks:worker` deletes tasks only in the module's rooms `tasks` and
-  `tasks-trays`. A task in another room (beside a document, in a project's room) is deleted by
-  someone with a right to delete at that room, for example a profile of the module that owns the
-  room. Detaching the escalation record of such a task to arm it again needs the same.
-- Deleting an account or group that holds trays is not blocked by them.
-
-This is not part of 0.6.0; see decisions
+The design of the trays and the absences is recorded in the decisions
 [0010](../decisions/0010-assignee-access-through-trays.md) and
-[0012](../decisions/0012-interim-version-without-placement-rules.md).
+[0016](../decisions/0016-trays-as-room-kinds-with-seats.md).

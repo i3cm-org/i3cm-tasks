@@ -1,9 +1,8 @@
 # i3cm-tasks
 
-**Version 0.8.0-alpha.8 needs kernel 0.13.0-beta.2 or later, with the features `clone`, `blockers` and `weak-references`.** As since 0.6.0, assigning a task or naming
-an escalation target gives nobody access to it yet: people who work on their tasks only through
-`tasks:assignee` or `tasks:escalation` have no access through these profiles until trays come; see
-[Version 0.6.0](#version-060-what-it-does-not-do-yet) and the [CHANGELOG](CHANGELOG.md). Tasks
+**Version 0.9.0-alpha.1 (unreleased) needs kernel 0.13.0-beta.4 or later, with the features `clone`, `blockers`, `weak-references`, `room-kinds`, `seats` and `folders`.** Assigning a task gives access again: the module keeps two rooms per holder of tasks (the trays), the kernel places each task into the trays of its assignees and escalation targets, and absences seat a deputy
+([Trays](docs/tenant-admin/README.md#trays-and-absences), [CHANGELOG](CHANGELOG.md)). Versions 0.6.0 to 0.8 gave no access through assigning
+([Version 0.6.0](#version-060-what-it-did-not-do)). Tasks
 that other modules attach to their objects, with a responsible role, came with 0.7.0
 ([Tasks from other modules](docs/developer/types.md#tasks-from-other-modules)). From 0.8.0-alpha.1
 an open task keeps its object from being frozen ([Frozen tasks](#frozen-tasks)). From 0.8.0-alpha.4
@@ -47,7 +46,9 @@ tasks.
 This repository holds the declarative part of the module (types, views, texts), its
 browser code (the calendar) and its code (`ops/`, a WebAssembly component).
 
-## Version 0.6.0: what it does not do yet
+## Version 0.6.0: what it did not do
+
+*Applies to the versions 0.6.0 to 0.8; since 0.9.0-alpha.1 the trays give access again.*
 
 The kernel 0.12 refuses rights with conditions, on which the access of assignees and escalation
 targets rested. 0.6.0 drops the conditions but does not yet keep the rooms through which assigning a
@@ -114,18 +115,16 @@ Details for tenant administrators: [Interim version 0.6.0](docs/tenant-admin/REA
 
 ## In short
 
-- **Version 0.6.0 is an interim version** for the kernel 0.12: it loads there, but
-  **assigning a task or naming an escalation target gives nobody access yet.** Accounts that hold
-  only `tasks:assignee` or `tasks:escalation` lose access to their tasks until the next version;
-  two cases where rights grow instead (old assignments of these profiles at a room, and rights
-  passing to subtasks) are explained in
-  [tenant-admin](docs/tenant-admin/README.md#interim-version-060). It is meant for test instances,
-  not for tenants whose people work on their tasks with `tasks:assignee` alone.
-- **Profiles** (no conditions any more): `tasks:reader` reads all tasks and deadlines;
-  `tasks:worker` also writes, creates and deletes them, but no longer places or removes them;
-  `tasks:assignee` and `tasks:escalation` act only in the module room `tasks-trays`, where this
-  version places nothing; `tasks:system` is only for the module's own account. Workers also need
-  read on `base:Carrier` (for example `base:reader`) to assign.
+- **Trays** (since 0.9.0-alpha.1): two rooms per holder of tasks in `tasks-trays`, of the room
+  kinds `tasks:tray` and `tasks:watch`; the kernel places assigned and watched tasks there, and the
+  holder's seat gives `tasks:assignee` or `tasks:escalation` at that room. Absences
+  (`tasks:Absence`) seat a deputy who reads the tray while they run.
+- **Profiles** (no conditions): `tasks:reader` reads all tasks and deadlines;
+  `tasks:worker` also writes and creates them and deletes them in the room `tasks`, but places or
+  removes nothing; `tasks:assignee`, `tasks:absenceOwner`, `tasks:escalation` and `tasks:deputy`
+  come with the seats of the trays; `tasks:absenceOffice` and `tasks:absenceReader` are assigned at
+  `tasks-trays`; `tasks:system` is only for the module's own account. Workers also need read on
+  `base:Carrier` (for example `base:reader`) to assign.
 - **Views:** `mine`, `due`, `upcoming`, `overdue`, `deadlines`, `deadlineReminders`,
   `resubmissions`, `followUps`, `open`, `roles`, `projects`, `escalated`, `escalatedToMe`
   ([ui.md](docs/developer/ui.md#views)).

@@ -37,8 +37,8 @@ flowchart TB
 
 | File | Content |
 |---|---|
-| `module.ts` | Name `tasks`, `requires: ["base"]`, `mandatory: true`, `version: "0.8.0-alpha.8"`, `minKernel: "0.13.0-beta.2"`, `kernelFeatures: ["clone", "blockers", "weak-references"]`; the rooms `tasks` and `tasks-trays`; the work page `main` (`pages`: the task calendar, with the icon `tasks.svg`); the module colour (`color`, starting at entry 1 of the colour set the modules share; declared for the kernel to come, the current kernel ignores it); five profiles; the carrier `system`; the named filters `seriesRoot`, `open` and `freezeCandidates`; thirteen operations (`onTaskStep`, `checkTasks`, `unlinkRoleSeries`, `markOpenTasks` and `migrateEscalations` among those for hooks only), nineteen hooks (six of them lifecycle hooks), two schedules |
-| `types/tasks.ts` | `tasks:Task`, the facets `tasks:Deadline` and `tasks:Open` (the marker of open tasks), and `tasks:Tray` ([types](developer/types.md)) |
+| `module.ts` | Name `tasks`, `requires: ["base"]`, `mandatory: true`, `version: "0.9.0-alpha.1"`, `minKernel: "0.13.0-beta.4"`, `kernelFeatures: ["clone", "blockers", "weak-references", "room-kinds", "seats", "folders"]`; the rooms `tasks` and `tasks-trays`; the room kinds `tray` and `watch` (`roomKinds`) and the placement rules `tray` and `watch` (`placements`); the work page `main` (`pages`: the task calendar, with the icon `tasks.svg`); the module colour (`color`, starting at entry 1 of the colour set the modules share; declared for the kernel to come, the current kernel ignores it); nine profiles; the carrier `system`; the named filters `seriesRoot`, `open`, `freezeCandidates` and `held`; nineteen operations (`onTaskStep`, `checkTasks`, `unlinkRoleSeries`, `markOpenTasks`, `migrateEscalations`, `ensureTray`, `trayForAccount`, `setUpTrays` and `onAbsence` among those for hooks only), twenty-eight hooks (eight of them lifecycle hooks), four schedules |
+| `types/tasks.ts` | `tasks:Task`, the facets `tasks:Deadline` and `tasks:Open` (the marker of open tasks), `tasks:Tray`, and the type `tasks:Absence` ([types](developer/types.md)) |
 | `index.ts` | Re-exports the types, so other modules import them from `@i3cm/tasks` |
 | `aspects/tasks.ts` | Thirteen views ([ui](developer/ui.md#views)) |
 | `i18n/{de,en}.ftl` | Display texts of types, enum values, view labels and the calendar |
@@ -65,12 +65,13 @@ operations declared today use none of them, nor `content`, `text` or uploads.
 |---|---|---|
 | Operations | `complete`, `adoptSeries` (for callers); `advance` (for the series generators); `escalate` (for the schedule); `onTaskStep` and `checkTasks` (`hookOnly`; `onTaskStep` writes the task's consequences and reads the order's account as the carrier), `onSeriesStart`, `onSeriesEnd` (for the hooks) | Run in the caller's identity as one order: `POST /v1/modules/tasks/ops/{op}`; `onTaskStep` and `checkTasks` only through their hooks |
 | Hooks | `onTaskStep` after every create, update, attach and detach of a task's object and every link at `parent` and `subtasks`; `checkTasks` once at the end of every order that changes tasks (phase `transaction`, read-only); `onSeriesStart` / `onSeriesEnd` when a task enters or leaves `@seriesRoot`; `unlinkRoleSeries`, `markOpenTasks` and `migrateEscalations` (last) at `activate` and `upgrade` | Run in the identity of the order that triggered them; `checkTasks` and the lifecycle hooks as the carrier `tasks:system` |
-| Schedule | `escalate`, `FREQ=HOURLY` | Runs per tenant as the module's carrier `tasks:system` |
+| Schedule | `escalate`, `freezeClosed` and `syncDeputies` hourly, `repairTrays` daily | Runs per tenant as the module's carrier `tasks:system` |
 | Generators | none declared; created at run time by `onSeriesStart` and `adoptSeries`, one per series, named `series:<template id>` | Run `advance` hourly in the identity of the series owner |
 | Named filter | `seriesRoot`: `recurrence.exists()` on `tasks:Task` | Drives the filter hooks |
-| Profiles | `reader`, `worker`, `assignee`, `escalation`, `system` | Assigned by tenant administrators (`system` only to the carrier) |
+| Profiles | `reader`, `worker`, `assignee`, `absenceOwner`, `escalation`, `deputy`, `absenceOffice`, `absenceReader`, `system` | `reader`, `worker`, `absenceOffice` and `absenceReader` assigned by tenant administrators; the others by the seats of the trays (`system` only to the carrier) |
 | Carrier | `system` with profile `tasks:system` | The account the schedule runs as |
-| Rooms | `tasks`, `tasks-trays` | The module's rooms under `root`; tasks may lie in any room. `tasks-trays` is kept for the rooms per assignee of the next version; this version places nothing there |
+| Rooms | `tasks`, `tasks-trays` | The module's rooms under `root`; tasks may lie in any room. `tasks-trays` holds two rooms per holder of tasks (the trays) |
+| Room kinds and placement rules | `tray`, `watch` | The kernel places a task into the trays of its assignees and escalation targets; the module seats each holder in its own trays ([0016](decisions/0016-trays-as-room-kinds-with-seats.md)) |
 
 Every read and write of the module code is checked against the rights of the identity it runs
 in; the module has no back door. Details per operation: [operations](developer/operations.md).
@@ -82,15 +83,17 @@ No profile carries a condition or a minus right; the kernel 0.12 refuses a packa
 | Profile | Rights |
 |---|---|
 | `tasks:reader` | read `tasks:Task`, `tasks:Deadline` in `root` |
-| `tasks:worker` | includes `reader`; write, create on both types in `root`; delete on the module's types only in `tasks` and `tasks-trays`; no place or remove |
-| `tasks:assignee` | read and write both types in `tasks-trays` |
-| `tasks:escalation` | read both types in `tasks-trays` |
-| `tasks:system` | includes `worker`; read `base:Carrier` and `base:Registered`, create and delete `tasks:Open` and `tasks:Escalation` in `root` (only for the module's carrier); freeze on the module's types only in `tasks` and `tasks-trays` |
+| `tasks:worker` | includes `reader`; write, create on both types in `root`; delete on the module's types and on the room alone only in `tasks`; no place or remove |
+| `tasks:assignee` | read and write the task types, at the room of its seat (no room named) |
+| `tasks:absenceOwner` | read, create and write `tasks:Absence`, at the room of its seat |
+| `tasks:escalation` | read the task types, at the room of its seat |
+| `tasks:deputy` | read the task types and `tasks:Absence`, at the room of its seat |
+| `tasks:absenceOffice` | read, create and write `tasks:Absence`, at the room where it is assigned |
+| `tasks:absenceReader` | read `tasks:Absence`, at the room where it is assigned |
+| `tasks:system` | includes `worker`; read `base:Carrier`, `base:Registered`, the account types, `base:Group`, `base:Delegation` and `tasks:Absence` in `root` (to tell delegated accounts and to check absences wherever they lie); create and delete `tasks:Open` and `tasks:Escalation`, and keep `tasks:Tray`, in `root`; create rooms and folders, place, seat (`grant` on `base:GroupMembership`) and write absences in `tasks-trays`; delete and freeze on the rooms `tasks` and `tasks-trays` |
 
-In this interim version nothing is placed in `tasks-trays`, so `assignee` and `escalation` give
-nothing in practice: assigning a task gives no access until the next version
-([0012](decisions/0012-interim-version-without-placement-rules.md); what is lost and the two cases
-where rights grow are listed in [tenant-admin](tenant-admin/README.md#interim-version-060)).
+Since 0.9.0-alpha.1 assigning a task gives access through the trays
+([0016](decisions/0016-trays-as-room-kinds-with-seats.md)).
 Assigning reads the carrier at the other end, so workers also need read on `base:Carrier` (for
 example `base:reader`). Who may start a series: anyone who may create tasks (in practice `worker`),
 see [operations](developer/operations.md#series).
@@ -166,7 +169,7 @@ carries it over to the next occurrence.
 Rights are rights of the identity: a next occurrence carries over only the references its creator
 can see, and escalation reads carriers with the carrier's `base:Carrier` read right.
 
-## Kernel 0.12: the interim version 0.6.0 (current)
+## Kernel 0.12: the interim version 0.6.0 (until 0.8)
 
 Kernel 0.12 refuses rights with conditions and introduces rooms with placements. 0.6.0 loads there
 ([0012](decisions/0012-interim-version-without-placement-rules.md)):
@@ -188,22 +191,26 @@ Kernel 0.12 refuses rights with conditions and introduces rooms with placements.
   Its filters leave frozen tasks out (`_frozen = false`), so they are neither escalated nor named.
 - A series ends, and says so (`"frozen": true`), when its template or the parent task of its current
   occurrence is frozen; a frozen completed occurrence gets its successor without `advancedAt`.
-- The code for trays, migration and repair and the type `tasks:Tray` are in the repository, but no
-  operation or hook of them is declared or dispatched, so none of it runs.
+- Up to 0.8 the code for trays, migration and repair and the type `tasks:Tray` were in the
+  repository without any operation or hook of them declared; since 0.9.0-alpha.1 they run.
 
-## Planned (in progress): the next version for kernel 0.12
+## Trays (since 0.9.0-alpha.1)
 
 Decided in [0010](decisions/0010-assignee-access-through-trays.md),
-[0011](decisions/0011-escalation-and-series-under-rooms.md) and
-[0013](decisions/0013-next-occurrence-in-the-same-rooms.md); it waits for parts of the kernel:
+[0011](decisions/0011-escalation-and-series-under-rooms.md),
+[0013](decisions/0013-next-occurrence-in-the-same-rooms.md) and
+[0016](decisions/0016-trays-as-room-kinds-with-seats.md); built on the kernel's room kinds and seats:
 
 - Each rights holder gets, on first assignment, two rooms of its own in the module room
   `tasks-trays` (a tray for assigned tasks and one for watched tasks), recorded in the attached type
   `tasks:Tray`, and placement rules put each task into the trays of its assignees and escalation
   targets. Anyone who may write a task can grant read and write on it and its subtasks by assigning
-  it, but only rights they hold themselves; only the module's account places objects in rooms.
-- New operations: setting up trays (a hook on linking `assignees` and `escalateTo`), a migration on
-  upgrade that only attaches the trays of existing holders, and a daily repair schedule. After the
+  it, but only rights they hold themselves. The module seats the holder in its rooms; it neither
+  places tasks nor assigns profiles. A person account gets its trays when it is created.
+- Operations: setting up trays (hooks on linking `assignees` and `escalateTo` and on creating a
+  person account), a lifecycle hook that sets up the trays of every person account and every holder
+  of an open task, and a daily repair schedule. Absences (`tasks:Absence`) seat a deputy in the
+  holder's task tray while they run. After the
   upgrade hooks the kernel recomputes the placements in the background, in batches; in normal
   operation an order that would move too many placements is reported as oversized.
 - Escalation and series keep the handling of frozen tasks and the cost budget of 0.6.0; the budget

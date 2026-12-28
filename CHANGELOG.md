@@ -3,6 +3,40 @@
 Notable changes per version of the `tasks` module, newest first. i3cm is not stable before 1.0;
 read the entry of every version you skip.
 
+## 0.9.0-alpha.1 (unreleased) — trays: assigning gives access again; absences with a deputy
+
+Needs kernel 0.13.0-beta.4 or later with the features `clone`, `blockers`, `weak-references`,
+`room-kinds`, `seats` and `folders`; an older kernel refuses the install
+([0016](docs/decisions/0016-trays-as-room-kinds-with-seats.md)).
+
+- **Trays.** The module declares the room kinds `tray` and `watch` and the placement rules `tray`
+  and `watch`. Every holder of tasks gets two rooms under `tasks-trays`: a task tray (also a folder)
+  and a watch room, recorded in `tasks:Tray`, with the holder seated on the seat `holder` of both.
+  The kernel places a task into the tray of each assignee and the watch room of each escalation
+  target. An assignee reads and writes its tasks again, an escalation target reads them.
+- Trays are set up for a person account when it is created (`trayForAccount`), for any other holder
+  at its first link as an assignee or escalation target (`ensureTray`), and on activate and upgrade
+  for every person account and every holder of an open task (`setUpTrays`, in sections, ends at once
+  from 0.9.0-alpha.1). An account an agent acts for on behalf of a person gets no tray.
+- **Profiles.** `tasks:assignee` and `tasks:escalation` name no room any more: they act at the room
+  of their seat. New profiles `tasks:absenceOwner`, `tasks:deputy`, `tasks:absenceOffice` and
+  `tasks:absenceReader`. `tasks:worker` deletes on the room `tasks` only, no longer in
+  `tasks-trays`. The module's account creates rooms and folders, places, seats and deletes in
+  `tasks-trays`, deletes and freezes on the rooms `tasks` and `tasks-trays`, and reads the account
+  types, groups, delegations and absences everywhere.
+- **Behaviour change:** deleting an object of another module with its task is no longer refused by
+  the module (the error `tasks.delete_reserved` is gone); the right to delete at the room decides.
+  A task hidden from the deleter still blocks (`tasks.open_task_hidden`).
+- **Absences.** New type `tasks:Absence` (`from`, `until`, whole days inclusive; optional `deputy`,
+  an account's ID), lying in its holder's task tray. While it runs, the deputy sits on the seat
+  `deputy` of that tray and reads it. Synced when an absence is written (`onAbsence`) and every hour
+  (`syncDeputies`). The order is refused with `tasks.deputy_invalid` (the holder itself, a group, a
+  delegated or unknown account), `tasks.deputy_by_agent` (written by an agent acting for a person),
+  `tasks.absence_misplaced` (not in a person's task tray) or `tasks.absence_dates` (`until` before
+  `from`). The daily repair deletes absences that ended more than 30 days ago.
+- The daily repair (`repairTrays`) also deletes the rooms of holders that are gone together with the
+  absences left in them.
+
 ## 0.8.0-alpha.8 (2026-12-26) — the work page has an icon
 
 Needs kernel 0.13.0-beta.2 or later with the features `clone`, `blockers` and `weak-references`,

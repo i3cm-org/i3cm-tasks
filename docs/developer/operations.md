@@ -309,52 +309,21 @@ its name. Answer `{"changed": true | false}`.
 ### `onTaskDelete` (object hook)
 
 **Before deleting an object that carries `tasks:Task`**, on the state before the delete, in the
-identity of the order: a task's rights alone never delete another module's object. The check rests
-on the right to delete, never on `write` alone (which is `false` on a frozen object whatever the
-rights), so a frozen object is judged like any other.
+identity of the order:
 
 - An open task does not go unseen: deleting an object with an open task (not `done`, not
   `cancelled`) is refused with `tasks.open_task_hidden` (422, `params`: `id`, nothing of the task)
   when the deleter cannot see `tasks:Task` on it, for instance a module's account deleting its
-  own object or a person without a right on tasks. This comes first, before every other check.
-  Whoever sees the task deletes it knowingly; a closed task goes with its object. The check asks
-  the module's account whether the task is open, so it cannot apply where the module's account
-  cannot read the object (an object hidden from it, one in a personal room): there the delete is
-  left to the kernel's rights.
-- An object that carries another module's type (outside `tasks` and the kernel's `base`), as the
-  deleter or the module's account sees it, is deleted only by an identity that may delete one of
-  those types (`may(id, "delete@<type>")`) or by the carrier of a module whose type the object
-  carries. The right to delete the object as a whole (`may(id, "delete")`) does not count here:
-  under the kernel's transition rule for deleting (kernel 0.13) it follows from the right on one
-  type the object has carried since its creation, so `delete` on `tasks:Task` alone would delete a
-  document created together with its task, or a task to which a document was attached later,
-  document and all. The module's own account `tasks:system` is no such carrier: its rights on
-  tasks never delete another module's object either. Anyone else gets `tasks.delete_reserved`
-  (422, `params`: `id`, `modules` with only the modules the deleter sees). Where the deleter sees
-  none of them, `params` carry `hidden: true`, and the message says that a type the deleter
-  cannot see holds the delete back.
-- An object that shows only types of this module and the kernel is left to the kernel: whoever
-  the kernel lets delete it deletes it, a frozen task of the module's own included; a missing right
-  is the kernel's answer (`rights.denied`). The exception is an object that carries a type the
-  deleter or the module's account cannot see, found without reading it:
-  - the deleter holds `delete` on every type it sees (`may(id, "delete@<type>")`) but not on the
-    object as a whole; or
-  - the object is not frozen, and the deleter, or the module's account, may write every type it
-    sees but not the object as a whole (`write` asks every type the object carries). Who may write
-  the object as a whole has nothing hidden from it, and the module's account counts only where
-  the deleter sees no type the account cannot see (a kernel type such as `base:Company` the
-  account may not read explains the account's `false`).
-
-  Such a delete gets `tasks.delete_reserved` with `hidden: true` (another module's type or the
-  kernel's, such as `base:Person` without the right to read it). A block on the object makes the
-  whole `false` as well and is answered the same way; the kernel refuses such a delete too.
-- **Left to the kernel:** a frozen object whose other module's type neither the deleter nor the
-  module's account can see. On a frozen object `write` says nothing, and under the transition rule
-  `delete` does not tell a hidden type either; such an object is protected only by the kernel's
-  rule and by that module's own `delete` hook. Of the same kind: an object to which the types of
-  several other modules were attached after its creation passes the guard for an identity that
-  may delete one of them (`delete@<type>`), though not the others; those are left to the kernel's
-  rule and to those modules' own `delete` hooks.
+  own object or a person without a right on tasks. Whoever sees the task deletes it knowingly; a
+  closed task goes with its object. The check asks the module's account whether the task is open,
+  so it cannot apply where the module's account cannot read the object (an object hidden from it,
+  one in a personal room): there the delete is left to the kernel's rights.
+- Everything else is left to the kernel (since 0.9.0-alpha.1): the right to delete at the object's
+  room decides, under the kernel's rule of transition also for another module's object together
+  with its task. Before, the module refused such a delete with `tasks.delete_reserved` unless the
+  deleter could delete one of the other module's types. Since `tasks:worker` deletes only at the
+  room `tasks`, a task beside a document in another room is deleted by whoever may delete at that
+  room.
 - A part of a frozen whole deleted on its own is left to the kernel, which refuses it
   (`object.frozen`).
 - Detaching `tasks:Task` (which runs the type's `delete` hooks too) is not checked here but by
@@ -867,6 +836,65 @@ module answers again instead of after some hourly runs.
 It answers `{migration: {migrated, sections, discarded, skipped, failed, refused?}}` for its call,
 with `more: true` and `state: {since}` while it goes on and `deferred` when it leaves the rest.
 
+## Trays (since 0.9.0-alpha.1)
+
+The module keeps two rooms per holder of tasks under `tasks-trays`, of the room kinds `tasks:tray`
+(also a `base:Folder`) and `tasks:watch`, recorded in `tasks:Tray` on the holder
+([0016](../decisions/0016-trays-as-room-kinds-with-seats.md)). The placement rules `tray`
+(`assignees.taskRoom`) and `watch` (`escalateTo.watchRoom`) place the tasks; the module only sets the
+trays up, in one order of its account:
+
+```json
+[
+  { "op": "create", "ref": "taskRoom", "room": "tasks-trays",
+    "types": { "base:Room": { "name": "tasks", "kind": "tasks:tray" }, "base:Folder": {} } },
+  { "op": "create", "ref": "watchRoom", "room": "tasks-trays",
+    "types": { "base:Room": { "name": "watch", "kind": "tasks:watch" } } },
+  { "op": "attach", "id": "<holder>", "type": "tasks:Tray", "values": { "traySince": "<now>" } },
+  { "op": "link", "reference": "tasks:Tray.taskRoom", "from": "<holder>", "to": "taskRoom" },
+  { "op": "link", "reference": "tasks:Tray.watchRoom", "from": "<holder>", "to": "watchRoom" },
+  { "op": "seat", "room": "taskRoom", "seat": "holder", "holder": "<holder>" },
+  { "op": "seat", "room": "watchRoom", "seat": "holder", "holder": "<holder>" }
+]
+```
+
+A holder that already has `tasks:Tray` gets nothing. A delegated account (an agent acting on behalf
+of a person) gets no tray. When the kernel refuses the order, the hook refuses what caused it with
+`tasks.tray_failed` (409, `params`: `holder`, `error`: the kernel's `error_id`).
+
+- **`ensureTray`** (object hook, after a link at `assignees` or `escalateTo`, acting as
+  `tasks:system`): the trays of the linked holder.
+- **`trayForAccount`** (object hook, after creating a `base:PersonAccount`, acting as
+  `tasks:system`): the trays of the new account. Answers `{tray: "created" | "exists"}`.
+- **`setUpTrays`** (lifecycle hook at `activate` and `upgrade`, after `markOpenTasks`): in sections,
+  first every person account, then the holders of open tasks (`@tasks:held`). Each section answers
+  `{more: true, state: {phase, after}}` until the last answers `{trays, tasks}`. An upgrade from
+  0.9.0-alpha.1 or later answers `{skipped: "current"}` without reading.
+- **`repairTrays`** (schedule, daily, as `tasks:system`): deletes tray rooms whose holder is gone
+  (together with the absences left in them) and absences that ended more than 30 days ago. Answers
+  `{rooms, failed, expired, expiredFailed, ...}`.
+
+## Absences (since 0.9.0-alpha.1)
+
+`tasks:Absence` lies in its holder's task tray ([types](types.md#tasksabsence)). While one runs
+(`from <= today <= until`, in the tenant's time zone), its `deputy` sits on the seat `deputy` of that
+tray.
+
+- **`checkTasks`** (transaction hook) also checks every absence created, updated or attached in the
+  order: it lies in a person's task tray (`tasks.absence_misplaced`), `until` is not before `from`
+  (`tasks.absence_dates`), the deputy is another account (not a group) that is not delegated
+  (`tasks.deputy_invalid`, `params.reason`: `holder`, `unknown`, `group`, `not_account`,
+  `delegated`), and no delegated account wrote it (`tasks.deputy_by_agent`).
+- **`onAbsence`** (object hook, after create, update and delete of an absence, acting as
+  `tasks:system`): syncs the deputies of the absence's tray at once, in the order that wrote it.
+  Answers `{seated, unseated}`, or `{skipped: "gone" | "no_tray"}`. A deleted absence can no longer
+  be read; its deputy goes at the next `syncDeputies`.
+- **`syncDeputies`** (schedule, hourly, as `tasks:system` only, else `tasks.module_account_only`):
+  for every tray with a running or recently ended absence, seats whoever should sit and unseats
+  whoever should not, one transaction per tray. Answers `{trays, seated, unseated, failed}`.
+
+The seats are read through the kernel's `seat_holders`.
+
 ## Errors
 
 | `error_id` | Status | When |
@@ -883,8 +911,12 @@ with `more: true` and `state: {since}` while it goes on and `deferred` when it l
 | `tasks.part_reserved` | 422 | `tasks:Task` attached to or detached from an object carrying another module's type by someone who may neither write the whole object nor runs as the carrier of one of those modules (`params`: `id`, `modules`); also `tasks:Task` detached from a task with a role of another module by anyone but that module's carrier (checked before the detach) |
 | `tasks.module_account_only` | 422 | `escalate` or `freezeClosed` run by any identity but the module's account `tasks:system` |
 | `tasks.waiting_for_needs_waiting` | 422 | `waitingFor` written with a new value while the task's resulting status is not `waiting` (`params`: `id`, `status`); write `status: "waiting"` in the same step. An empty or blank text counts as no value, as `null` does |
+| `tasks.tray_failed` | 409 | the kernel refused the order that sets up a holder's trays (`params`: `holder`, `error`) |
+| `tasks.absence_misplaced` | 422 | an absence that does not lie in a person's task tray (`params`: `id`) |
+| `tasks.absence_dates` | 422 | an absence whose `until` is before its `from` (`params`: `id`) |
+| `tasks.deputy_invalid` | 422 | an absence names a deputy that may not stand in (`params`: `id`, `deputy`, `reason`) |
+| `tasks.deputy_by_agent` | 422 | an absence written by an account an agent uses on behalf of a person (`params`: `id`) |
 | `tasks.open_task_hidden` | 422 | an object with an open task deleted by an identity that cannot see `tasks:Task` on it (`params`: `id`); close or detach the task first, or let someone who sees it delete the object |
-| `tasks.delete_reserved` | 422 | an object that carries types of other modules deleted by an identity that may delete none of those types and is no carrier of those modules, whatever its right to delete the object as a whole; or an object that carries a type the identity or the module's account cannot see (`params`: `id`, `modules` the caller sees; `hidden: true` where the caller sees none of them, so a type it cannot see holds the delete back) |
 | `tasks.part_not_allowed` | 422 | the task part of another module's object was hung under a task (`params`: `id`, `type`, `parent`) |
 | `tasks.subtask_not_allowed` | 422 | a subtask was hung under the task of another module's object (`params`: `id`, `type`, `subtask`) |
 | `tasks.escalation_reserved` | 422 | `tasks:Escalation` updated by someone other than the module's account; detaching it stays open (`params`: `id`) |

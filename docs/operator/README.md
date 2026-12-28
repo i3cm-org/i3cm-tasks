@@ -20,7 +20,7 @@ how the module is built is in [../architecture.md](../architecture.md).
 | upgrading from 0.5 | [Upgrading from 0.5 to 0.6.0](#upgrading-from-05-to-060) |
 | upgrading to 0.7.0-alpha.10 | [Tasks with a role linked into a series](#upgrading-to-070-alpha10-tasks-with-a-role-linked-into-a-series) |
 | checking 0.6.0 on a test instance | [Testing on a server](#testing-on-a-server) |
-| kernel 0.12 | [Planned](#planned-in-progress) |
+| upgrading to 0.9.0-alpha.1: trays and absences | [Trays](#trays-090-alpha1) |
 
 ## Package and versions
 
@@ -311,28 +311,25 @@ of the instance as described in the kernel's
 covers the module. After a restore, missed hourly runs are not made up; the next run of `escalate` and
 of each series generator catches up on what is due.
 
-## Planned (in progress)
+## Trays (0.9.0-alpha.1)
 
-The following is decided for the next version of the module for the kernel 0.12 and is **not** part
-of 0.6.0:
+0.9.0-alpha.1 (not released yet) needs the kernel 0.13.0-beta.4 or later with the features
+`room-kinds`, `seats` and `folders`; an older kernel refuses the install. It builds the trays
+([0010](../decisions/0010-assignee-access-through-trays.md),
+[0016](../decisions/0016-trays-as-room-kinds-with-seats.md)):
 
-- Access for assignees and escalation targets through rooms the module keeps per account or group
-  in the module room `tasks-trays` (trays), filled by placement rules of the kernel. Anyone who may
-  write a task can grant access to it by assigning, limited to the rights they hold. See decision
-  [0010](../decisions/0010-assignee-access-through-trays.md).
-- On upgrade, the module's migration only attaches the trays of existing accounts and groups. The
-  kernel then recomputes the placements of existing tasks in the background, in batches, after the
-  upgrade hooks; until it has finished, the new access does not yet reach every existing task. In
-  normal operation an order that would move too many placements is reported as oversized, and the
-  escalation budget also counts the placements an escalation causes in trays.
-- A daily repair schedule run as `tasks:system` removes tray rooms of accounts and groups that no
-  longer exist and tray rooms left empty. Deleting an account or group that holds trays ends its tray
-  links and is not blocked by them.
-- The next occurrence of a series is created by the kernel in the same ordinary rooms and under the
-  same parent as the completed one, without the module choosing a room
-  ([0013](../decisions/0013-next-occurrence-in-the-same-rooms.md)).
-- A series that waits for a successor is marked on its template, with the reason, and listed in a
-  view of waiting series.
-
-That version will require the kernel 0.12 (declared through `requires`) and will be described here
-when it is released.
+- Two rooms per holder of tasks in `tasks-trays`, of the room kinds `tasks:tray` and `tasks:watch`;
+  the module seats the holder in them, and the kernel's placement rules place the tasks. Assigning a
+  task gives access again.
+- **Upgrade.** The lifecycle hook `setUpTrays` creates the trays of every person account and of every
+  holder of an open task, in sections. The kernel then recomputes the placements of existing tasks in
+  the background, in batches; until it has finished, the new access does not yet reach every existing
+  task. An upgrade from 0.9.0-alpha.1 or later does nothing here.
+- **New schedules:** `syncDeputies` hourly (seats and unseats the deputies of running absences, one
+  transaction per tray) and `repairTrays` daily (removes the rooms of accounts and groups that no
+  longer exist, with the absences left in them, and absences that ended more than 30 days ago).
+- Deleting another module's object with its task is no longer refused by the module
+  (`tasks.delete_reserved` is gone); the right to delete at the room decides.
+- Still planned: the next occurrence of a series created by the kernel in the same ordinary rooms and
+  under the same parent ([0013](../decisions/0013-next-occurrence-in-the-same-rooms.md)), and a view
+  of series waiting for a successor.
