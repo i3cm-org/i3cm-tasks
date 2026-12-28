@@ -1,4 +1,4 @@
-import type { ProfileDef, RightDef, OperationDef, HookDef, ScheduleDef, CarrierDef, FilterDef, PageDef } from "@i3cm/lib";
+import type { ProfileDef, RightDef, OperationDef, HookDef, ScheduleDef, CarrierDef, FilterDef, PageDef, RoomKindDef } from "@i3cm/lib";
 
 /** Mandatory module: delivered with the base and active in every tenant from its creation. Needs a
  *  kernel with room kinds, seats and folders. */
@@ -15,9 +15,11 @@ export const pages: PageDef[] = [
 export const rooms: string[] = ["tasks", "tasks-trays"];
 /** The module's colour: it starts at entry 1 of the colour set the modules share. */
 export const color = { start: 1 };
-/** A right as the kernel with room kinds reads it: `place`, `remove`, `delete` and `freeze` may
- *  leave out `types` and are then rights on the room alone, for every object in it. The library's
- *  `RightDef` still requires `types`; this form follows the kernel's planned declaration. */
+/** A right as the kernel is to read it: `place`, `remove`, `delete` and `freeze` may leave out
+ *  `types` and are then rights on the room alone, for every object in it. Not there yet: the
+ *  library's `RightDef` and the kernel with room kinds and seats still require `types`, and that
+ *  kernel refuses to load a module part with a right without them. This form follows the planned
+ *  declaration; the module needs a kernel that reads it. */
 type RoomRightDef = Omit<RightDef, "types"> & { types?: string[] };
 /** A profile whose rights may be rights on the room alone (see `RoomRightDef`). */
 type RoomProfileDef = Omit<ProfileDef, "rights"> & { rights: RoomRightDef[] };
@@ -93,16 +95,6 @@ export const profiles: RoomProfileDef[] = [
     { sign: "+", art: ["delete", "freeze"], room: "tasks" },
     { sign: "+", art: ["delete", "freeze"], room: "tasks-trays" } ] },
 ];
-/** A room kind as the kernel with room kinds declares it; the library does not type it yet, so
- *  this form follows the kernel's planned declaration. */
-interface RoomKindDef {
-  name: string;
-  title: { de: string; en: string };
-  serves?: { type: string; via: string };
-  folder?: true | { types: string[] };
-  seats: { name: string; title: { de: string; en: string }; profiles: string[]; single?: true; fill: "operation" | "grant"; operation?: string }[];
-  retired?: true;
-}
 /**
  * The trays. `tray`: the room of the tasks assigned to a rights holder, a folder at once, with the
  * seats `holder` (the holder: reads and writes the tasks, writes its own absences) and `deputy` (the
@@ -120,13 +112,16 @@ export const roomKinds: RoomKindDef[] = [
     serves: { type: "tasks:Tray", via: "watchRoom" },
     seats: [ { name: "holder", title: { de: "Inhaber", en: "Holder" }, profiles: ["escalation"], fill: "operation" } ] },
 ];
-/** A placement rule as the kernel declares it (`docs/developer/modules.md`, "Placement rules"). */
+/** A placement rule as the kernel declares it (`docs/developer/modules.md`, "Placement rules");
+ *  the library does not type it. */
 interface PlacementDef { name: string; type: string; on: string; is?: string[]; action: "place" | "reparent"; target: string; room?: string; leave?: string; fallback?: string }
 /**
  * The kernel places a task (the whole object it is attached to, with its subtasks as parts) into
  * the task tray of each assignee and the watch room of each escalation target, and takes the
  * placement back when the holder leaves `assignees` or `escalateTo`. A holder without a tray is
- * passed over; the kernel places its tasks once the tray's room is linked.
+ * passed over; the kernel places its tasks once the tray's room is linked. The second step names an
+ * end of the facet `tasks:Tray`, not of `base:Carrier` that `assignees` and `escalateTo` point at:
+ * the module needs a kernel that resolves a step's second end on the facets of the type it reaches.
  */
 export const placements: PlacementDef[] = [
   { name: "tray", type: "tasks:Task", on: "assignees", action: "place", target: "assignees.taskRoom", fallback: "@tasks" },

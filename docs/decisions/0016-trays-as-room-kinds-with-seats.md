@@ -62,6 +62,13 @@ without taking over the work.
 
 - Assigning a task gives access again, also to groups and agent accounts that are not delegated.
 - The module needs a kernel with room kinds, seats and folders; an older kernel refuses the install.
+- Item 4 needs rights on the room alone (a right without `types`). The first kernel with room kinds
+  and seats does not read them yet: every right there names its types, and a module part with a
+  right without them is not loaded. Until the kernel reads them, this version does not install.
+- Item 2 needs placement rules that step over a reference to a facet of its target type
+  (`assignees.taskRoom`: `assignees` points at `base:Carrier`, `taskRoom` belongs to `tasks:Tray`). The
+  first kernel with room kinds and seats resolves the second end on the target type alone and refuses
+  the rules (`placement.bad_target`); this version needs a kernel that resolves it on the facets too.
 - A tray order fails as a whole when the kernel refuses a part of it; the hook then refuses the order,
   link or account that caused it, with the kernel's error in the message.
 - The hourly sync is the safety net for absences that begin or end without being written, and for a
