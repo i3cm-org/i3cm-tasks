@@ -1421,6 +1421,11 @@ fn part_not_deletable(part: &str, parent: &str) -> String {
 /// part by the local name of an object created earlier in the same order names it by something
 /// other than its id. A part created in the order and linked by its id is checked like an existing
 /// one. Where the kernel names the new side of the link (`new`), that decides.
+///
+/// `may` asks for the identity of the frame whose write fired the hook: the person whose order
+/// links, or a carrier its module impersonates (`may-caller` answers `false` in a hook). The
+/// state is the open order's before the link, earlier operations of the order included: a task
+/// placed earlier in the order where the identity may delete passes, which needed `place` there.
 fn check_link_before(host: &dyn Host, params: &Value, id: &str) -> Result<(), String> {
     let op = &params["op"];
     if op["op"] != "link" {

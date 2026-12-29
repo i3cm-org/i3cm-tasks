@@ -10385,6 +10385,24 @@ fn an_existing_task_is_not_hung_under_a_parent_the_identity_may_delete_but_not_t
     // a task the worker may delete, under any parent
     assert!(step(&k, "worker", &linking("y", "parent", "p", "y", "p")).is_ok());
     assert!(step(&k, "worker", &linking("y", "parent", "q", "y", "q")).is_ok());
+    // a placement earlier in the same order shows in the hook: `x` placed at `tasks` as well is a
+    // task the worker may delete there, so the link passes; that placement needs `place` at
+    // `tasks`, which the worker lacks, and whoever holds it may place and delete `x` directly
+    k.placements
+        .borrow_mut()
+        .get_mut("x")
+        .unwrap()
+        .push((ROOM_TASKS.to_string(), String::new()));
+    assert!(step(&k, "worker", &linking("x", "parent", "p", "x", "p")).is_ok());
+    k.placements
+        .borrow_mut()
+        .get_mut("x")
+        .unwrap()
+        .retain(|(r, _)| r != ROOM_TASKS);
+    assert_eq!(
+        err_id(step(&k, "worker", &linking("x", "parent", "p", "x", "p"))),
+        "tasks.part_not_deletable"
+    );
     // whoever may delete at `r1` too may hang `x` there
     k.assign("worker", "deleter", "r1");
     assert!(step(&k, "worker", &linking("x", "parent", "p", "x", "p")).is_ok());
