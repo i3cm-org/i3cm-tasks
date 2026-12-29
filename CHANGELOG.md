@@ -42,7 +42,8 @@ refuses both rules (`placement.bad_target`, reason `unknown end`).
   an account's ID), lying in its holder's task tray. While it runs, the deputy sits on the seat
   `deputy` of that tray and reads it. Synced when an absence is written (`onAbsence`) and every hour
   (`syncDeputies`). The order is refused with `tasks.deputy_invalid` (the holder itself, a group, a
-  delegated or unknown account), `tasks.deputy_by_agent` (written by an agent acting for a person),
+  delegated or unknown account), `tasks.deputy_by_agent` (written by an agent acting for a person,
+  or by any account the module's account cannot read),
   `tasks.absence_misplaced` (not in a person's task tray) or `tasks.absence_dates` (`until` before
   `from`). The daily repair deletes absences that ended more than 30 days ago.
 - The daily repair (`repairTrays`) also deletes the rooms of holders that are gone together with the

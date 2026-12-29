@@ -177,13 +177,14 @@ test("every operation a hook runs is for hooks only, only the named ones imperso
   for (const name of ["ensureTray", "trayForAccount", "onAbsence"]) {
     assert.match(ops.get(name), /impersonates:\s*\["system"\]/, name);
   }
-  // escalate, freezeClosed and syncDeputies only tell whether they run as the module's account
-  for (const name of ["escalate", "freezeClosed", "syncDeputies"]) {
+  // escalate, freezeClosed, syncDeputies and repairTrays only tell whether they run as the
+  // module's account
+  for (const name of ["escalate", "freezeClosed", "syncDeputies", "repairTrays"]) {
     assert.match(ops.get(name), /impersonates:\s*\["system"\]/, name);
     assert.doesNotMatch(ops.get(name), /\bhookOnly\b/, name);
   }
   for (const [name, def] of ops) {
-    if (!["onTaskStep", "onTaskDelete", "escalate", "freezeClosed", "ensureTray", "trayForAccount", "onAbsence", "syncDeputies"].includes(name)) assert.doesNotMatch(def, /\bimpersonates\b/, name);
+    if (!["onTaskStep", "onTaskDelete", "escalate", "freezeClosed", "ensureTray", "trayForAccount", "onAbsence", "syncDeputies", "repairTrays"].includes(name)) assert.doesNotMatch(def, /\bimpersonates\b/, name);
   }
   for (const name of ["onDone", "checkRule"]) assert.equal(ops.has(name), false, `${name} is gone`);
   assert.doesNotMatch(block(moduleTs, "operations"), /\bdataSource\b/);

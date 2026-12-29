@@ -170,7 +170,7 @@ const OPS: [Ctx; 19] = [
     Ctx {
         op: "repairTrays",
         hook_only: false,
-        impersonates: false,
+        impersonates: true,
         read_only: false,
     },
 ];
@@ -427,6 +427,10 @@ struct Kernel {
     /// The first failed order of the running operation: the kernel aborts the whole order at its
     /// end, whatever the operation answers.
     poisoned: RefCell<Option<String>>,
+    /// The local names (`ref`) the orders of the running operation used so far: the kernel keeps
+    /// them per frame, across its orders, and refuses one used twice (`order.duplicate_ref`).
+    /// `None` outside an operation.
+    frame_refs: RefCell<Option<HashSet<String>>>,
     /// A holder that gets its tray from another order just before the module attaches one.
     attach_meanwhile: RefCell<Option<String>>,
     /// (identity, id) of every `get`.
@@ -747,11 +751,13 @@ impl Kernel {
         let assignments = self.assignments.borrow().clone();
         let origin = self.origin.borrow().clone();
         *self.poisoned.borrow_mut() = None;
+        let outer_refs = self.frame_refs.replace(Some(HashSet::new()));
         self.changed.borrow_mut().clear();
         self.deleted_in_order.borrow_mut().clear();
         self.clock.set(0);
         let commits = self.committed.borrow().len();
         let mut out = f();
+        *self.frame_refs.borrow_mut() = outer_refs;
         if let (Ok(_), Some(e)) = (&out, self.poisoned.borrow_mut().take()) {
             out = Err(e);
         }
@@ -1635,7 +1641,15 @@ fn world() -> Kernel {
 }
 
 /// Runs an operation of the module by name, as the component's dispatcher does.
+/// One call of module code: a frame of its own, with its own local names.
 fn dispatch(h: &As, op: &str, params: &Value) -> Result<Value, String> {
+    let outer = h.k.frame_refs.replace(Some(HashSet::new()));
+    let out = dispatch_frame(h, op, params);
+    *h.k.frame_refs.borrow_mut() = outer;
+    out
+}
+
+fn dispatch_frame(h: &As, op: &str, params: &Value) -> Result<Value, String> {
     match op {
         "complete" => complete(h, params),
         "onTaskStep" => on_task_step(h, params),
@@ -2223,6 +2237,12 @@ impl<'a> As<'a> {
                     Kernel::bump(o);
                 }
                 "create" => {
+                    if let (Some(l), Some(used)) =
+                        (op["ref"].as_str(), k.frame_refs.borrow_mut().as_mut())
+                        && !used.insert(l.to_string())
+                    {
+                        return Err(kernel_error("order.duplicate_ref"));
+                    }
                     let room = op["room"].as_str().map(|r| {
                         created
                             .get(r)
@@ -11934,6 +11954,31 @@ fn an_absence_lies_in_a_persons_tray_and_names_a_deputy_who_may_stand_in() {
         err_id(check_absence_entry(&k, "ok", "n")),
         "tasks.deputy_by_agent"
     );
+}
+
+#[test]
+fn an_invited_agent_the_module_cannot_read_writes_no_absence() {
+    let mut k = absent_world();
+    delegated(&k, "n");
+    // as in the kernel: an invited agent's account lies where the module's account does not read it
+    k.hidden.entry(SYSTEM).or_default().insert("n".to_string());
+    let (tray, _) = k.trays_of("h");
+    put_absence(&k, "later", &tray, "2026-12-01", "2026-12-05", Some("e"));
+    assert_eq!(
+        err_id(check_absence_entry(&k, "later", "n")),
+        "tasks.deputy_by_agent"
+    );
+    assert_eq!(
+        err_id(k.hook(
+            "n",
+            "onAbsence",
+            &json!({ "phase": "after", "on": "update", "type": ABSENCE, "id": "later" })
+        )),
+        "tasks.deputy_by_agent"
+    );
+    // a person the module reads and the module's own account still write absences
+    assert!(check_absence_entry(&k, "later", "h").is_ok());
+    assert!(check_absence_entry(&k, "later", SYSTEM).is_ok());
 }
 
 #[test]

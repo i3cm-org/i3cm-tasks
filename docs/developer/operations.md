@@ -904,7 +904,9 @@ tray.
   order: it lies in a person's task tray (`tasks.absence_misplaced`), `until` is not before `from`
   (`tasks.absence_dates`), the deputy is another account (not a group) that is not delegated
   (`tasks.deputy_invalid`, `params.reason`: `holder`, `unknown`, `group`, `not_account`,
-  `delegated`), and no delegated account wrote it (`tasks.deputy_by_agent`).
+  `delegated`), and no delegated account wrote it (`tasks.deputy_by_agent`). An account that wrote
+  it and that `tasks:system` cannot read counts as delegated: the kernel keeps an invited agent's
+  account where module accounts do not read it.
 - **`onAbsence`** (object hook, after create, update and delete of an absence, acting as
   `tasks:system`): syncs the deputies of the absence's tray at once, in the order that wrote it.
   Answers `{seated, unseated}`, or `{skipped: "gone" | "no_tray"}`. A deleted absence can no longer

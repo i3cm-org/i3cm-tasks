@@ -202,8 +202,10 @@ export const operations: OperationDef[] = [
    *  and impersonates it only to tell whether it already runs as it. */
   { name: "syncDeputies", impersonates: ["system"] },
   /** The daily schedule's operation, as the module's account: trays for holders that miss one,
-   *  deletes absences 30 days after their end, and the trays of holders that no longer exist. */
-  { name: "repairTrays" },
+   *  deletes absences 30 days after their end, and the trays of holders that no longer exist. It
+   *  refuses any identity but the module's account and impersonates it only to tell whether it
+   *  already runs as it. */
+  { name: "repairTrays", impersonates: ["system"] },
 ];
 /** `onTaskStep` runs after each step: `create` (also attaching `tasks:Task` and cloning a task, for
  *  which the kernel runs the create hooks), `update`, `attach` and `detach` of any type of a task's object (so also

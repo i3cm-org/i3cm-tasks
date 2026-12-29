@@ -671,17 +671,23 @@ pub const SEAT_DEPUTY: &str = "deputy";
 /// without its rooms would fail the kernel's placement rules with `placement.no_target`), and the
 /// holder seated on `holder` of both rooms. The placements follow from the kernel's rules; the
 /// module places nothing itself. The only place that knows the form of these operations.
+///
+/// The local names of the two rooms carry the holder's id: the kernel keeps local names for all
+/// orders of one frame, so trays for several holders written one order after another in the same
+/// frame (the migration, `repairTrays`) need names of their own (else `order.duplicate_ref`).
 pub fn tray_ops(holder: &str, now: DateTime<Utc>) -> Value {
+    let task_room = format!("taskRoom-{holder}");
+    let watch_room = format!("watchRoom-{holder}");
     json!([
-        { "op": "create", "ref": "taskRoom", "room": TRAYS_ROOM,
+        { "op": "create", "ref": task_room, "room": TRAYS_ROOM,
           "types": { ROOM: { "name": "tasks", "kind": TRAY_KIND }, FOLDER: {} } },
-        { "op": "create", "ref": "watchRoom", "room": TRAYS_ROOM,
+        { "op": "create", "ref": watch_room, "room": TRAYS_ROOM,
           "types": { ROOM: { "name": "watch", "kind": WATCH_KIND } } },
         { "op": "attach", "id": holder, "type": TRAY, "values": { TRAY_SINCE: stamp(now) } },
-        { "op": "link", "reference": "tasks:Tray.taskRoom", "from": holder, "to": "taskRoom" },
-        { "op": "link", "reference": "tasks:Tray.watchRoom", "from": holder, "to": "watchRoom" },
-        { "op": "seat", "room": "taskRoom", "seat": SEAT_HOLDER, "holder": holder },
-        { "op": "seat", "room": "watchRoom", "seat": SEAT_HOLDER, "holder": holder },
+        { "op": "link", "reference": "tasks:Tray.taskRoom", "from": holder, "to": task_room },
+        { "op": "link", "reference": "tasks:Tray.watchRoom", "from": holder, "to": watch_room },
+        { "op": "seat", "room": task_room, "seat": SEAT_HOLDER, "holder": holder },
+        { "op": "seat", "room": watch_room, "seat": SEAT_HOLDER, "holder": holder },
     ])
 }
 
@@ -4482,7 +4488,8 @@ pub fn repair_trays(host: &dyn Host) -> Result<Value, String> {
     )
 }
 
-/// `repairTrays` with its policy: only as the carrier (else `tasks.not_permitted`).
+/// `repairTrays` with its policy: only as the module's account, the carrier the schedule runs as
+/// (else `tasks.not_permitted`).
 ///
 /// - Gives trays to holders that miss one, reading at most `SCAN_CAP` tasks of the filter `held`
 ///   from a start point that moves with the day and wraps around, within `CHUNK_COST`. A holder
@@ -4506,12 +4513,10 @@ pub fn repair_trays(host: &dyn Host) -> Result<Value, String> {
 /// Answers `{created, removed, rooms, expired, expiredFailed, scanned, truncated, roomsMore,
 /// oversized, notEmpty, failed}`.
 pub fn repair_trays_with(host: &dyn Host, policy: &Repair) -> Result<Value, String> {
+    // `may(…, "create@base:Room")` is false for the carrier although it creates rooms there: the
+    // identity decides, as for the other schedules
     let trays_room = host.module_rooms()?[TRAYS_ROOM].as_str().map(String::from);
-    let carrier = match &trays_room {
-        Some(r) => host.may(r, &format!("create@{ROOM}"))?,
-        None => false,
-    };
-    let Some(trays_room) = trays_room.filter(|_| carrier) else {
+    let Some(trays_room) = trays_room.filter(|_| is_module_account(host)) else {
         return Err(error_with(
             "tasks.not_permitted",
             404,
@@ -4788,16 +4793,23 @@ fn absence_dates(id: &str) -> String {
     )
 }
 
+/// Whether the account `writer` may not decide seats through an absence, as `carrier` (the
+/// module's account) reads it: a delegated account, and also one the carrier cannot read at all.
+/// The kernel keeps an invited agent's account where the module's account does not read it, so
+/// an unreadable writer counts as one; the carrier itself is never one.
+fn writer_is_agent(carrier: &dyn Host, writer: &str) -> bool {
+    writer != carrier.me() && carrier.get(writer).map_or(true, |v| is_delegated(&v))
+}
+
 /// Whether any of the accounts that wrote a change (`by` of a transaction entry: one or a list)
-/// is a delegated account, as the module's account reads them.
+/// is an invited agent (`writer_is_agent`), as the module's account reads them.
 fn written_by_agent(host: &dyn Host, by: &Value) -> bool {
     let ids: Vec<&str> = match by {
         Value::String(s) => vec![s.as_str()],
         Value::Array(a) => a.iter().filter_map(Value::as_str).collect(),
         _ => vec![],
     };
-    ids.into_iter()
-        .any(|id| host.get(id).is_ok_and(|v| is_delegated(&v)))
+    ids.into_iter().any(|id| writer_is_agent(host, id))
 }
 
 /// The data rules of an absence on the end state of an order (from `checkTasks`, as the module's
@@ -4901,7 +4913,7 @@ pub fn on_absence(host: &dyn Host, params: &Value) -> Result<Value, String> {
     })?;
     let carrier = host.as_carrier("system")?;
     let deleting = params["on"] == "delete";
-    if !deleting && carrier.get(&host.me()).is_ok_and(|v| is_delegated(&v)) {
+    if !deleting && writer_is_agent(&*carrier, &host.me()) {
         return Err(deputy_by_agent(id));
     }
     let Ok(view) = carrier.get(id) else {
