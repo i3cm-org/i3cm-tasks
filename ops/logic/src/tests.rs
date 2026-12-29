@@ -12133,14 +12133,24 @@ fn an_absence_on_a_task_in_two_trays_seats_nobody() {
 #[test]
 fn a_deputy_the_writer_cannot_read_is_unknown_to_it() {
     let mut k = absent_world();
-    // e exists and is an account, but h does not read it
+    // h does not read the accounts e and g: it still names e, a person, as its deputy
     k.hidden.entry("h").or_default().insert("e".to_string());
+    k.hidden.entry("h").or_default().insert("g".to_string());
     let (tray, _) = k.trays_of("h");
     put_absence(&k, "a", &tray, "2026-11-27", "2026-11-30", Some("e"));
-    let e = err(k.hook(
+    k.hook(
         "h",
         "onAbsence",
         &json!({ "phase": "after", "on": "create", "type": ABSENCE, "id": "a" }),
+    )
+    .unwrap();
+    assert_eq!(k.seated(&tray, SEAT_DEPUTY), vec!["e".to_string()]);
+    // a group it does not read is refused without telling it is a group
+    put_absence(&k, "g1", &tray, "2026-11-27", "2026-11-30", Some("g"));
+    let e = err(k.hook(
+        "h",
+        "onAbsence",
+        &json!({ "phase": "after", "on": "create", "type": ABSENCE, "id": "g1" }),
     ));
     assert_eq!(
         (e["error_id"].clone(), e["params"]["reason"].clone()),

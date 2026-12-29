@@ -919,7 +919,8 @@ tray.
   order: it lies in a person's task tray (`tasks.absence_misplaced`), `until` is not before `from`
   (`tasks.absence_dates`), the deputy is another account (not a group) that is not delegated
   (`tasks.deputy_invalid`, `params.reason`: `holder`, `unknown`, `group`, `delegated`; an object
-  that is no account, or one the writer cannot read, is `unknown`), and no delegated account wrote it (`tasks.deputy_by_agent`). An account that wrote
+  that is no account is `unknown`, and so is any refused deputy the writer cannot read; the module's
+  account decides, so a person names a deputy whose account it does not read), and no delegated account wrote it (`tasks.deputy_by_agent`). An account that wrote
   it and that `tasks:system` cannot read counts as delegated: the kernel keeps an invited agent's
   account where module accounts do not read it.
 - **`onAbsence`** (object hook, after create, update and delete of an absence, acting as

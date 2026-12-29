@@ -4978,14 +4978,16 @@ pub fn on_absence(host: &dyn Host, params: &Value) -> Result<Value, String> {
         return Ok(json!({ "skipped": "no_tray" }));
     };
     if !deleting && let Some(deputy) = part(&view, ABSENCE).and_then(|a| text(a, "deputy")) {
-        // the reason tells the writer only of what it reads itself
-        let reason = if deputy != holder && host.get(deputy).is_err() {
-            Some("unknown")
-        } else {
-            deputy_fault(&*carrier, deputy, &holder)
-        };
-        if let Some(reason) = reason {
-            return Err(deputy_invalid(id, deputy, reason));
+        // the module's account decides; the reason tells the writer only of what it reads
+        // itself (a person need not read the deputy's account to name it)
+        if let Some(reason) = deputy_fault(&*carrier, deputy, &holder) {
+            let told =
+                if reason == "not_account" || (reason != "holder" && host.get(deputy).is_err()) {
+                    "unknown"
+                } else {
+                    reason
+                };
+            return Err(deputy_invalid(id, deputy, told));
         }
     }
     let running = running_deputies(&*carrier)?;
