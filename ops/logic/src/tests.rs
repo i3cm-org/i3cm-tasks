@@ -1457,19 +1457,23 @@ impl Kernel {
             return;
         }
         let kind = self.kind_of(room).unwrap_or_default();
-        for (id, part) in [
+        // the kernel lists a group with its supertype `base:Carrier`
+        for (id, parts) in [
             (
                 group.clone(),
-                json!({ "type": GROUP, "attributes": { "seat": format!("{kind}/{seat}") } }),
+                json!([
+                    { "type": "base:Carrier", "attributes": {} },
+                    { "type": GROUP, "attributes": { "seat": format!("{kind}/{seat}") } },
+                ]),
             ),
             (
                 format!("{group}:assignment"),
-                json!({ "type": ASSIGNMENT, "attributes": {} }),
+                json!([{ "type": ASSIGNMENT, "attributes": {} }]),
             ),
         ] {
             self.objects.borrow_mut().insert(
                 id.clone(),
-                json!({ "id": id, "parts": [part], "references": {}, "_version": 1 }),
+                json!({ "id": id, "parts": parts, "references": {}, "_version": 1 }),
             );
             self.placements
                 .borrow_mut()

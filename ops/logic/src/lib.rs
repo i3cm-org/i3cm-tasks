@@ -4617,9 +4617,7 @@ pub fn repair_trays_with(host: &dyn Host, policy: &Repair) -> Result<Value, Stri
                 .collect();
             let clean = child_rooms(&inside).is_empty()
                 && inside["next"].is_null()
-                && objects
-                    .iter()
-                    .all(|o| only_absence(o) || ends_with_room(host, o));
+                && objects.iter().all(|o| only_absence(o) || ends_with_room(o));
             if !clean {
                 not_empty.push(json!(r));
                 continue;
@@ -4676,6 +4674,8 @@ const GROUP_TYPE: &str = "base:Group";
 /// The kernel's assignments and memberships: those of a seat group end with its room.
 const ASSIGNMENT_TYPE: &str = "base:Assignment";
 const MEMBERSHIP_TYPE: &str = "base:GroupMembership";
+/// The supertype of groups, which `room_children` names with them.
+const CARRIER_TYPE: &str = "base:Carrier";
 
 /// The IDs of every object of type `t` matching `wh`, page by page, at most `max`.
 fn query_ids(host: &dyn Host, t: &str, wh: &str, max: usize) -> Result<Vec<String>, String> {
@@ -4998,19 +4998,19 @@ fn listed_types(item: &Value) -> Vec<&str> {
         .collect()
 }
 
-/// Whether an object in a tray room ends with the room as the kernel's: an assignment, a
-/// membership, or a seat group (`base:Group` with `seat`). Others in the room still need their
-/// own right; the transaction that deletes the room fails on them and leaves the room.
-fn ends_with_room(host: &dyn Host, item: &Value) -> bool {
-    match listed_types(item).as_slice() {
-        [ASSIGNMENT_TYPE] | [MEMBERSHIP_TYPE] => true,
-        [GROUP_TYPE] => item["id"].as_str().is_some_and(|id| {
-            host.get(id).is_ok_and(|v| {
-                part(&v, GROUP_TYPE).is_some_and(|g| text(g, "seat").is_some_and(|s| !s.is_empty()))
-            })
-        }),
-        _ => false,
-    }
+/// Whether an object in a tray room ends with the room as the kernel's: what `room_children`
+/// lists of it is a group (with its supertype `base:Carrier`), an assignment or a membership, the
+/// kinds the kernel itself does not count when it asks whether a room is empty. Seat groups, their
+/// assignments and memberships end with the room; any other group or assignment still needs its
+/// own right, so the transaction that deletes the room fails on it and leaves the room.
+fn ends_with_room(item: &Value) -> bool {
+    let types = listed_types(item);
+    types
+        .iter()
+        .any(|t| [GROUP_TYPE, ASSIGNMENT_TYPE, MEMBERSHIP_TYPE].contains(t))
+        && types
+            .iter()
+            .all(|t| [GROUP_TYPE, CARRIER_TYPE, ASSIGNMENT_TYPE, MEMBERSHIP_TYPE].contains(t))
 }
 
 /// Whether an object as `room_children` lists it carries nothing but an absence.
