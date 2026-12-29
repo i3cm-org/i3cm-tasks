@@ -1363,6 +1363,8 @@ impl Kernel {
         self.assign(holder, "assignee", &task_room);
         self.assign(holder, "absenceOwner", &task_room);
         self.assign(holder, "escalation", &watch_room);
+        self.seat_group(&task_room, SEAT_HOLDER);
+        self.seat_group(&watch_room, SEAT_HOLDER);
         self.apply_rules();
     }
 
@@ -1446,14 +1448,45 @@ impl Kernel {
         }
     }
 
-    /// Whether a room holds nothing but assignments (which end with it) and no child room.
+    /// As the kernel keeps a seat: a seat group lying in the room, with an assignment of the
+    /// seat's profiles there (here one `base:Assignment` without ends; the assignments themselves
+    /// are kept in `assignments`). Made at the first seating.
+    fn seat_group(&self, room: &str, seat: &str) {
+        let group = format!("seat:{room}:{seat}");
+        if self.objects.borrow().contains_key(&group) {
+            return;
+        }
+        let kind = self.kind_of(room).unwrap_or_default();
+        for (id, part) in [
+            (
+                group.clone(),
+                json!({ "type": GROUP, "attributes": { "seat": format!("{kind}/{seat}") } }),
+            ),
+            (
+                format!("{group}:assignment"),
+                json!({ "type": ASSIGNMENT, "attributes": {} }),
+            ),
+        ] {
+            self.objects.borrow_mut().insert(
+                id.clone(),
+                json!({ "id": id, "parts": [part], "references": {}, "_version": 1 }),
+            );
+            self.placements
+                .borrow_mut()
+                .insert(id, vec![(room.to_string(), String::new())]);
+        }
+    }
+
+    /// Whether a room holds nothing but assignments and seat groups (which end with it) and no
+    /// child room.
     fn room_is_empty(&self, room: &str) -> bool {
         let objects = self.objects.borrow();
         let placed = self.placements.borrow().iter().any(|(o, pl)| {
             pl.iter().any(|(r, _)| r == room)
-                && objects
-                    .get(o)
-                    .is_some_and(|o| part(o, ASSIGNMENT).is_none())
+                && objects.get(o).is_some_and(|o| {
+                    part(o, ASSIGNMENT).is_none()
+                        && !part(o, GROUP).is_some_and(|g| g.contains_key("seat"))
+                })
         });
         let child = objects
             .values()
@@ -2418,6 +2451,7 @@ impl<'a> As<'a> {
                     }
                     let sits = k.seated(&room, seat).contains(&holder);
                     if op["op"] == "seat" {
+                        k.seat_group(&room, seat);
                         if !sits {
                             for p in profiles {
                                 k.assign(&holder, p, &room);
@@ -11991,13 +12025,40 @@ fn the_repair_deletes_expired_absences_and_the_trays_of_holders_that_are_gone() 
     k.add_room("gone-tasks", "tasks", Some(ROOM_TRAYS));
     k.set_kind("gone-tasks", TRAY_KIND);
     put_absence(&k, "orphan", "gone-tasks", "2026-11-20", "2026-11-30", None);
+    // its seat groups stay in the rooms when the holder is deleted, and end with them
+    k.seat_group("gone-tasks", SEAT_HOLDER);
+    k.add_room("gone-watch", "watch", Some(ROOM_TRAYS));
+    k.set_kind("gone-watch", WATCH_KIND);
+    k.seat_group("gone-watch", SEAT_HOLDER);
+    let c = k.handle(SYSTEM, declared("repairTrays"));
+    let seen = c.room_children("gone-watch", 50, "").unwrap();
+    assert!(
+        seen["objects"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|o| o["id"] == "seat:gone-watch:holder"),
+        "{seen}"
+    );
+    // a room with a group that is no seat group stays
+    k.add_room("gone-other", "tasks", Some(ROOM_TRAYS));
+    k.set_kind("gone-other", TRAY_KIND);
+    k.add_holder("plain-group", true);
+    k.placements.borrow_mut().insert(
+        "plain-group".into(),
+        vec![("gone-other".to_string(), String::new())],
+    );
     let r = k.request(SYSTEM, "repairTrays", &json!({})).unwrap();
     assert_eq!(r["expired"], 1);
     assert!(!k.objects.borrow().contains_key("old"));
     assert!(k.objects.borrow().contains_key("recent"));
-    assert_eq!(r["rooms"], 1, "{r}");
+    assert_eq!(r["rooms"], 2, "{r}");
     assert!(!k.objects.borrow().contains_key("gone-tasks"));
+    assert!(!k.objects.borrow().contains_key("gone-watch"));
+    assert!(!k.objects.borrow().contains_key("seat:gone-watch:holder"));
     assert!(!k.objects.borrow().contains_key("orphan"));
+    assert_eq!(r["notEmpty"], json!(["gone-other"]), "{r}");
+    assert!(k.objects.borrow().contains_key("gone-other"));
     // the trays of living holders stay
     assert!(k.objects.borrow().contains_key(&tray));
 }

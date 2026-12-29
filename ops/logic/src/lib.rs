@@ -3961,11 +3961,6 @@ fn child_rooms(children: &Value) -> Vec<String> {
         .collect()
 }
 
-/// Whether an answer of `room_children` shows nothing in the room.
-fn shows_empty(children: &Value) -> bool {
-    children["objects"].as_array().is_none_or(|a| a.is_empty()) && child_rooms(children).is_empty()
-}
-
 /// A handle that counts the reads made through it.
 struct Counted<'a> {
     inner: &'a dyn Host,
@@ -4502,11 +4497,12 @@ pub fn repair_trays(host: &dyn Host) -> Result<Value, String> {
 /// - Only a run that created and took down nothing cleans up: it looks at up to `ROOMS_CHECKED`
 ///   rooms below `tasks-trays`, a window that moves on by its own size each day, and deletes those no
 ///   tray names and that show nothing inside but absences (at most `ABSENCES_IN_ROOM`, deleted
-///   with the room: the absences of a holder that no longer exists), each room in its own order
-///   (at most `ORPHAN_ROOMS_MAX`, `ROOM_PAIR_COST` per pair). A room the carrier may not delete
-///   (`may(room, "delete")`, which is assumed to see content the carrier cannot read) is named in
-///   `notEmpty`. That `ends` shows the tray of a holder the carrier cannot read is assumed too;
-///   both are for the server test.
+///   with the room: the absences of a holder that no longer exists) and what the kernel ends with
+///   the room (its seat groups, their memberships and assignments, `ends_with_room`), each room
+///   with its absences in a transaction of its own (at most `ORPHAN_ROOMS_MAX`, `ROOM_PAIR_COST`
+///   per pair). A room shown with anything else, or whose transaction the kernel refuses (content
+///   the carrier cannot read, an assignment it may not end), is named in `notEmpty`. That `ends`
+///   shows the tray of a holder the carrier cannot read is assumed; it is for the server test.
 /// - Deletes the absences that ended more than 30 days ago (`delete_expired`), reconciling the
 ///   deputies of their tray first.
 ///
@@ -4610,39 +4606,32 @@ pub fn repair_trays_with(host: &dyn Host, policy: &Repair) -> Result<Value, Stri
             if owned {
                 continue;
             }
-            // the absences of a holder that no longer exists go with its tray
+            // the absences of a holder that no longer exists go with its tray; the room's seat
+            // groups, their memberships and assignments end with the room as the kernel's
             let inside = host.room_children(r, ABSENCES_IN_ROOM as u32, "")?;
-            let absences: Vec<String> = inside["objects"]
-                .as_array()
-                .into_iter()
-                .flatten()
+            let objects: Vec<&Value> = inside["objects"].as_array().into_iter().flatten().collect();
+            let absences: Vec<String> = objects
+                .iter()
                 .filter(|o| only_absence(o))
                 .filter_map(|o| o["id"].as_str().map(String::from))
                 .collect();
-            let all_absences = child_rooms(&inside).is_empty()
+            let clean = child_rooms(&inside).is_empty()
                 && inside["next"].is_null()
-                && inside["objects"]
-                    .as_array()
-                    .is_some_and(|a| a.len() == absences.len());
-            if shows_empty(&inside) {
-                if !host.may(r, "delete")? {
-                    not_empty.push(json!(r));
-                    continue;
-                }
-                host.order(&json!([{ "op": "delete", "id": r }]))?;
-            } else if all_absences && !absences.is_empty() {
-                // the kernel's answer for the room counts what lies in it, so the absences and the
-                // room go in a transaction of their own, and a refusal leaves the room for later
-                let mut ops: Vec<Value> = absences
+                && objects
                     .iter()
-                    .map(|a| json!({ "op": "delete", "id": a }))
-                    .collect();
-                ops.push(json!({ "op": "delete", "id": r }));
-                if let Err(TxFailure::Begin(_) | TxFailure::Write(_)) = write_alone(host, ops) {
-                    not_empty.push(json!(r));
-                    continue;
-                }
-            } else {
+                    .all(|o| only_absence(o) || ends_with_room(host, o));
+            if !clean {
+                not_empty.push(json!(r));
+                continue;
+            }
+            // the absences and the room go in a transaction of their own, so a refusal (content
+            // the carrier cannot read, an assignment it may not end) leaves the room for later
+            let mut ops: Vec<Value> = absences
+                .iter()
+                .map(|a| json!({ "op": "delete", "id": a }))
+                .collect();
+            ops.push(json!({ "op": "delete", "id": r }));
+            if let Err(TxFailure::Begin(_) | TxFailure::Write(_)) = write_alone(host, ops) {
                 not_empty.push(json!(r));
                 continue;
             }
@@ -4684,6 +4673,9 @@ const ACCOUNT_TYPES: [&str; 4] = [
 ];
 /// The kernel's type of groups.
 const GROUP_TYPE: &str = "base:Group";
+/// The kernel's assignments and memberships: those of a seat group end with its room.
+const ASSIGNMENT_TYPE: &str = "base:Assignment";
+const MEMBERSHIP_TYPE: &str = "base:GroupMembership";
 
 /// The IDs of every object of type `t` matching `wh`, page by page, at most `max`.
 fn query_ids(host: &dyn Host, t: &str, wh: &str, max: usize) -> Result<Vec<String>, String> {
@@ -4996,15 +4988,34 @@ pub fn sync_deputies(host: &dyn Host) -> Result<Value, String> {
     Ok(json!({ "trays": trays.len(), "seated": seated, "unseated": unseated, "failed": failed }))
 }
 
-/// Whether an object as `room_children` lists it carries nothing but an absence.
-fn only_absence(item: &Value) -> bool {
-    let types: Vec<&str> = item["types"]
+/// The types of an object as `room_children` lists it.
+fn listed_types(item: &Value) -> Vec<&str> {
+    item["types"]
         .as_array()
         .into_iter()
         .flatten()
         .filter_map(|t| t.as_str().or_else(|| t["type"].as_str()))
-        .collect();
-    types == [ABSENCE]
+        .collect()
+}
+
+/// Whether an object in a tray room ends with the room as the kernel's: an assignment, a
+/// membership, or a seat group (`base:Group` with `seat`). Others in the room still need their
+/// own right; the transaction that deletes the room fails on them and leaves the room.
+fn ends_with_room(host: &dyn Host, item: &Value) -> bool {
+    match listed_types(item).as_slice() {
+        [ASSIGNMENT_TYPE] | [MEMBERSHIP_TYPE] => true,
+        [GROUP_TYPE] => item["id"].as_str().is_some_and(|id| {
+            host.get(id).is_ok_and(|v| {
+                part(&v, GROUP_TYPE).is_some_and(|g| text(g, "seat").is_some_and(|s| !s.is_empty()))
+            })
+        }),
+        _ => false,
+    }
+}
+
+/// Whether an object as `room_children` lists it carries nothing but an absence.
+fn only_absence(item: &Value) -> bool {
+    listed_types(item) == [ABSENCE]
 }
 
 /// Deletes the absences that ended more than 30 days ago (at most `EXPIRED_MAX` per run), each
