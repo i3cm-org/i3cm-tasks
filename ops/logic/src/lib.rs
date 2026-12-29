@@ -211,12 +211,49 @@ fn is_frozen(view: &Value) -> bool {
     view["frozen"] == json!(true)
 }
 
-fn first_end(view: &Value, end: &str) -> Option<String> {
-    view["references"][end]
-        .as_array()?
-        .first()?
-        .as_str()
-        .map(String::from)
+/// The one object at a reference end that holds at most one (`parent`, `series`, `current`, …),
+/// as the view of `id` lists it: `None` when the end is empty. An end that lists more than one is
+/// refused with `tasks.end_ambiguous`, never read as its first entry: the kernel checks the
+/// cardinality of an end only at the end of an order, so within an order (in a hook) such an end
+/// may hold a second object for a while, and a decision taken on one of them could be applied to
+/// the other.
+fn single_end(view: &Value, id: &str, end: &str) -> Result<Option<String>, String> {
+    let targets: Vec<&str> = view["references"][end]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_str)
+        .collect();
+    let truncated = view["referencesTruncated"]
+        .as_array()
+        .is_some_and(|a| a.iter().any(|e| e == end));
+    match targets.as_slice() {
+        _ if truncated => Err(end_ambiguous(id, end)),
+        [] => Ok(None),
+        [one] => Ok(Some(one.to_string())),
+        _ => Err(end_ambiguous(id, end)),
+    }
+}
+
+/// `single_end` for an end read through `ends` (no view at hand): `None` when empty,
+/// `tasks.end_ambiguous` when the kernel lists more than one object.
+fn single_end_of(host: &dyn Host, id: &str, end: &str) -> Result<Option<String>, String> {
+    let mut targets = host.ends(id, end, 0, 2)?;
+    if targets.len() > 1 {
+        return Err(end_ambiguous(id, end));
+    }
+    Ok(targets.pop())
+}
+
+/// A reference end that holds at most one object holds several (see `single_end`).
+fn end_ambiguous(id: &str, end: &str) -> String {
+    error_with(
+        "tasks.end_ambiguous",
+        409,
+        "a reference end that holds at most one object holds several",
+        "Unlink the extra objects at this end before anything else in the order; it takes at most one.",
+        json!({ "id": id, "end": end }),
+    )
 }
 
 fn task_of<'a>(view: &'a Value, id: &str) -> Result<&'a Map<String, Value>, String> {
@@ -243,7 +280,11 @@ fn rule_error(e: RuleError) -> String {
 
 /// The template's rule, if it is a template: a task with a rule and no `series` of its own.
 fn template_rule(view: &Value) -> Option<&str> {
-    if first_end(view, "series").is_some() {
+    // presence only: which template it is, `template_of` reads (and refuses when ambiguous)
+    if view["references"]["series"]
+        .as_array()
+        .is_some_and(|a| !a.is_empty())
+    {
         return None;
     }
     part(view, TASK).and_then(|t| text(t, "recurrence"))
@@ -324,7 +365,7 @@ fn load_series(host: &dyn Host, template: &str) -> Result<Option<Series>, String
         return Ok(None);
     };
     let rule = Rule::parse(rule).map_err(rule_error)?;
-    let current = first_end(&tview, "current").unwrap_or_else(|| template.to_string());
+    let current = single_end(&tview, template, "current")?.unwrap_or_else(|| template.to_string());
     let cview = if current == template {
         tview.clone()
     } else {
@@ -340,8 +381,9 @@ fn load_series(host: &dyn Host, template: &str) -> Result<Option<Series>, String
 }
 
 /// The template of the series a task belongs to: its `series`, or itself if it is a template.
-fn template_of(view: &Value, id: &str) -> Option<String> {
-    first_end(view, "series").or_else(|| template_rule(view).map(|_| id.to_string()))
+/// `tasks.end_ambiguous` when the task shows more than one `series`.
+fn template_of(view: &Value, id: &str) -> Result<Option<String>, String> {
+    Ok(single_end(view, id, "series")?.or_else(|| template_rule(view).map(|_| id.to_string())))
 }
 
 fn needs_next(view: &Value) -> bool {
@@ -793,7 +835,7 @@ fn may_create_next(host: &dyn Host, s: &Series) -> bool {
 /// generator gets the next occurrence at once if they may create it, since they see what the
 /// generator would see; for everyone else the generator follows (`pending`).
 fn after_done(host: &dyn Host, view: &Value, id: &str) -> Result<Value, String> {
-    let Some(template) = template_of(view, id) else {
+    let Some(template) = template_of(view, id)? else {
         return Ok(json!({ "next": null }));
     };
     let Some(s) = load_series(host, &template)? else {
@@ -969,6 +1011,15 @@ pub fn on_task_step(host: &dyn Host, params: &Value) -> Result<Value, String> {
     }
     if role.is_none() && matches!(kind, "create" | "attach") {
         check_not_under_parent(host, &view, id)?;
+    }
+    // a task created as a part of a whole at once (`sameWholeAs`, a clone of a subtask) is linked
+    // to its parent inside the create, which runs no link hook: the parent is checked here as
+    // `check_link` checks it; a parent the identity cannot read is left to the kernel
+    if kind == "create"
+        && let Some(parent) = single_end(&view, id, "parent")?
+        && let Ok(pview) = host.get(&parent)
+    {
+        check_takes_subtasks(host, &pview, &parent, id)?;
     }
     if kind == "attach" {
         reset_on_attach(host, id, &params["op"])?;
@@ -1348,7 +1399,7 @@ fn check_link(host: &dyn Host, params: &Value, id: &str) -> Result<(), String> {
 /// the task's whole (rights over the whole): refused when the task is created, attached or linked
 /// there, so that objects of earlier versions are not stuck on updates.
 fn check_not_under_parent(host: &dyn Host, view: &Value, id: &str) -> Result<(), String> {
-    let Some(parent) = first_end(view, "parent") else {
+    let Some(parent) = single_end(view, id, "parent")? else {
         return Ok(());
     };
     if let Some(foreign) = foreign_mark(host, id, view) {
@@ -1558,7 +1609,7 @@ fn check_task_rules(
     if let Some(role) = role {
         check_role_module(view, id, role, false)?;
         check_role(host, view, id, task)?;
-    } else if let Some(parent) = first_end(view, "parent") {
+    } else if let Some(parent) = single_end(view, id, "parent")? {
         // a parent the carrier cannot read is left to the kernel's own checks
         let parent_role = host
             .get(&parent)
@@ -1991,7 +2042,7 @@ pub fn complete(host: &dyn Host, params: &Value) -> Result<Value, String> {
         return Ok(json!({ "id": id, "changed": false }));
     }
     let advanced = text(task, "advancedAt").is_some();
-    if let Some(template) = template_of(&view, id) {
+    if let Some(template) = template_of(&view, id)? {
         // a broken rule is reported before anything is written
         load_series(host, &template)?;
     }
@@ -2012,7 +2063,7 @@ fn series_outcome(
     id: &str,
     advanced: bool,
 ) -> Result<Value, String> {
-    let Some(template) = template_of(view, id) else {
+    let Some(template) = template_of(view, id)? else {
         return Ok(json!({ "next": null }));
     };
     let Some(s) = load_series(host, &template)? else {
@@ -2160,7 +2211,8 @@ pub fn adopt_series(host: &dyn Host, params: &Value) -> Result<Value, String> {
     let view = host.get(id)?;
     task_of(&view, id)?;
     let Some(rule) = template_rule(&view) else {
-        let hint = match first_end(&view, "series") {
+        let series = single_end(&view, id, "series")?;
+        let hint = match series {
             Some(_) => "This task is an occurrence; adopt the task its series points to.",
             None => "Set a recurrence rule on the task first.",
         };
@@ -2169,7 +2221,7 @@ pub fn adopt_series(host: &dyn Host, params: &Value) -> Result<Value, String> {
             422,
             "the task is not the template of a series",
             hint,
-            json!({ "id": id, "series": first_end(&view, "series") }),
+            json!({ "id": id, "series": series }),
         ));
     };
     Rule::parse(rule).map_err(rule_error)?;
@@ -2198,7 +2250,7 @@ pub fn adopt_series(host: &dyn Host, params: &Value) -> Result<Value, String> {
     {
         return Ok(merge(json!({ "series": id }), ended));
     }
-    let mut current = first_end(&view, "current");
+    let mut current = single_end(&view, id, "current")?;
     if current.is_none() {
         current = latest_occurrence(host, id)?;
         if let Some(c) = &current {
@@ -3212,7 +3264,7 @@ fn closed_since(view: &Value, task: &Map<String, Value>) -> Option<DateTime<Utc>
 /// `UNTIL` reached, or ended on a frozen parent). An earlier occurrence holds nothing. A template
 /// or current occurrence the module's account cannot read counts as running.
 fn holds_series(host: &dyn Host, view: &Value, id: &str) -> Result<bool, String> {
-    let Some(template) = template_of(view, id) else {
+    let Some(template) = template_of(view, id)? else {
         return Ok(false);
     };
     let tview = if template == id {
@@ -3229,7 +3281,7 @@ fn holds_series(host: &dyn Host, view: &Value, id: &str) -> Result<bool, String>
     if is_frozen(&tview) || template_rule(&tview).is_none() {
         return Ok(false);
     }
-    let current = first_end(&tview, "current").unwrap_or_else(|| template.clone());
+    let current = single_end(&tview, &template, "current")?.unwrap_or_else(|| template.clone());
     if id != template && id != current {
         return Ok(false);
     }
@@ -3568,8 +3620,9 @@ impl Dissolved {
 /// it, the kernel's `ends` lists its links as they are now (strong `series` links stay), with the
 /// rights the deleter had before the order, so this finds every occurrence the deleter may read.
 /// Those still linked to it, not frozen, that the deleter may write are unlinked; the others are
-/// left.
-fn dissolve_by_ends(host: &dyn Host, id: &str, out: &mut Dissolved) {
+/// left. An occurrence that shows more than one `series` refuses the delete
+/// (`tasks.end_ambiguous`): which of them is this template is not read from the first.
+fn dissolve_by_ends(host: &dyn Host, id: &str, out: &mut Dissolved) -> Result<(), String> {
     // an end the hook cannot read is passed over; `dissolve_by_blockers` looks at the rest
     let occurrences = all_ends(host, id, "occurrences").unwrap_or_default();
     let mut todo = vec![];
@@ -3585,7 +3638,7 @@ fn dissolve_by_ends(host: &dyn Host, id: &str, out: &mut Dissolved) {
             continue;
         };
         // the kernel ended the link with the template already
-        if first_end(&view, "series").as_deref() != Some(id) {
+        if single_end(&view, &occ, "series")?.as_deref() != Some(id) {
             continue;
         }
         // a reference from a frozen object holds nothing back, and cannot be ended
@@ -3599,6 +3652,7 @@ fn dissolve_by_ends(host: &dyn Host, id: &str, out: &mut Dissolved) {
         }
     }
     out.unlink(host, todo);
+    Ok(())
 }
 
 /// The occurrences that still stand in the way of the delete, as the kernel's `blockers` names
@@ -3667,7 +3721,8 @@ fn dissolve_by_blockers(host: &dyn Host, id: &str, out: &mut Dissolved) {
 /// and the kernel refuses the delete (`object.referenced`) until someone who may write it unlinks
 /// `series` there. A frozen occurrence keeps its reference, which holds nothing back.
 ///
-/// The hook never stands in the way of the delete itself: an end, an answer, an occurrence or a
+/// The hook never stands in the way of the delete itself, except for an occurrence that shows more
+/// than one `series` (`tasks.end_ambiguous`, see `single_end`): an end, an answer, an occurrence or a
 /// right it cannot read is passed over, an occurrence frozen or one the deleter may not write is
 /// left (named in `left`, as far as the deleter can read it), and at most `UNLINK_MAX` occurrences are looked at, none after
 /// `UNLINK_UNTIL_MS` (the rest counted in `more`). It sends only unlinkings the kernel's own checks
@@ -3689,7 +3744,7 @@ pub fn on_task_delete(host: &dyn Host, params: &Value) -> Result<Value, String> 
         return Ok(json!({ "changed": false }));
     };
     let mut done = Dissolved::default();
-    dissolve_by_ends(host, id, &mut done);
+    dissolve_by_ends(host, id, &mut done)?;
     if done.more == 0 {
         dissolve_by_blockers(host, id, &mut done);
     }
@@ -4550,7 +4605,8 @@ fn query_ids(host: &dyn Host, t: &str, wh: &str, max: usize) -> Result<Vec<Strin
 }
 
 /// The task tray an object lies in, as `(room, holder)`: the first of its rooms that is the
-/// `taskRoom` of a holder's tray.
+/// `taskRoom` of a holder's tray. A room the kernel shows as the `taskRoom` of more than one holder
+/// is refused (`tasks.end_ambiguous`), never read as the first holder's.
 fn tray_of(host: &dyn Host, view: &Value) -> Result<Option<(String, String)>, String> {
     let mut rooms = view_rooms(view).unwrap_or_default();
     if let Some(r) = view["room"].as_str()
@@ -4559,7 +4615,7 @@ fn tray_of(host: &dyn Host, view: &Value) -> Result<Option<(String, String)>, St
         rooms.push(r.to_string());
     }
     for room in rooms {
-        if let Some(holder) = host.ends(&room, END_TASK_ROOM_OF, 0, 1)?.into_iter().next() {
+        if let Some(holder) = single_end_of(host, &room, END_TASK_ROOM_OF)? {
             return Ok(Some((room, holder)));
         }
     }

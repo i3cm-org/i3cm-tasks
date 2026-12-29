@@ -169,7 +169,9 @@ order:
   Orders that only update such an object are not held to it;
 - a subtask is linked under a task at an object that carries a type of another module (also one
   the identity cannot see), with or without a `role`, or under a task with a role of another
-  module: `tasks.subtask_not_allowed` (`params`: `id`, `type`, `subtask`; `type` is a type of
+  module, also when it is created there at once (a `create` with `sameWholeAs`, a clone of a
+  subtask: the kernel links `parent` inside the create without a link hook, so the create hook
+  checks the parent, since 0.9.0-alpha.1): `tasks.subtask_not_allowed` (`params`: `id`, `type`, `subtask`; `type` is a type of
   another module the identity reads, else the role for a task known by its role, else `null`). The task
   belongs to that module, which detaches it once its cause is gone; subtasks would hold it.
 
@@ -896,6 +898,25 @@ tray.
 The seats are read through the kernel's host function `seat-holders` (the direct holders of the
 seat `deputy`; the module's account reads every tray).
 
+## Ends that hold at most one object
+
+The kernel checks the cardinality of a reference end at the end of an order, not at each
+operation: within one order a `link` at an end that holds at most one object adds a second link
+beside the first (it replaces nothing and runs no `unlink` hook), and the order only has to undo
+it before it ends. A hook that runs in between can therefore see two objects at such an end. The
+module never takes the first of them as "the" object: wherever it reads `parent`, `series` or
+`current` of a task, or the holder of a task tray (`taskRoomOf` of its room), to decide something,
+two or more objects refuse the order with `tasks.end_ambiguous` (409, `params`: `id`, `end`).
+Unlink the extra object before any operation that sets off one of the module's hooks. Places
+where the module only asks whether such an end is empty are not affected; links of `parent` are
+checked on the link's own other end, which the kernel names.
+
+Where this applies (since 0.9.0-alpha.1): `complete`, `advance`, `adoptSeries` and `onTaskStep`
+(the template of a series and its current occurrence), `onTaskStep` and `checkTasks` (the parent of
+a task), `onTaskDelete` (an occurrence of a deleted template that shows a second series),
+`freezeClosed` (whether a tree keeps a series going), and `onAbsence`, `checkTasks`, `syncDeputies`
+and `repairTrays` (the holder of the tray an absence lies in).
+
 ## Errors
 
 | `error_id` | Status | When |
@@ -930,4 +951,5 @@ seat `deputy`; the module's account reads every tray).
 | `tasks.not_a_template` | 422 | `adoptSeries` on a task without a rule, or on an occurrence |
 | `tasks.adopt_needs_write` | 404 | `adoptSeries` without write on the template |
 | `tasks.unknown_operation` | 404 | no operation of that name (`params`: `op`) |
+| `tasks.end_ambiguous` | 409 | a reference end that holds at most one object (`parent`, `series`, `current` of a task, `taskRoomOf` of a tray's room) shows more than one while the module reads it (`params`: `id`, `end`); see [Ends that hold at most one object](#ends-that-hold-at-most-one-object) |
 | `tasks.internal` | 400 | the kernel answered without an expected id |

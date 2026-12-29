@@ -47,6 +47,21 @@ refuses both rules (`placement.bad_target`, reason `unknown end`).
   `from`). The daily repair deletes absences that ended more than 30 days ago.
 - The daily repair (`repairTrays`) also deletes the rooms of holders that are gone together with the
   absences left in them.
+- **Hardening: ends that hold at most one object.** The kernel checks the cardinality of a
+  reference end only at the end of an order, so within an order an end such as `parent`, `series`
+  or `current` can hold a second object for a while, and a hook may run in between. The module no
+  longer reads the first of several objects at such an end as the one: it refuses the order with
+  the new error `tasks.end_ambiguous` (409, `params`: `id`, `end`). This covers the template and
+  current occurrence of a series (`complete`, `advance`, `adoptSeries`, `onTaskStep`,
+  `freezeClosed`), the parent of a task (`onTaskStep`, `checkTasks`), the series of an occurrence
+  when its template is deleted (`onTaskDelete`, which otherwise never stands in the way of the
+  delete) and the holder of a task tray (`onAbsence`, `checkTasks`, `syncDeputies`,
+  `repairTrays`). No exploitable path was found in earlier versions; see
+  [operations](docs/developer/operations.md#ends-that-hold-at-most-one-object).
+- **Fix: subtasks created under another module's task at once.** A task created as a part of a whole
+  in the create itself (`create` with `sameWholeAs`, or a clone of a subtask) is linked to its parent
+  without a link hook, so the check that a task at another module's object takes no subtasks did not
+  run. The create hook now checks the parent too (`tasks.subtask_not_allowed`).
 
 ## 0.8.0-alpha.8 (2026-12-26) — the work page has an icon
 

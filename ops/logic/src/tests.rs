@@ -666,7 +666,11 @@ impl Kernel {
         self.objects
             .borrow()
             .iter()
-            .filter(|(_, o)| o["references"]["series"] == json!([template]))
+            .filter(|(_, o)| {
+                o["references"]["series"]
+                    .as_array()
+                    .is_some_and(|a| a.iter().any(|x| x == template))
+            })
             .map(|(id, _)| id.clone())
             .collect()
     }
@@ -11788,4 +11792,139 @@ fn the_repair_deletes_expired_absences_and_the_trays_of_holders_that_are_gone() 
     assert!(!k.objects.borrow().contains_key("orphan"));
     // the trays of living holders stay
     assert!(k.objects.borrow().contains_key(&tray));
+}
+
+// ---------- ends that hold at most one object ----------
+
+#[test]
+fn an_end_of_at_most_one_with_several_objects_is_refused_not_read_as_its_first() {
+    let view = |refs: Value| json!({ "id": "t", "references": refs });
+    assert_eq!(single_end(&view(json!({})), "t", "parent").unwrap(), None);
+    assert_eq!(
+        single_end(&view(json!({ "parent": [] })), "t", "parent").unwrap(),
+        None
+    );
+    assert_eq!(
+        single_end(&view(json!({ "parent": ["p1"] })), "t", "parent").unwrap(),
+        Some("p1".to_string())
+    );
+    let e = err(
+        single_end(&view(json!({ "parent": ["p1", "p2"] })), "t", "parent").map(|_| json!(null)),
+    );
+    assert_eq!(
+        (e["error_id"].clone(), e["params"].clone()),
+        (
+            json!("tasks.end_ambiguous"),
+            json!({ "id": "t", "end": "parent" })
+        )
+    );
+    // a truncated end holds more than it shows
+    let mut v = view(json!({ "series": ["s1"] }));
+    v["referencesTruncated"] = json!(["series"]);
+    assert_eq!(
+        err_id(single_end(&v, "t", "series").map(|_| json!(null))),
+        "tasks.end_ambiguous"
+    );
+}
+
+#[test]
+fn a_series_whose_template_shows_two_current_occurrences_is_refused() {
+    let k = started();
+    k.objects.borrow_mut().get_mut("t1").unwrap()["references"]["current"] = json!(["p1", "p2"]);
+    let before = k.writes();
+    assert_eq!(
+        err_id(advance(&k.who("owner"), &json!({ "series": "t1" }))),
+        "tasks.end_ambiguous"
+    );
+    assert_eq!(k.writes(), before);
+}
+
+#[test]
+fn completing_an_occurrence_of_two_series_is_refused_before_anything_is_written() {
+    let mut o = task_view("o1", json!({ "status": "open" }));
+    o["references"] = json!({ "series": ["t1", "t9"] });
+    let k = Kernel::with(vec![o]);
+    assert_eq!(
+        err_id(complete(&k.who("owner"), &json!({ "id": "o1" }))),
+        "tasks.end_ambiguous"
+    );
+    assert_eq!(k.writes(), 0);
+}
+
+#[test]
+fn deleting_a_template_refuses_an_occurrence_that_shows_a_second_series() {
+    let k = series_to_delete();
+    k.objects.borrow_mut().get_mut("o1").unwrap()["references"]["series"] = json!(["s", "x"]);
+    let e = err(k.hook(
+        "worker",
+        "onTaskDelete",
+        &json!({ "phase": "after", "on": "delete", "type": TASK, "id": "s", "op": { "op": "delete", "id": "s" } }),
+    ));
+    assert_eq!(
+        (e["error_id"].clone(), e["params"]["id"].clone()),
+        (json!("tasks.end_ambiguous"), json!("o1"))
+    );
+}
+
+#[test]
+fn an_absence_in_a_room_that_is_the_tray_of_two_holders_seats_nobody() {
+    let k = absent_world();
+    let (tray, _) = k.trays_of("h");
+    // a second holder at the room's end `taskRoomOf`, as an order could show it for a while
+    k.objects.borrow_mut().get_mut("m").unwrap()["references"]["taskRoom"] = json!([tray]);
+    put_absence(&k, "a1", &tray, "2026-11-27", "2026-12-03", Some("e"));
+    let params = json!({ "phase": "after", "on": "create", "type": ABSENCE, "id": "a1" });
+    assert_eq!(
+        err_id(k.hook("h", "onAbsence", &params)),
+        "tasks.end_ambiguous"
+    );
+    assert!(k.seated(&tray, SEAT_DEPUTY).is_empty());
+    assert_eq!(
+        err_id(check_absence_entry(&k, "a1", "h")),
+        "tasks.end_ambiguous"
+    );
+}
+
+#[test]
+fn a_task_created_as_a_part_of_another_modules_task_is_refused_without_a_link_hook() {
+    let mut k = Kernel::with(vec![
+        json!({ "id": "m", "room": "r1", "_version": 1, "references": {},
+            "parts": [{ "type": "mail:Mail", "attributes": {} }] }),
+        carrier("mail-carrier", "mail"),
+        other("p1"),
+    ]);
+    k.partial_writers = ["mail-carrier"].into();
+    k.creators = ["mail-carrier", "p1"].into();
+    k.order_as(
+        "mail-carrier",
+        &json!([
+            { "op": "attach", "id": "m", "type": TASK, "values": { "subject": "Send again?", "status": "open" } },
+            { "op": "link", "reference": "tasks:Task.assignees", "from": "m", "to": "p1" }
+        ]),
+    )
+    .unwrap();
+    // a create that makes the task a part of the mail's task at once (as `sameWholeAs` or a clone
+    // of a subtask does): the kernel links `parent` inside the create and runs no link hook
+    let mut s = task_view(
+        "s",
+        json!({ "subject": "Ask the provider", "status": "open" }),
+    );
+    s["references"] = json!({ "parent": ["m"] });
+    k.objects.borrow_mut().insert("s".into(), s);
+    let params = json!({ "phase": "after", "on": "create", "type": TASK, "id": "s",
+        "op": { "op": "create", "types": { TASK: { "subject": "Ask the provider", "status": "open" } } } });
+    assert_eq!(
+        err_id(k.hook("p1", "onTaskStep", &params)),
+        "tasks.subtask_not_allowed"
+    );
+    // under a task of its own module the same create passes
+    let mut t = task_view("t", json!({ "subject": "Plain", "status": "open" }));
+    t["references"] = json!({ "subtasks": ["s2"] });
+    let mut s2 = task_view("s2", json!({ "subject": "Step", "status": "open" }));
+    s2["references"] = json!({ "parent": ["t"] });
+    k.objects.borrow_mut().insert("t".into(), t);
+    k.objects.borrow_mut().insert("s2".into(), s2);
+    let params = json!({ "phase": "after", "on": "create", "type": TASK, "id": "s2",
+        "op": { "op": "create", "types": { TASK: { "subject": "Step", "status": "open" } } } });
+    k.hook("p1", "onTaskStep", &params).unwrap();
 }
