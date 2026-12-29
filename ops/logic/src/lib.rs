@@ -1420,7 +1420,7 @@ fn part_not_deletable(part: &str, parent: &str) -> String {
 /// a clone come with that `create` (`op.op` is `"create"`), and an explicit link that names the
 /// part by the local name of an object created earlier in the same order names it by something
 /// other than its id. A part created in the order and linked by its id is checked like an existing
-/// one.
+/// one. Where the kernel names the new side of the link (`new`), that decides.
 fn check_link_before(host: &dyn Host, params: &Value, id: &str) -> Result<(), String> {
     let op = &params["op"];
     if op["op"] != "link" {
@@ -1429,11 +1429,15 @@ fn check_link_before(host: &dyn Host, params: &Value, id: &str) -> Result<(), St
     let Some(other) = params["other"].as_str() else {
         return Ok(());
     };
-    let (part_id, whole) = match params["end"].as_str() {
-        Some("parent") => (id, other),
-        Some("subtasks") => (other, id),
+    let (part_id, whole, part_side) = match params["end"].as_str() {
+        Some("parent") => (id, other, "id"),
+        Some("subtasks") => (other, id, "other"),
         _ => return Ok(()),
     };
+    // the kernel names the side of a link that comes with a new object (`new`: "id" or "other")
+    if params["new"].as_str() == Some(part_side) {
+        return Ok(());
+    }
     if op["from"] != part_id && op["to"] != part_id {
         return Ok(());
     }

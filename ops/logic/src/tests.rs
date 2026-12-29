@@ -10405,6 +10405,20 @@ fn a_new_task_may_be_hung_under_a_parent_the_identity_may_delete() {
         "other": "p", "reference": "tasks:Task.parent",
         "op": { "op": "create", "room": "r1", "sameWholeAs": "y", "types": { TASK: open } } });
     assert!(step(&k, "worker", &create).is_ok());
+    // where the kernel names the new side (`new`), that decides, whatever the op says
+    let mut new_part = linking("x", "parent", "p", "x", "p");
+    new_part["new"] = json!("id");
+    assert!(step(&k, "worker", &new_part).is_ok());
+    let mut new_part = linking("p", "subtasks", "x", "x", "p");
+    new_part["new"] = json!("other");
+    assert!(step(&k, "worker", &new_part).is_ok());
+    // the new side is the whole: the existing part is checked
+    let mut new_whole = linking("x", "parent", "p", "x", "p");
+    new_whole["new"] = json!("other");
+    assert_eq!(
+        err_id(step(&k, "worker", &new_whole)),
+        "tasks.part_not_deletable"
+    );
     // the check runs before the link only: after it the task lies in the parent's room
     assert!(step(&k, "worker", &linked("x", "parent", "p")).is_ok());
 }
