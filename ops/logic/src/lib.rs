@@ -4499,10 +4499,12 @@ pub fn repair_trays(host: &dyn Host) -> Result<Value, String> {
 ///   tray names and that show nothing inside but absences (at most `ABSENCES_IN_ROOM`, deleted
 ///   with the room: the absences of a holder that no longer exists) and what the kernel ends with
 ///   the room (its seat groups, their memberships and assignments, `ends_with_room`), each room
-///   with its absences in a transaction of its own (at most `ORPHAN_ROOMS_MAX`, `ROOM_PAIR_COST`
-///   per pair). A room shown with anything else, or whose transaction the kernel refuses (content
-///   the carrier cannot read, an assignment it may not end), is named in `notEmpty`. That `ends`
-///   shows the tray of a holder the carrier cannot read is assumed; it is for the server test.
+///   with its absences in an order of its own after the kernel's trial delete (`blockers`) found
+///   nothing in the way (at most `ORPHAN_ROOMS_MAX`, `ROOM_PAIR_COST` per pair); a room cannot be
+///   deleted in an explicit transaction. A room shown with anything else, or whose trial delete
+///   the kernel refuses (content the carrier cannot read, a group or assignment it may not end) or
+///   finds blocked, is named in `notEmpty`. That `ends` shows the tray of a holder the carrier
+///   cannot read is assumed; it is for the server test.
 /// - Deletes the absences that ended more than 30 days ago (`delete_expired`), reconciling the
 ///   deputies of their tray first.
 ///
@@ -4622,17 +4624,25 @@ pub fn repair_trays_with(host: &dyn Host, policy: &Repair) -> Result<Value, Stri
                 not_empty.push(json!(r));
                 continue;
             }
-            // the absences and the room go in a transaction of their own, so a refusal (content
-            // the carrier cannot read, an assignment it may not end) leaves the room for later
-            let mut ops: Vec<Value> = absences
-                .iter()
-                .map(|a| json!({ "op": "delete", "id": a }))
-                .collect();
-            ops.push(json!({ "op": "delete", "id": r }));
-            if let Err(TxFailure::Begin(_) | TxFailure::Write(_)) = write_alone(host, ops) {
+            // deleting a room ends assignments, which no explicit transaction can hold
+            // (`tx.unsupported`), so the kernel's trial delete (`blockers`) asks first; a refusal
+            // (content the carrier cannot read, a group or assignment it may not end) or anything
+            // in the way leaves the room for later, and only then the open order deletes it
+            let mut ids = absences.clone();
+            ids.push(r.clone());
+            let free = host.blockers(&ids).is_ok_and(|b| {
+                b["blockers"].as_array().is_none_or(|a| a.is_empty())
+                    && b["more_hidden"] != json!(true)
+            });
+            if !free {
                 not_empty.push(json!(r));
                 continue;
             }
+            let ops: Vec<Value> = ids
+                .iter()
+                .map(|a| json!({ "op": "delete", "id": a }))
+                .collect();
+            host.order(&Value::Array(ops))?;
             rooms += 1;
             spent += ROOM_PAIR_COST / 2;
         }

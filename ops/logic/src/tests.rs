@@ -1810,6 +1810,16 @@ impl<'a> As<'a> {
             k.txs.borrow_mut().get_mut(tx).unwrap().state = "aborted";
             return Err(upgrade_pending());
         }
+        // deleting a room ends assignments, which no transaction holds yet
+        if ops
+            .as_array()
+            .into_iter()
+            .flatten()
+            .any(|op| op["op"] == "delete" && op["id"].as_str().is_some_and(|id| k.is_room(id)))
+        {
+            k.txs.borrow_mut().get_mut(tx).unwrap().state = "aborted";
+            return Err(kernel_error("tx.unsupported"));
+        }
         let before = t.objects.clone();
         let (out, after) = k.in_tx(tx, &t, || self.order_once(ops));
         let mut txs = k.txs.borrow_mut();
@@ -3448,6 +3458,25 @@ impl Host for As<'_> {
             let deleted = k.deleted_in_order.borrow().contains(id);
             if !deleted && !k.can(self.who, "read", id, None) {
                 return Err(not_found());
+            }
+            // a room on trial: refused while it holds anything that does not end with it and is
+            // not deleted with it
+            if k.is_room(id) {
+                let objects = k.objects.borrow();
+                let held = k.placements.borrow().iter().any(|(o, pl)| {
+                    !set.contains(o)
+                        && pl.iter().any(|(r, _)| r == id)
+                        && objects.get(o).is_some_and(|o| {
+                            part(o, ASSIGNMENT).is_none()
+                                && !part(o, GROUP).is_some_and(|g| g.contains_key("seat"))
+                        })
+                });
+                if held {
+                    return Err(
+                        json!({ "error_id": "room.not_empty", "status": 409, "params": {} })
+                            .to_string(),
+                    );
+                }
             }
         }
         let objects = k.objects.borrow();
