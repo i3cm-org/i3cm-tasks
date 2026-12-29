@@ -1,6 +1,6 @@
 # 0012 — An interim version loads on the kernel 0.12 before placement rules exist
 
-- Status: accepted
+- Status: superseded by [0016](0016-trays-as-room-kinds-with-seats.md)
 - Date: 2026-12-07
 
 ## Context

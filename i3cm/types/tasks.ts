@@ -148,9 +148,12 @@ export class Escalation {
 }
 
 /**
- * The trays of a rights holder (an account or a group): two rooms the module keeps for it.
- * Tasks assigned to the holder are placed in `taskRoom`, tasks that would be escalated to it in
- * `watchRoom`. Written only by the module's account; never taken over by a clone.
+ * The trays of a rights holder (an account or a group): two rooms of the module's room kinds below
+ * `tasks-trays`. The kernel's placement rules put tasks assigned to the holder into `taskRoom` (kind
+ * `tasks:tray`, a room and a folder at once) and tasks that may be escalated to it into
+ * `watchRoom` (kind `tasks:watch`). The holder sits on the seat `holder` of both rooms. Written
+ * only by the module's account, always with both rooms in the same order; never taken over by a
+ * clone.
  */
 @ns("tasks") @requires(Carrier) @noClone
 export class Tray {
@@ -158,4 +161,23 @@ export class Tray {
   @indexed traySince!: DateTime;
   taskRoom!: Ref<Room, "taskRoomOf", "0..1">;
   watchRoom!: Ref<Room, "watchRoomOf", "0..1">;
+}
+
+/**
+ * An absence of the holder of a tray: whole days from `from` to `until` (both included), in the
+ * tenant's time zone. It lies in the task tray of a person account (the module refuses it anywhere
+ * else) and belongs to that person; it names no person of its own. While it runs, the account in
+ * `deputy` sits on the seat `deputy` of that tray and reads the tasks in it; the module seats and
+ * unseats it, hourly and right after an absence is written. `deputy` is the ID of an account as
+ * text, not a reference: an absence never holds an account back from being deleted. Never frozen;
+ * the module deletes an absence 30 days after `until`.
+ */
+@ns("tasks") @noFreeze @noClone
+export class Absence {
+  /** The first day of the absence. */
+  @indexed from!: LocalDate;
+  /** The last day of the absence, included. */
+  @indexed until!: LocalDate;
+  /** The ID of the account that stands in while the absence runs. */
+  deputy?: string;
 }

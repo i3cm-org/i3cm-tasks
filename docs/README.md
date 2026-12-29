@@ -29,14 +29,13 @@ The kernel's documentation explains the concepts these pages build on:
 
 ## State
 
-These pages describe module version 0.8.0-alpha.8, a pre-release for kernel 0.13.0-beta.2 or
-later (features `clone`, `blockers` and `weak-references`; see the [CHANGELOG](../CHANGELOG.md)). Since 0.7.0 other
+These pages describe module version 0.9.0-alpha.1, a pre-release for kernel
+0.13.0-beta.5 or later (features `clone`, `blockers`, `weak-references`, `room-kinds`, `seats` and
+`folders`; see the [CHANGELOG](../CHANGELOG.md)). Since 0.7.0 other
 modules attach tasks to their objects ([Tasks from other modules](developer/types.md#tasks-from-other-modules)),
 with the status `cancelled` and tasks due on a day (`dueDate`); 0.8.0 adds frozen tasks, the
-marker `tasks:Open`, escalation records and cloning. As since 0.6.0, the module does not yet place
-tasks in rooms per assignee: assigning a task gives no access in this version
-([tenant-admin](tenant-admin/README.md#interim-version-060),
-[decision 0012](decisions/0012-interim-version-without-placement-rules.md)). The rest of the
-adaptation (rooms and placements instead of conditional rights) is in progress: its module code
-and the type `tasks:Tray` are in the repository, but the module declaration does not use them yet;
-[architecture.md](architecture.md#planned-in-progress-the-next-version-for-kernel-012) summarises it.
+marker `tasks:Open`, escalation records and cloning. 0.9.0 brings the trays: the kernel places
+tasks in rooms per assignee and escalation target, so assigning a task gives access again, and
+absences seat a deputy ([tenant-admin](tenant-admin/README.md#trays-and-absences),
+[decision 0016](decisions/0016-trays-as-room-kinds-with-seats.md));
+[architecture.md](architecture.md#trays-since-090-alpha1) summarises it.

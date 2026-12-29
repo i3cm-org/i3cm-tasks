@@ -1,10 +1,12 @@
 # 0010 — Assignee access through rooms per account or group instead of conditions (planned)
 
-- Status: accepted (planned; implementation in progress)
+- Status: accepted; items 3 and 6 refined by [0016](0016-trays-as-room-kinds-with-seats.md)
 - Date: 2026-12-06
 
-Planned for the version of the module for the kernel 0.12; not part of the current releases. The
-design is decided; the questions that were open in the first proposal and how they were decided are
+Built in 0.9.0-alpha.1 on the kernel's room kinds and seats
+([0016](0016-trays-as-room-kinds-with-seats.md)): the module no longer assigns `tasks:assignee` and
+`tasks:escalation` itself (item 3) but seats the holder in its rooms, and the migration also sets up
+the trays of every person account (item 6). The design is decided; the questions that were open in the first proposal and how they were decided are
 listed under [Decided questions](#decided-questions).
 
 ## Context

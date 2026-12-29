@@ -35,6 +35,18 @@ fn parse(text: Result<String, String>) -> Result<Value, String> {
     serde_json::from_str(&text?).map_err(|e| e.to_string())
 }
 
+/// The ids of the direct holders of seat `seat` in an answer of the kernel's `seat-holders`.
+fn holder_ids(answer: &Value, seat: &str) -> Vec<String> {
+    answer["seats"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|s| s["name"] == seat)
+        .flat_map(|s| s["holders"].as_array().into_iter().flatten())
+        .filter_map(|h| h["id"].as_str().map(String::from))
+        .collect()
+}
+
 impl Host for Kernel<'_> {
     fn get(&self, id: &str) -> Result<Value, String> {
         parse(self.conn().get(id))
@@ -117,6 +129,13 @@ impl Host for Kernel<'_> {
         parse(self.conn().blockers(ids))
     }
 
+    /// The kernel's `seat-holders(room, seat)` answers `{"seats": [{"name", "holders": [{"id",
+    /// "type"}]}]}`; asked for one seat, the list holds that seat alone.
+    fn seat_holders(&self, room: &str, seat: &str) -> Result<Vec<String>, String> {
+        let v = parse(self.conn().seat_holders(room, Some(seat)))?;
+        Ok(holder_ids(&v, seat))
+    }
+
     fn elapsed_ms(&self) -> u64 {
         STARTED
             .with(|s| s.get())
@@ -145,6 +164,12 @@ impl Guest for Tasks {
             "unlinkRoleSeries" => tasks_logic::unlink_role_series(&host, &params),
             "markOpenTasks" => tasks_logic::mark_open_tasks(&host, &params),
             "migrateEscalations" => tasks_logic::migrate_escalations_hook(&host, &params),
+            "ensureTray" => tasks_logic::ensure_tray_hook(&host, &params),
+            "trayForAccount" => tasks_logic::tray_for_account(&host, &params),
+            "setUpTrays" => tasks_logic::set_up_trays(&host, &params),
+            "repairTrays" => tasks_logic::repair_trays(&host),
+            "onAbsence" => tasks_logic::on_absence(&host, &params),
+            "syncDeputies" => tasks_logic::sync_deputies(&host),
             other => Err(tasks_logic::error_with(
                 "tasks.unknown_operation",
                 404,
@@ -159,3 +184,22 @@ impl Guest for Tasks {
 }
 
 export!(Tasks);
+
+#[cfg(test)]
+mod tests {
+    use super::holder_ids;
+    use serde_json::json;
+
+    #[test]
+    fn holder_ids_reads_the_holders_of_the_asked_seat() {
+        let answer = json!({ "seats": [
+            { "name": "deputy", "holders": [{ "id": "a1", "type": "account" }, { "id": "g1", "type": "group" }] },
+            { "name": "holder", "holders": [{ "id": "a0", "type": "account" }] },
+        ] });
+        assert_eq!(holder_ids(&answer, "deputy"), vec!["a1", "g1"]);
+        assert_eq!(holder_ids(&answer, "holder"), vec!["a0"]);
+        assert!(holder_ids(&answer, "other").is_empty());
+        assert!(holder_ids(&json!({ "seats": [] }), "deputy").is_empty());
+        assert!(holder_ids(&json!({}), "deputy").is_empty());
+    }
+}

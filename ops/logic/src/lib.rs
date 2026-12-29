@@ -39,8 +39,8 @@ pub const GENERATOR_RULE: &str = "FREQ=HOURLY";
 /// Cost budget of one order the tray migration and `repairTrays` write: about the number of
 /// objects one order may write and place within the kernel's deadline of 10 s.
 pub const CHUNK_COST: usize = 400;
-/// Above this cost a holder gets no tray from `repairTrays` (`oversized`), and the tray migration
-/// fails before writing; between `CHUNK_COST` and this, one is written alone. Derived from the
+/// Above this cost a holder gets no tray from `repairTrays` or the tray migration (`oversized`);
+/// between `CHUNK_COST` and this, one is written alone. Derived from the
 /// budget until the server has measured how much one order can write; raise it only after that
 /// measurement.
 pub const OVERSIZED: usize = CHUNK_COST * 7 / 5;
@@ -115,6 +115,10 @@ pub trait Host {
     /// see). An id the order deleted already needs no read right. Read-only: the order goes on
     /// unchanged.
     fn blockers(&self, ids: &[String]) -> Result<Value, String>;
+    /// The ids of the direct holders (accounts and groups) of seat `seat` of `room` (the kernel's
+    /// `seat-holders(room, seat)`): named whether or not the handle's identity reads them; a room
+    /// it cannot read is `object.not_found`, a seat the room's kind lacks `seat.unknown`.
+    fn seat_holders(&self, room: &str, seat: &str) -> Result<Vec<String>, String>;
 }
 
 /// A module error as the kernel expects it: `error_id`, `description`, `hint`, `params` and an
@@ -207,12 +211,49 @@ fn is_frozen(view: &Value) -> bool {
     view["frozen"] == json!(true)
 }
 
-fn first_end(view: &Value, end: &str) -> Option<String> {
-    view["references"][end]
-        .as_array()?
-        .first()?
-        .as_str()
-        .map(String::from)
+/// The one object at a reference end that holds at most one (`parent`, `series`, `current`, …),
+/// as the view of `id` lists it: `None` when the end is empty. An end that lists more than one is
+/// refused with `tasks.end_ambiguous`, never read as its first entry: the kernel checks the
+/// cardinality of an end only at the end of an order, so within an order (in a hook) such an end
+/// may hold a second object for a while, and a decision taken on one of them could be applied to
+/// the other.
+fn single_end(view: &Value, id: &str, end: &str) -> Result<Option<String>, String> {
+    let targets: Vec<&str> = view["references"][end]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_str)
+        .collect();
+    let truncated = view["referencesTruncated"]
+        .as_array()
+        .is_some_and(|a| a.iter().any(|e| e == end));
+    match targets.as_slice() {
+        _ if truncated => Err(end_ambiguous(id, end)),
+        [] => Ok(None),
+        [one] => Ok(Some(one.to_string())),
+        _ => Err(end_ambiguous(id, end)),
+    }
+}
+
+/// `single_end` for an end read through `ends` (no view at hand): `None` when empty,
+/// `tasks.end_ambiguous` when the kernel lists more than one object.
+fn single_end_of(host: &dyn Host, id: &str, end: &str) -> Result<Option<String>, String> {
+    let mut targets = host.ends(id, end, 0, 2)?;
+    if targets.len() > 1 {
+        return Err(end_ambiguous(id, end));
+    }
+    Ok(targets.pop())
+}
+
+/// A reference end that holds at most one object holds several (see `single_end`).
+fn end_ambiguous(id: &str, end: &str) -> String {
+    error_with(
+        "tasks.end_ambiguous",
+        409,
+        "a reference end that holds at most one object holds several",
+        "Unlink the extra objects at this end before anything else in the order; it takes at most one.",
+        json!({ "id": id, "end": end }),
+    )
 }
 
 fn task_of<'a>(view: &'a Value, id: &str) -> Result<&'a Map<String, Value>, String> {
@@ -239,7 +280,11 @@ fn rule_error(e: RuleError) -> String {
 
 /// The template's rule, if it is a template: a task with a rule and no `series` of its own.
 fn template_rule(view: &Value) -> Option<&str> {
-    if first_end(view, "series").is_some() {
+    // presence only: which template it is, `template_of` reads (and refuses when ambiguous)
+    if view["references"]["series"]
+        .as_array()
+        .is_some_and(|a| !a.is_empty())
+    {
         return None;
     }
     part(view, TASK).and_then(|t| text(t, "recurrence"))
@@ -320,7 +365,7 @@ fn load_series(host: &dyn Host, template: &str) -> Result<Option<Series>, String
         return Ok(None);
     };
     let rule = Rule::parse(rule).map_err(rule_error)?;
-    let current = first_end(&tview, "current").unwrap_or_else(|| template.to_string());
+    let current = single_end(&tview, template, "current")?.unwrap_or_else(|| template.to_string());
     let cview = if current == template {
         tview.clone()
     } else {
@@ -336,8 +381,9 @@ fn load_series(host: &dyn Host, template: &str) -> Result<Option<Series>, String
 }
 
 /// The template of the series a task belongs to: its `series`, or itself if it is a template.
-fn template_of(view: &Value, id: &str) -> Option<String> {
-    first_end(view, "series").or_else(|| template_rule(view).map(|_| id.to_string()))
+/// `tasks.end_ambiguous` when the task shows more than one `series`.
+fn template_of(view: &Value, id: &str) -> Result<Option<String>, String> {
+    Ok(single_end(view, id, "series")?.or_else(|| template_rule(view).map(|_| id.to_string())))
 }
 
 fn needs_next(view: &Value) -> bool {
@@ -577,9 +623,9 @@ fn next_room(host: &dyn Host, view: &Value, id: &str) -> Result<String, String> 
 pub enum TrayOutcome {
     /// The holder already has its tray; nothing was written.
     Exists,
-    /// The holder gets no tray: `eligible` refuses it.
+    /// The holder gets no tray: `eligible` refuses it (a delegated account).
     None,
-    /// The tray was created with its two rooms and assignments.
+    /// The tray was created with its two rooms, and the holder seated.
     Created,
 }
 
@@ -593,39 +639,56 @@ impl TrayOutcome {
     }
 }
 
-/// Whether a holder of rights (its view as the carrier reads it) gets a tray, and so access to the
-/// tasks assigned to it or escalated to it. The one place to narrow that down; every holder for now.
-pub fn eligible(_holder: &Value) -> bool {
-    true
+/// Whether an account is a delegated one: an agent a person invited (`base:Delegation`, seen from
+/// the agent's side at the end `delegation`). Such an account sits on no seat (the kernel refuses it
+/// with `seat.holder_invalid`); that the module's account sees the end is assumed.
+pub fn is_delegated(view: &Value) -> bool {
+    view["references"]["delegation"]
+        .as_array()
+        .is_some_and(|a| !a.is_empty())
 }
 
-/// The order that gives `holder` its tray: two rooms `tasks` and `watch` in the module's room
-/// `tasks-trays`, the tray attached to the holder (with `traySince` set to `now`) and both room ends
-/// linked, and per room an assignment (`profileRooms: false`) of `tasks:assignee` at the task room
-/// and `tasks:escalation` at the watch room to the holder. The only place that knows the form of
-/// these operations.
+/// Whether a holder of rights (its view as the carrier reads it) gets a tray, and so access to the
+/// tasks assigned to it or escalated to it: every account and group except a delegated account.
+pub fn eligible(holder: &Value) -> bool {
+    !is_delegated(holder)
+}
+
+/// The room kind of the task tray: a room and a folder at once, seats `holder` and `deputy`.
+pub const TRAY_KIND: &str = "tasks:tray";
+/// The room kind of the watch room: seat `holder`.
+pub const WATCH_KIND: &str = "tasks:watch";
+/// The kernel's type of folders; a room of a kind with a folder carries it from its creation.
+pub const FOLDER: &str = "base:Folder";
+/// The seat of the holder of a tray, in both rooms.
+pub const SEAT_HOLDER: &str = "holder";
+/// The seat of the deputies of a task tray.
+pub const SEAT_DEPUTY: &str = "deputy";
+
+/// The order that gives `holder` its trays: a room of the kind `tasks:tray` (with `base:Folder`)
+/// and one of the kind `tasks:watch` in the module's room `tasks-trays`, `tasks:Tray` attached to
+/// the holder (with `traySince` set to `now`), both room ends linked in the same order (a tray
+/// without its rooms would fail the kernel's placement rules with `placement.no_target`), and the
+/// holder seated on `holder` of both rooms. The placements follow from the kernel's rules; the
+/// module places nothing itself. The only place that knows the form of these operations.
 ///
-/// The form is an assumption not yet checked against the kernel: assignments as `base:Assignment`
-/// objects with `profileRooms` and the ends `profile` and `holder`, the profile named by its name,
-/// and a room created in the same order named by its local name. Adjust it here once the kernel's
-/// form is known.
+/// The local names of the two rooms carry the holder's id: the kernel keeps local names for all
+/// orders of one frame, so trays for several holders written one order after another in the same
+/// frame (the migration, `repairTrays`) need names of their own (else `order.duplicate_ref`).
 pub fn tray_ops(holder: &str, now: DateTime<Utc>) -> Value {
-    let mut ops = vec![
-        json!({ "op": "create", "ref": "taskRoom", "room": TRAYS_ROOM, "types": { ROOM: { "name": "tasks" } } }),
-        json!({ "op": "create", "ref": "watchRoom", "room": TRAYS_ROOM, "types": { ROOM: { "name": "watch" } } }),
-        json!({ "op": "attach", "id": holder, "type": TRAY, "values": { TRAY_SINCE: stamp(now) } }),
-        json!({ "op": "link", "reference": "tasks:Tray.taskRoom", "from": holder, "to": "taskRoom" }),
-        json!({ "op": "link", "reference": "tasks:Tray.watchRoom", "from": holder, "to": "watchRoom" }),
-    ];
-    for (local, room, profile) in [
-        ("assignTasks", "taskRoom", "tasks:assignee"),
-        ("assignWatch", "watchRoom", "tasks:escalation"),
-    ] {
-        ops.push(json!({ "op": "create", "ref": local, "room": room, "types": { "base:Assignment": { "profileRooms": false } } }));
-        ops.push(json!({ "op": "link", "reference": "base:Assignment.profile", "from": local, "to": profile }));
-        ops.push(json!({ "op": "link", "reference": "base:Assignment.holder", "from": local, "to": holder }));
-    }
-    Value::Array(ops)
+    let task_room = format!("taskRoom-{holder}");
+    let watch_room = format!("watchRoom-{holder}");
+    json!([
+        { "op": "create", "ref": task_room, "room": TRAYS_ROOM,
+          "types": { ROOM: { "name": "tasks", "kind": TRAY_KIND }, FOLDER: {} } },
+        { "op": "create", "ref": watch_room, "room": TRAYS_ROOM,
+          "types": { ROOM: { "name": "watch", "kind": WATCH_KIND } } },
+        { "op": "attach", "id": holder, "type": TRAY, "values": { TRAY_SINCE: stamp(now) } },
+        { "op": "link", "reference": "tasks:Tray.taskRoom", "from": holder, "to": task_room },
+        { "op": "link", "reference": "tasks:Tray.watchRoom", "from": holder, "to": watch_room },
+        { "op": "seat", "room": task_room, "seat": SEAT_HOLDER, "holder": holder },
+        { "op": "seat", "room": watch_room, "seat": SEAT_HOLDER, "holder": holder },
+    ])
 }
 
 /// A kernel error met while giving `holder` its tray, as the assigning user gets it: only the
@@ -636,7 +699,7 @@ fn tray_failed(e: &str, holder: &str) -> String {
         "tasks.tray_failed",
         409,
         "the holder's tray could not be set up",
-        "Report this to the operator; the assignment was not made.",
+        "Report this to the operator; the order was not carried out.",
         json!({ "holder": holder, "error": kernel["error_id"] }),
     )
 }
@@ -663,7 +726,15 @@ impl TrayFailure {
 /// now visible); that failed order still aborts the open order in the kernel. Kernel errors are
 /// returned unchanged.
 fn try_tray_seen(carrier: &dyn Host, holder: &str) -> Result<(TrayOutcome, bool), TrayFailure> {
-    let view = carrier.get(holder).map_err(TrayFailure::Before)?;
+    // the kernel keeps an invited agent's account where the module's account does not read it;
+    // the agent links itself, and gets no tray, as `eligible` refuses one it can read
+    let view = match carrier.get(holder) {
+        Ok(v) => v,
+        Err(e) if error_id(&e).as_deref() == Some("object.not_found") => {
+            return Ok((TrayOutcome::None, false));
+        }
+        Err(e) => return Err(TrayFailure::Before(e)),
+    };
     if part(&view, TRAY).is_some() {
         return Ok((TrayOutcome::Exists, false));
     }
@@ -742,6 +813,30 @@ pub fn ensure_tray_hook(host: &dyn Host, params: &Value) -> Result<Value, String
     Ok(json!({ "tray": outcome.as_str() }))
 }
 
+/// Hook `trayForAccount` (after `create` of `base:PersonAccount`, also when the account is attached
+/// to an existing person): gives the person's account its trays, acting as the module's carrier, so
+/// that every person has a tray for its absences before its first task. Answers `{tray: "exists" |
+/// "none" | "created"}`; an error refuses creating the account.
+pub fn tray_for_account(host: &dyn Host, params: &Value) -> Result<Value, String> {
+    let account = params["id"].as_str().ok_or_else(|| {
+        error(
+            "tasks.bad_params",
+            "the hook got no account",
+            "trayForAccount runs as a hook on creating a person account.",
+            json!({}),
+        )
+    })?;
+    let carrier = host.as_carrier("system")?;
+    let outcome = ensure_tray(&*carrier, account).map_err(|e| {
+        if e.contains("\"tasks.tray_conflict\"") || e.contains("\"tasks.not_a_holder\"") {
+            e
+        } else {
+            tray_failed(&e, account)
+        }
+    })?;
+    Ok(json!({ "tray": outcome.as_str() }))
+}
+
 /// May the identity create the next occurrence of the series at once? A deadline facet is created
 /// together with the task, and the kernel has no question for that (a type with a host is only
 /// asked for at an existing host), so an occurrence with a deadline is left to the generator: a
@@ -754,7 +849,7 @@ fn may_create_next(host: &dyn Host, s: &Series) -> bool {
 /// generator gets the next occurrence at once if they may create it, since they see what the
 /// generator would see; for everyone else the generator follows (`pending`).
 fn after_done(host: &dyn Host, view: &Value, id: &str) -> Result<Value, String> {
-    let Some(template) = template_of(view, id) else {
+    let Some(template) = template_of(view, id)? else {
         return Ok(json!({ "next": null }));
     };
     let Some(s) = load_series(host, &template)? else {
@@ -836,7 +931,7 @@ fn unchanged(id: &str) -> Value {
 
 /// Object hook `onTaskStep` (phase `after`; `create`, which attaching `tasks:Task` runs too,
 /// `update`, `attach` and `detach` of any type of a task's object, and `link` at `parent` and
-/// `subtasks`). It makes the checks that depend on the step, what was written and by whom, and
+/// `subtasks`; phase `before` on `update`, `detach` and those links, only reading). It makes the checks that depend on the step, what was written and by whom, and
 /// writes the step's consequences:
 ///
 /// - checks: who attaches or detaches `tasks:Task` at another module's object
@@ -868,6 +963,7 @@ pub fn on_task_step(host: &dyn Host, params: &Value) -> Result<Value, String> {
                 check_waiting_for_before(host, params, id)?;
             }
             Some("detach") if params["typeName"] == TASK => check_detach_before(host, id)?,
+            Some("link") => check_link_before(host, params, id)?,
             _ => {}
         }
         return Ok(unchanged(id));
@@ -930,6 +1026,15 @@ pub fn on_task_step(host: &dyn Host, params: &Value) -> Result<Value, String> {
     }
     if role.is_none() && matches!(kind, "create" | "attach") {
         check_not_under_parent(host, &view, id)?;
+    }
+    // a task created as a part of a whole at once (`sameWholeAs`, a clone of a subtask) is linked
+    // to its parent inside the create, which runs no link hook: the parent is checked here as
+    // `check_link` checks it; a parent the identity cannot read is left to the kernel
+    if kind == "create"
+        && let Some(parent) = single_end(&view, id, "parent")?
+        && let Ok(pview) = host.get(&parent)
+    {
+        check_takes_subtasks(host, &pview, &parent, id)?;
     }
     if kind == "attach" {
         reset_on_attach(host, id, &params["op"])?;
@@ -1305,11 +1410,107 @@ fn check_link(host: &dyn Host, params: &Value, id: &str) -> Result<(), String> {
     Ok(())
 }
 
+/// `tasks.part_not_deletable` (422): an existing task would be hung under a whole the identity may
+/// delete while it may not delete the task itself.
+fn part_not_deletable(part: &str, parent: &str) -> String {
+    error_with(
+        "tasks.part_not_deletable",
+        422,
+        "the task would be deleted with a parent you may delete, but you may not delete the task itself",
+        "Hang it under a parent you may not delete either, or ask someone who may delete the task to move it.",
+        json!({ "id": part, "parent": parent }),
+    )
+}
+
+/// Phase `before` of a link at `parent` (the hook runs for the subtask, `other` is the parent) or
+/// `subtasks` (for the parent, `other` is the subtask), on the state before the link. A part is
+/// deleted with its whole, and the kernel runs no `delete` hook of its own for it; it lies in the
+/// whole's rooms, where the whole's rights reach it. So hanging an existing task under a parent
+/// must not give the identity a delete it lacks: when the identity may delete the parent but not
+/// the task, the link is refused (`tasks.part_not_deletable`). Moving a subtask between parents the
+/// identity may not delete either stays open to whoever may write it.
+///
+/// A new part is not checked: the links the kernel makes for a `create` with `sameWholeAs` and for
+/// a clone come with that `create` (`op.op` is `"create"`), and an explicit link that names the
+/// part by the local name of an object created earlier in the same order names it by something
+/// other than its id. A part created in the order and linked by its id is checked like an existing
+/// one. Where the kernel names the new side of the link (`new`), that decides.
+///
+/// `may` asks for the identity of the frame whose write fired the hook: the person whose order
+/// links, or a carrier its module impersonates (`may-caller` answers `false` in a hook). The
+/// state is the open order's before the link, earlier operations of the order included: a task
+/// placed earlier in the order where the identity may delete passes, which needed `place` there.
+fn check_link_before(host: &dyn Host, params: &Value, id: &str) -> Result<(), String> {
+    let op = &params["op"];
+    if op["op"] != "link" {
+        return Ok(());
+    }
+    let Some(other) = params["other"].as_str() else {
+        return Ok(());
+    };
+    let (part_id, whole, part_side) = match params["end"].as_str() {
+        Some("parent") => (id, other, "id"),
+        Some("subtasks") => (other, id, "other"),
+        _ => return Ok(()),
+    };
+    // the kernel names the side of a link that comes with a new object (`new`: "id" or "other")
+    if params["new"].as_str() == Some(part_side) {
+        return Ok(());
+    }
+    // the kernel takes an id in any spelling a UUID parser reads (capitals, without hyphens,
+    // braced, `urn:uuid:`); a local name names an object created earlier in this order
+    let part_uuid = canonical_uuid(part_id);
+    let names_part = [&op["from"], &op["to"]]
+        .iter()
+        .filter_map(|v| v.as_str())
+        .any(|v| v == part_id || (part_uuid.is_some() && canonical_uuid(v) == part_uuid));
+    if !names_part {
+        return Ok(());
+    }
+    if host.may(whole, "delete")? && !host.may(part_id, "delete")? {
+        return Err(part_not_deletable(part_id, whole));
+    }
+    Ok(())
+}
+
+/// A UUID in its canonical form (lower case, hyphenated) from any spelling the kernel's parser
+/// takes: hyphenated or not, braced, with `urn:uuid:`, in any case. `None` for anything else, such
+/// as a local name.
+fn canonical_uuid(text: &str) -> Option<String> {
+    let t = text.trim();
+    // by bytes only where they are ASCII: a local name may hold any character
+    let t = match t.get(..9) {
+        Some(p) if t.len() > 9 && p.eq_ignore_ascii_case("urn:uuid:") => &t[9..],
+        _ => t,
+    };
+    let t = t
+        .strip_prefix('{')
+        .and_then(|x| x.strip_suffix('}'))
+        .unwrap_or(t);
+    let hex: String = match t.len() {
+        32 => t.to_string(),
+        36 if [8, 13, 18, 23].iter().all(|&i| t.as_bytes()[i] == b'-') => t.replace('-', ""),
+        _ => return None,
+    };
+    if hex.len() != 32 || !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return None;
+    }
+    let h = hex.to_ascii_lowercase();
+    Some(format!(
+        "{}-{}-{}-{}-{}",
+        &h[0..8],
+        &h[8..12],
+        &h[12..16],
+        &h[16..20],
+        &h[20..32]
+    ))
+}
+
 /// The task part of another module's object hung under a task would make that object a part of
 /// the task's whole (rights over the whole): refused when the task is created, attached or linked
 /// there, so that objects of earlier versions are not stuck on updates.
 fn check_not_under_parent(host: &dyn Host, view: &Value, id: &str) -> Result<(), String> {
-    let Some(parent) = first_end(view, "parent") else {
+    let Some(parent) = single_end(view, id, "parent")? else {
         return Ok(());
     };
     if let Some(foreign) = foreign_mark(host, id, view) {
@@ -1418,8 +1619,9 @@ fn reset_on_attach(host: &dyn Host, id: &str, op: &Value) -> Result<(), String> 
     Ok(())
 }
 
-/// Transaction hook `checkTasks` (phase `transaction` on `tasks:Task`): once at the end of an
-/// order, on the end state of every task it changed, read as the carrier of `tasks`. It only
+/// Transaction hook `checkTasks` (phase `transaction` on `tasks:Task` and on `tasks:Absence`):
+/// once at the end of an order, on the end state of every task and absence it changed (an absence
+/// by `check_absence`), read as the carrier of `tasks`. It only
 /// reads and refuses the whole order when a rule does not hold at its end; what an order passes
 /// through on the way there is not held against it. Pages of the kernel (`page`, `pages`) are
 /// checked one by one, each on its own. A task the carrier cannot read, and one the order deleted,
@@ -1439,6 +1641,7 @@ pub fn check_tasks(host: &dyn Host, params: &Value) -> Result<Value, String> {
             Err(e) => return Err(e),
         };
         check_end_state(host, entry, &view, id)?;
+        check_absence(host, entry, &view, id)?;
         checked += 1;
     }
     Ok(json!({ "ok": true, "checked": checked, "page": params["page"] }))
@@ -1517,7 +1720,7 @@ fn check_task_rules(
     if let Some(role) = role {
         check_role_module(view, id, role, false)?;
         check_role(host, view, id, task)?;
-    } else if let Some(parent) = first_end(view, "parent") {
+    } else if let Some(parent) = single_end(view, id, "parent")? {
         // a parent the carrier cannot read is left to the kernel's own checks
         let parent_role = host
             .get(&parent)
@@ -1950,7 +2153,7 @@ pub fn complete(host: &dyn Host, params: &Value) -> Result<Value, String> {
         return Ok(json!({ "id": id, "changed": false }));
     }
     let advanced = text(task, "advancedAt").is_some();
-    if let Some(template) = template_of(&view, id) {
+    if let Some(template) = template_of(&view, id)? {
         // a broken rule is reported before anything is written
         load_series(host, &template)?;
     }
@@ -1971,7 +2174,7 @@ fn series_outcome(
     id: &str,
     advanced: bool,
 ) -> Result<Value, String> {
-    let Some(template) = template_of(view, id) else {
+    let Some(template) = template_of(view, id)? else {
         return Ok(json!({ "next": null }));
     };
     let Some(s) = load_series(host, &template)? else {
@@ -2119,7 +2322,8 @@ pub fn adopt_series(host: &dyn Host, params: &Value) -> Result<Value, String> {
     let view = host.get(id)?;
     task_of(&view, id)?;
     let Some(rule) = template_rule(&view) else {
-        let hint = match first_end(&view, "series") {
+        let series = single_end(&view, id, "series")?;
+        let hint = match series {
             Some(_) => "This task is an occurrence; adopt the task its series points to.",
             None => "Set a recurrence rule on the task first.",
         };
@@ -2128,7 +2332,7 @@ pub fn adopt_series(host: &dyn Host, params: &Value) -> Result<Value, String> {
             422,
             "the task is not the template of a series",
             hint,
-            json!({ "id": id, "series": first_end(&view, "series") }),
+            json!({ "id": id, "series": series }),
         ));
     };
     Rule::parse(rule).map_err(rule_error)?;
@@ -2157,7 +2361,7 @@ pub fn adopt_series(host: &dyn Host, params: &Value) -> Result<Value, String> {
     {
         return Ok(merge(json!({ "series": id }), ended));
     }
-    let mut current = first_end(&view, "current");
+    let mut current = single_end(&view, id, "current")?;
     if current.is_none() {
         current = latest_occurrence(host, id)?;
         if let Some(c) = &current {
@@ -3171,7 +3375,7 @@ fn closed_since(view: &Value, task: &Map<String, Value>) -> Option<DateTime<Utc>
 /// `UNTIL` reached, or ended on a frozen parent). An earlier occurrence holds nothing. A template
 /// or current occurrence the module's account cannot read counts as running.
 fn holds_series(host: &dyn Host, view: &Value, id: &str) -> Result<bool, String> {
-    let Some(template) = template_of(view, id) else {
+    let Some(template) = template_of(view, id)? else {
         return Ok(false);
     };
     let tview = if template == id {
@@ -3188,7 +3392,7 @@ fn holds_series(host: &dyn Host, view: &Value, id: &str) -> Result<bool, String>
     if is_frozen(&tview) || template_rule(&tview).is_none() {
         return Ok(false);
     }
-    let current = first_end(&tview, "current").unwrap_or_else(|| template.clone());
+    let current = single_end(&tview, &template, "current")?.unwrap_or_else(|| template.clone());
     if id != template && id != current {
         return Ok(false);
     }
@@ -3425,28 +3629,6 @@ pub fn freeze_closed(host: &dyn Host) -> Result<Value, String> {
 
 // ---------- deleting ----------
 
-/// `tasks.delete_reserved` (422) with the modules the caller may be told of. Where the caller sees
-/// none of them, what holds the delete back is a type on the object the caller cannot see (another
-/// module's or the kernel's): the error says so (`hidden: true`) instead of naming no module.
-fn delete_reserved(id: &str, modules: Vec<&str>) -> String {
-    if modules.is_empty() {
-        return error_with(
-            "tasks.delete_reserved",
-            422,
-            "the object carries a type you cannot see; deleting it needs the right to delete every type it carries",
-            "Ask someone who may delete the object as a whole, or detach the task.",
-            json!({ "id": id, "modules": modules, "hidden": true }),
-        );
-    }
-    error_with(
-        "tasks.delete_reserved",
-        422,
-        "deleting an object that carries types of other modules needs the right to delete those types",
-        "A task's rights alone never delete another module's object: ask someone who may delete the object, or detach the task.",
-        json!({ "id": id, "modules": modules }),
-    )
-}
-
 /// `tasks.open_task_hidden` (422): the object carries an open task the deleter cannot see. Names
 /// nothing of the task.
 fn open_task_hidden(id: &str) -> String {
@@ -3467,111 +3649,63 @@ fn check_open_task_seen(host: &dyn Host, id: &str, view: &Value) -> Result<(), S
     if visible_types(view).contains(&TASK) {
         return Ok(());
     }
-    let Ok(own) = host.as_carrier("system").and_then(|c| c.get(id)) else {
+    let Ok(carrier) = host.as_carrier("system") else {
+        return Ok(());
+    };
+    let Ok(own) = carrier.get(id) else {
         return Ok(());
     };
     if part(&own, TASK).is_some_and(|t| !is_closed(t)) {
         return Err(open_task_hidden(id));
     }
+    check_open_parts_seen(host, &*carrier, id)
+}
+
+/// Most subtasks `check_open_parts_seen` looks at below one deleted object; a larger tree is not
+/// deleted by an identity that cannot see the object's task.
+pub const DELETE_TREE_MAX: usize = 1_000;
+
+/// The subtasks below a deleted object go with it, and the kernel runs no `delete` hook for them:
+/// an open one (as the module's account sees it) that the identity cannot see holds the object back
+/// as well (`tasks.open_task_hidden`, naming only the object). Asked only when the identity cannot
+/// see the object's own task: one who sees it reads its parts through it. A tree larger than
+/// `DELETE_TREE_MAX`, or one not walked within `UNLINK_UNTIL_MS`, is refused the same way.
+fn check_open_parts_seen(host: &dyn Host, carrier: &dyn Host, id: &str) -> Result<(), String> {
+    let mut seen: Vec<String> = vec![id.to_string()];
+    let mut next = 0;
+    while next < seen.len() {
+        let subs = all_ends(carrier, &seen[next], "subtasks").unwrap_or_default();
+        next += 1;
+        for sub in subs {
+            if seen.contains(&sub) {
+                continue;
+            }
+            if seen.len() > DELETE_TREE_MAX || host.elapsed_ms() >= UNLINK_UNTIL_MS {
+                return Err(open_task_hidden(id));
+            }
+            let open = carrier
+                .get(&sub)
+                .is_ok_and(|v| part(&v, TASK).is_some_and(|t| !is_closed(t)));
+            if open
+                && !host
+                    .get(&sub)
+                    .is_ok_and(|v| visible_types(&v).contains(&TASK))
+            {
+                return Err(open_task_hidden(id));
+            }
+            seen.push(sub);
+        }
+    }
     Ok(())
 }
 
-/// The types of other modules the object carries (not `tasks` nor `base`), with their namespace.
-fn foreign_types(view: &Value) -> Vec<&str> {
-    let listed = view["types"]
-        .as_array()
-        .into_iter()
-        .flatten()
-        .map(|t| &t["type"]);
-    let parts = view["parts"]
-        .as_array()
-        .into_iter()
-        .flatten()
-        .map(|p| &p["type"]);
-    let mut out: Vec<&str> = listed
-        .chain(parts)
-        .filter_map(Value::as_str)
-        .filter(|t| {
-            t.split_once(':')
-                .is_some_and(|(ns, _)| ns != "tasks" && ns != "base")
-        })
-        .collect();
-    out.sort_unstable();
-    out.dedup();
-    out
-}
-
-/// Whether an object that shows no type of another module to the identity or the module's account
-/// carries a type one of them cannot see, as far as the kernel's answers tell:
-///
-/// - `may(id, "delete")` is `false` though the identity may delete every type it sees
-///   (`hides_type_by` with `delete`; kernels that ask the right on every type, and on kernels with
-///   the transition rule an object whose original types the identity may not delete);
-/// - where `may(id, "delete")` is `true`, the object is not frozen and the identity may not write
-///   it as a whole: the identity, or the module's account, may write every type it sees but not
-///   the object as a whole (`hides_type_by` with `write`, which asks every type the object carries
-///   on any kernel). The module's account counts only where the identity sees no type the account
-///   cannot see: such a type (one of the kernel's, say, that the account may not read) explains
-///   the account's `false`.
-///
-/// A frozen object answers `write` with `false` whatever the rights: there a type nobody here can
-/// see is left to the kernel. A block on the object makes the whole `false` too, so `true` can
-/// also mean one; the kernel refuses deleting a blocked object as well.
-fn hides_type_for_delete(host: &dyn Host, id: &str, view: &Value) -> bool {
-    if !host.may(id, "delete").unwrap_or(false) {
-        return hides_type_by(host, id, view, "delete");
-    }
-    if is_frozen(view) {
-        return false;
-    }
-    // who may write the object as a whole has no type of it hidden from it
-    if host.may(id, "write").unwrap_or(false) {
-        return false;
-    }
-    if hides_type_by(host, id, view, "write") {
-        return true;
-    }
-    let Ok(carrier) = host.as_carrier("system") else {
-        return false;
-    };
-    let Ok(own) = carrier.get(id) else {
-        return false;
-    };
-    // a type the identity sees and the module's account does not explains the account's `false`
-    let theirs = visible_types(&own);
-    if visible_types(view).iter().any(|t| !theirs.contains(t)) {
-        return false;
-    }
-    hides_type_by(carrier.as_ref(), id, &own, "write")
-}
-
-/// Phase `before` of deleting an object that carries `tasks:Task`, on the state before the delete:
-/// the rights of a task alone never delete another module's object. Who may delete is decided on
-/// `delete`; `write` only helps find a type the identity or the module's account cannot see
-/// (`hides_type_for_delete`), and is not asked on a frozen object, where it is `false` whatever the
-/// rights; a frozen object is deleted as any other.
-///
-/// - An open task the identity cannot see is not deleted with its object (`check_open_task_seen`).
-/// - An object that carries a type of another module (not `tasks`, not `base`) as the identity or
-///   the module's account sees it passes only for the carrier of one of those modules (never the
-///   module's own account `tasks:system`) and for an identity that may delete one of those types
-///   (`may(id, "delete@<type>")`). `may(id, "delete")` does not count there: kernels with the
-///   transition rule for deleting answer it from one type the object has carried since its
-///   creation, so the right on `tasks:Task` alone would delete the other module's object (one
-///   created together with its task, or a task to which the other type was attached later).
-///   Anyone else gets `tasks.delete_reserved`, naming only the modules the identity sees, and
-///   `hidden: true` where it sees none of them.
-/// - An object that shows only types of this module and the kernel is left to the kernel, unless
-///   it carries a type the identity or the module's account cannot see (`hides_type_for_delete`):
-///   then `tasks.delete_reserved` with `hidden: true`. On a frozen object, a type of another module
-///   that neither the identity nor the module's account can see is left to the kernel's rule and
-///   that module's own `delete` hook: on kernels with the transition rule nothing here can tell it
-///   is there.
-///
-/// So the guard refuses only deletes of another module's object that its rights do not cover, and
-/// answers why. A part of a frozen whole deleted on its own is left to the kernel
-/// (`object.frozen`). Detaching `tasks:Task` (which runs the type's `delete` hooks too) is checked
-/// by `onTaskStep`, not here.
+/// Phase `before` of deleting an object that carries `tasks:Task`, on the state before the delete.
+/// Deleting is a right on the room alone: who may delete at a room the object lies in deletes it
+/// as a whole, whatever types of other modules it carries; the kernel decides that. The module
+/// keeps one rule of its own: an open task the identity cannot see, on the object or on a subtask
+/// below it, is not deleted with the object (`check_open_task_seen`, `tasks.open_task_hidden`). A part of a frozen whole deleted on its own
+/// is left to the kernel (`object.frozen`). Detaching `tasks:Task` (which runs the type's `delete`
+/// hooks too) is checked by `onTaskStep`, not here.
 fn check_delete_before(host: &dyn Host, params: &Value) -> Result<(), String> {
     let (Some(id), Some("delete")) = (params["id"].as_str(), params["op"]["op"].as_str()) else {
         return Ok(());
@@ -3580,35 +3714,7 @@ fn check_delete_before(host: &dyn Host, params: &Value) -> Result<(), String> {
     let Ok(view) = host.get(id) else {
         return Ok(());
     };
-    check_open_task_seen(host, id, &view)?;
-    // a part of a frozen whole: the kernel refuses deleting it on its own
-    if is_frozen(&view)
-        && first_end(&view, "parent")
-            .and_then(|p| host.get(&p).ok())
-            .is_some_and(|p| is_frozen(&p))
-    {
-        return Ok(());
-    }
-    let carried = carried_view(host, id, &view);
-    let foreign = foreign_types(&carried);
-    if foreign.is_empty() {
-        if hides_type_for_delete(host, id, &view) {
-            return Err(delete_reserved(id, foreign_namespaces(&view)));
-        }
-        return Ok(());
-    }
-    // the carrier of another module on the object; never this module's own account, whose types
-    // every such object carries, nor the kernel's `base`
-    let namespaces = foreign_namespaces(&carried);
-    if carrier_module(host).is_some_and(|m| m != "tasks" && namespaces.contains(&m.as_str())) {
-        return Ok(());
-    }
-    for t in foreign {
-        if host.may(id, &format!("delete@{t}")).unwrap_or(false) {
-            return Ok(());
-        }
-    }
-    Err(delete_reserved(id, foreign_namespaces(&view)))
+    check_open_task_seen(host, id, &view)
 }
 
 // ---------- deleting a template ----------
@@ -3666,8 +3772,9 @@ impl Dissolved {
 /// it, the kernel's `ends` lists its links as they are now (strong `series` links stay), with the
 /// rights the deleter had before the order, so this finds every occurrence the deleter may read.
 /// Those still linked to it, not frozen, that the deleter may write are unlinked; the others are
-/// left.
-fn dissolve_by_ends(host: &dyn Host, id: &str, out: &mut Dissolved) {
+/// left. An occurrence that shows more than one `series` refuses the delete
+/// (`tasks.end_ambiguous`): which of them is this template is not read from the first.
+fn dissolve_by_ends(host: &dyn Host, id: &str, out: &mut Dissolved) -> Result<(), String> {
     // an end the hook cannot read is passed over; `dissolve_by_blockers` looks at the rest
     let occurrences = all_ends(host, id, "occurrences").unwrap_or_default();
     let mut todo = vec![];
@@ -3683,7 +3790,7 @@ fn dissolve_by_ends(host: &dyn Host, id: &str, out: &mut Dissolved) {
             continue;
         };
         // the kernel ended the link with the template already
-        if first_end(&view, "series").as_deref() != Some(id) {
+        if single_end(&view, &occ, "series")?.as_deref() != Some(id) {
             continue;
         }
         // a reference from a frozen object holds nothing back, and cannot be ended
@@ -3697,6 +3804,7 @@ fn dissolve_by_ends(host: &dyn Host, id: &str, out: &mut Dissolved) {
         }
     }
     out.unlink(host, todo);
+    Ok(())
 }
 
 /// The occurrences that still stand in the way of the delete, as the kernel's `blockers` names
@@ -3765,7 +3873,8 @@ fn dissolve_by_blockers(host: &dyn Host, id: &str, out: &mut Dissolved) {
 /// and the kernel refuses the delete (`object.referenced`) until someone who may write it unlinks
 /// `series` there. A frozen occurrence keeps its reference, which holds nothing back.
 ///
-/// The hook never stands in the way of the delete itself: an end, an answer, an occurrence or a
+/// The hook never stands in the way of the delete itself, except for an occurrence that shows more
+/// than one `series` (`tasks.end_ambiguous`, see `single_end`): an end, an answer, an occurrence or a
 /// right it cannot read is passed over, an occurrence frozen or one the deleter may not write is
 /// left (named in `left`, as far as the deleter can read it), and at most `UNLINK_MAX` occurrences are looked at, none after
 /// `UNLINK_UNTIL_MS` (the rest counted in `more`). It sends only unlinkings the kernel's own checks
@@ -3787,7 +3896,7 @@ pub fn on_task_delete(host: &dyn Host, params: &Value) -> Result<Value, String> 
         return Ok(json!({ "changed": false }));
     };
     let mut done = Dissolved::default();
-    dissolve_by_ends(host, id, &mut done);
+    dissolve_by_ends(host, id, &mut done)?;
     if done.more == 0 {
         dissolve_by_blockers(host, id, &mut done);
     }
@@ -3857,12 +3966,16 @@ pub fn next_occurrence(
 
 /// Most tasks one section of the migration (and one run of `repairTrays`) reads.
 pub const SCAN_CAP: usize = 300;
-/// Most tasks the `activate` guard reads.
-pub const GUARD_SCAN: usize = 3000;
 /// Most reads (`get`, `query`, `ends`, …) one section, run or guard makes; it ends after that.
 pub const READ_BUDGET: usize = 5000;
 /// The module's named filter for tasks that name a holder, addressed with the module's prefix.
 pub const HELD_FILTER: &str = "@tasks:held";
+/// The kernel's type of a person's account; every one gets its trays.
+pub const ACCOUNT: &str = "base:PersonAccount";
+/// The condition that lists every person account (`login` is required).
+pub const ACCOUNTS_WHERE: &str = "login.exists()";
+/// The first version that keeps trays: an upgrade from it on finds them set up.
+pub const TRAYS_SINCE: &str = "0.9.0-alpha.1";
 /// Errors with which a kernel refuses the named filter in a query; then the scan goes over all
 /// tasks. The exact IDs are to be confirmed by the kernel.
 pub const FILTER_REFUSALS: [&str; 3] = [
@@ -3874,6 +3987,8 @@ pub const FILTER_REFUSALS: [&str; 3] = [
 pub const ROOM_PAIR_COST: usize = 10;
 /// Most orphaned rooms one run of `repairTrays` deletes.
 pub const ORPHAN_ROOMS_MAX: usize = 20;
+/// Most objects an orphaned room may hold for `repairTrays` to delete them with it (only absences).
+pub const ABSENCES_IN_ROOM: usize = 50;
 /// Most rooms below `tasks-trays` one run of `repairTrays` looks at.
 pub const ROOMS_CHECKED: usize = 100;
 /// Day from which the start point of `repairTrays` moves on.
@@ -3892,11 +4007,6 @@ fn child_rooms(children: &Value) -> Vec<String> {
         .flatten()
         .filter_map(|r| r["id"].as_str().map(String::from))
         .collect()
-}
-
-/// Whether an answer of `room_children` shows nothing in the room.
-fn shows_empty(children: &Value) -> bool {
-    children["objects"].as_array().is_none_or(|a| a.is_empty()) && child_rooms(children).is_empty()
 }
 
 /// A handle that counts the reads made through it.
@@ -3973,15 +4083,10 @@ impl Host for Counted<'_> {
         self.read();
         self.inner.blockers(ids)
     }
-}
-
-/// What to do with a holder whose tray would exceed `OVERSIZED` placements.
-#[derive(Clone, Copy, PartialEq)]
-enum TooBig {
-    /// End before writing (`tasks.migrate_incomplete`).
-    Fail,
-    /// Leave it out and name it (`oversized`).
-    Report,
+    fn seat_holders(&self, room: &str, seat: &str) -> Result<Vec<String>, String> {
+        self.read();
+        self.inner.seat_holders(room, seat)
+    }
 }
 
 #[derive(Clone, Copy, PartialEq, Debug)]
@@ -3996,25 +4101,14 @@ enum Stop {
     Reads,
 }
 
-impl Stop {
-    fn reason(self) -> &'static str {
-        match self {
-            Stop::Exhausted => "done",
-            Stop::Budget => "budget",
-            Stop::Cap | Stop::Reads => "cap",
-        }
-    }
-}
-
 /// One pass over the tasks of the filter `held`, planning trays for holders without one: holders
 /// already seen are not read again, and the cost of each new tray is estimated before it is
-/// planned (`TRAY_COST` plus its placements). Only reads. With `TooBig::Report` a holder that
-/// cannot be read is collected in `failed` and the pass goes on.
+/// planned (`TRAY_COST` plus its placements). Only reads. A holder that cannot be read is
+/// collected in `failed`, one too big for one order in `oversized`, and the pass goes on.
 struct Sweep<'a> {
     eligible: &'a dyn Fn(&Value) -> bool,
     cap: usize,
     budget: usize,
-    too_big: TooBig,
     all_tasks: bool,
     reads: std::cell::Cell<usize>,
     seen: Vec<String>,
@@ -4029,17 +4123,11 @@ struct Sweep<'a> {
 }
 
 impl<'a> Sweep<'a> {
-    fn new(
-        eligible: &'a dyn Fn(&Value) -> bool,
-        cap: usize,
-        budget: usize,
-        too_big: TooBig,
-    ) -> Self {
+    fn new(eligible: &'a dyn Fn(&Value) -> bool, cap: usize, budget: usize) -> Self {
         Sweep {
             eligible,
             cap,
             budget,
-            too_big,
             all_tasks: false,
             reads: std::cell::Cell::new(0),
             seen: vec![],
@@ -4151,68 +4239,118 @@ impl<'a> Sweep<'a> {
         let mut holders = end_of(host, item, id, "assignees")?;
         holders.extend(end_of(host, item, id, "escalateTo")?);
         for holder in holders {
-            if self.seen.contains(&holder) {
-                continue;
-            }
-            if host.reads.get() >= READ_BUDGET {
-                self.stop = Stop::Reads;
-                return Ok(false);
-            }
-            let view = match host.get(&holder) {
-                Ok(v) => v,
-                Err(e) if self.too_big == TooBig::Report => {
-                    self.failed
-                        .push(json!({ "holder": holder, "error": error_id(&e) }));
-                    self.seen.push(holder);
-                    continue;
-                }
-                Err(e) => return Err(with_param(e, "holder", &holder)),
-            };
-            if part(&view, TRAY).is_some() || !(self.eligible)(&view) {
-                self.seen.push(holder);
-                continue;
-            }
-            let first = self.planned.is_empty();
-            let limit = if first {
-                OVERSIZED
-            } else {
-                self.budget.saturating_sub(self.cost + TRAY_COST)
-            };
-            let placements = tray_placements(host, &holder, limit)
-                .map_err(|e| with_param(e, "holder", &holder))?;
-            if first && TRAY_COST + placements > OVERSIZED {
-                match self.too_big {
-                    TooBig::Fail => {
-                        return Err(migrate_incomplete(
-                            json!({ "holder": holder, "placements": placements, "reason": "oversized" }),
-                        ));
-                    }
-                    TooBig::Report => {
-                        self.oversized.push((holder.clone(), placements));
-                        self.seen.push(holder);
-                        continue;
-                    }
-                }
-            }
-            let cost = TRAY_COST + placements;
-            if !first && self.cost + cost > self.budget {
-                self.stop = Stop::Budget;
-                return Ok(false);
-            }
-            self.planned.push((holder.clone(), placements));
-            self.seen.push(holder);
-            self.cost += cost;
-            if cost > self.budget {
-                // a holder that alone exceeds the budget is the only write
-                self.stop = Stop::Budget;
+            if !self.holder(host, holder)? {
                 return Ok(false);
             }
         }
         Ok(true)
     }
 
-    fn placements(&self) -> usize {
-        self.planned.iter().map(|(_, p)| p).sum()
+    /// Plans the trays of one holder unless it has them or was seen; `false` when the budget or
+    /// the read limit ends the pass here.
+    fn holder(&mut self, host: &Counted, holder: String) -> Result<bool, String> {
+        if self.seen.contains(&holder) {
+            return Ok(true);
+        }
+        if host.reads.get() >= READ_BUDGET {
+            self.stop = Stop::Reads;
+            return Ok(false);
+        }
+        let view = match host.get(&holder) {
+            Ok(v) => v,
+            Err(e) => {
+                self.failed
+                    .push(json!({ "holder": holder, "error": error_id(&e) }));
+                self.seen.push(holder);
+                return Ok(true);
+            }
+        };
+        if part(&view, TRAY).is_some() || !(self.eligible)(&view) {
+            self.seen.push(holder);
+            return Ok(true);
+        }
+        let first = self.planned.is_empty();
+        let limit = if first {
+            OVERSIZED
+        } else {
+            self.budget.saturating_sub(self.cost + TRAY_COST)
+        };
+        let placements =
+            tray_placements(host, &holder, limit).map_err(|e| with_param(e, "holder", &holder))?;
+        if first && TRAY_COST + placements > OVERSIZED {
+            self.oversized.push((holder.clone(), placements));
+            self.seen.push(holder);
+            return Ok(true);
+        }
+        let cost = TRAY_COST + placements;
+        if !first && self.cost + cost > self.budget {
+            self.stop = Stop::Budget;
+            return Ok(false);
+        }
+        self.planned.push((holder.clone(), placements));
+        self.seen.push(holder);
+        self.cost += cost;
+        if cost > self.budget {
+            // a holder that alone exceeds the budget is the only write
+            self.stop = Stop::Budget;
+            return Ok(false);
+        }
+        Ok(true)
+    }
+
+    /// Reads person accounts after `after` and plans their trays, until the accounts, a read limit
+    /// or the budget end the pass.
+    fn run_accounts(&mut self, host: &dyn Host, after: Option<String>) -> Result<(), String> {
+        let reads = std::cell::Cell::new(self.reads.get());
+        let counted = Counted {
+            inner: host,
+            reads: &reads,
+        };
+        let out = self.run_accounts_counted(&counted, after);
+        self.reads.set(reads.get());
+        out
+    }
+
+    fn run_accounts_counted(
+        &mut self,
+        host: &Counted,
+        after: Option<String>,
+    ) -> Result<(), String> {
+        let mut after = after.map(Value::String).unwrap_or(Value::Null);
+        loop {
+            if self.read >= self.cap {
+                self.stop = Stop::Cap;
+                return Ok(());
+            }
+            let limit = (self.cap - self.read).min(100);
+            let page = host.query(
+                ACCOUNT,
+                &json!({ "where": ACCOUNTS_WHERE, "after": after, "limit": limit }),
+            )?;
+            for item in page["items"].as_array().into_iter().flatten() {
+                let Some(id) = item["id"].as_str() else {
+                    continue;
+                };
+                if host.reads.get() >= READ_BUDGET {
+                    self.stop = Stop::Reads;
+                    return Ok(());
+                }
+                self.read += 1;
+                if !self.holder(host, id.to_string())? {
+                    return Ok(());
+                }
+                self.done_after = Some(id.to_string());
+                if self.read >= self.cap {
+                    self.stop = Stop::Cap;
+                    return Ok(());
+                }
+            }
+            after = page["next"].clone();
+            if after.is_null() {
+                self.stop = Stop::Exhausted;
+                return Ok(());
+            }
+        }
     }
 
     /// Writes the planned trays, each in its own order; a tray attached meanwhile by another order
@@ -4259,85 +4397,95 @@ fn error_id(e: &str) -> Option<String> {
         .map(String::from)
 }
 
-fn migrate_incomplete(params: Value) -> String {
-    error_with(
-        "tasks.migrate_incomplete",
-        409,
-        "the tasks module could not give every holder of tasks its trays",
-        "The kernel has to run the migration as an upgrade in sections; report this to the operator.",
-        params,
-    )
+/// Whether `from` is a readable version that already kept trays (`TRAYS_SINCE` or later).
+fn keeps_trays(from: &Value) -> bool {
+    match (
+        from.as_str().and_then(version_key),
+        version_key(TRAYS_SINCE),
+    ) {
+        (Some(f), Some(since)) => f >= since,
+        _ => false,
+    }
 }
 
-/// Whether `from` is a readable version (`MAJOR.MINOR.PATCH`) of 0.6.0 or later.
-fn is_current(from: &Value) -> bool {
-    let Some(text) = from.as_str() else {
-        return false;
-    };
-    let parts: Vec<u64> = match text
-        .split('.')
-        .map(|p| p.parse::<u64>())
-        .collect::<Result<Vec<_>, _>>()
-    {
-        Ok(p) if p.len() == 3 => p,
-        _ => return false,
-    };
-    (parts[0], parts[1], parts[2]) >= (0, 6, 0)
-}
-
-/// Hooks `upgrade` and `activate` (`migrate`, as the carrier): every holder named by a task gets
-/// its tray.
+/// Hooks `activate` and `upgrade` (`setUpTrays`, as the carrier): every person account, and every
+/// holder named by an open task (groups and agents included), gets its trays; the kernel then
+/// places the tasks by its rules, in the background.
 ///
-/// - `upgrade` migrates in sections: it ends at once for a readable `from` of 0.6.0 or later, and
-///   otherwise (`from: null`, older or unreadable) reads at most `SCAN_CAP` tasks (and
-///   `READ_BUDGET` reads) and writes trays up to `CHUNK_COST`, answering `{more: true, state:
-///   {after}}` until it answers `{trays, tasks}`; those two count only the last section. A holder
-///   whose tray alone exceeds the budget gets a section of its own; one above `OVERSIZED` ends the
-///   section before its first order with `tasks.migrate_incomplete`.
-/// - `activate` is only a guard: in a new tenant it ends at once; with data it reads up to
-///   `GUARD_SCAN` tasks and writes the missing trays only if they all fit one section, else it
-///   ends with `tasks.migrate_incomplete` before the first order (`params.holders`: at least that
-///   many holders miss their tray; `reason`: `cap`, `budget` or `oversized`).
+/// - An upgrade from a version that kept trays (`TRAYS_SINCE` or later) ends at once.
+/// - Otherwise it works in sections, first over the person accounts, then over the open tasks of
+///   the filter `held` and their holders: each section reads at most `SCAN_CAP` accounts and tasks
+///   together (and `READ_BUDGET` reads) and writes trays up to `CHUNK_COST`, answering `{more: true,
+///   state: {phase, after}}` until it answers `{trays, tasks}` (those two count only the last
+///   section; `tasks` only the tasks read). A
+///   holder whose tray alone exceeds the budget gets a section of its own; one above `OVERSIZED`
+///   is left out and named in `oversized` (`[{holder, placements}]`), and one the carrier cannot
+///   read in `failed` (`[{holder, error}]`), both only when not empty: a failed lifecycle hook
+///   would lock the module in the tenant. Such a holder has no tray until its next assignment
+///   (`ensureTray`) sets one up, which may fail for the same size; `repairTrays` names it daily.
 ///
-/// Writes no task. Kernel errors come back unchanged, with `params.holder`.
-pub fn migrate(host: &dyn Host, params: &Value) -> Result<Value, String> {
+/// Writes no task. Kernel errors of the orders come back unchanged, with `params.holder`.
+pub fn set_up_trays(host: &dyn Host, params: &Value) -> Result<Value, String> {
     match params["on"].as_str() {
-        Some("upgrade") => {
-            if is_current(&params["from"]) {
-                return Ok(json!({ "skipped": "current" }));
+        Some("upgrade") if keeps_trays(&params["from"]) => Ok(json!({ "skipped": "current" })),
+        Some("upgrade" | "activate") => {
+            let mut after = state_after(params);
+            // a holder too big for one order, or one that cannot be read, is named and left out:
+            // a failed lifecycle hook would lock the module in the tenant
+            let mut sweep = Sweep::new(&eligible, SCAN_CAP, CHUNK_COST);
+            let mut accounts = 0;
+            if params["state"]["phase"] != json!("tasks") {
+                sweep.run_accounts(host, after.clone())?;
+                if sweep.stop != Stop::Exhausted {
+                    sweep.write(host, false)?;
+                    let after = sweep.done_after.clone().or(after);
+                    return Ok(left_out(
+                        json!({ "more": true, "state": { "phase": "accounts", "after": after } }),
+                        &sweep,
+                    ));
+                }
+                // every account is planned: the open tasks follow in the same section
+                accounts = sweep.read;
+                sweep.done_after = None;
+                after = None;
             }
-            let after = state_after(params);
-            let mut sweep = Sweep::new(&eligible, SCAN_CAP, CHUNK_COST, TooBig::Fail);
             sweep.run(host, after.clone(), None)?;
             let trays = sweep.write(host, false)?;
             if sweep.stop == Stop::Exhausted {
-                return Ok(json!({ "trays": trays, "tasks": sweep.read }));
+                return Ok(left_out(
+                    json!({ "trays": trays, "tasks": sweep.read - accounts }),
+                    &sweep,
+                ));
             }
-            Ok(json!({ "more": true, "state": { "after": sweep.done_after.or(after) } }))
-        }
-        Some("activate") => {
-            let mut sweep = Sweep::new(&eligible, GUARD_SCAN, CHUNK_COST, TooBig::Fail);
-            sweep.run(host, None, None)?;
-            let fits = sweep.stop == Stop::Exhausted && sweep.cost <= CHUNK_COST;
-            if !fits {
-                // the holder that did not fit counts too, unless one alone used up the budget
-                let missing = sweep.planned.len()
-                    + usize::from(sweep.stop == Stop::Budget && sweep.cost <= CHUNK_COST);
-                return Err(migrate_incomplete(json!({
-                    "holders": missing, "placements": sweep.placements(), "reason": sweep.stop.reason(),
-                    "scanned": sweep.read, "truncated": matches!(sweep.stop, Stop::Cap | Stop::Reads),
-                })));
-            }
-            let trays = sweep.write(host, false)?;
-            Ok(json!({ "trays": trays, "tasks": sweep.read }))
+            let after = sweep.done_after.clone().or(after);
+            Ok(left_out(
+                json!({ "more": true, "state": { "phase": "tasks", "after": after } }),
+                &sweep,
+            ))
         }
         _ => Err(error(
             "tasks.bad_params",
-            "migrate runs as the hook upgrade or activate",
+            "setUpTrays runs as the hook upgrade or activate",
             "Let the kernel run it.",
             json!({ "on": params["on"] }),
         )),
     }
+}
+
+/// A section's answer with the holders it left out: `oversized` (`[{holder, placements}]`, too big
+/// for one order) and `failed` (`[{holder, error}]`, not readable), each only when not empty.
+fn left_out(mut answer: Value, sweep: &Sweep) -> Value {
+    if !sweep.oversized.is_empty() {
+        answer["oversized"] = sweep
+            .oversized
+            .iter()
+            .map(|(h, p)| json!({ "holder": h, "placements": p }))
+            .collect();
+    }
+    if !sweep.failed.is_empty() {
+        answer["failed"] = json!(sweep.failed);
+    }
+    answer
 }
 
 /// How `repairTrays` runs: which holders may keep or get a tray, and whether trays of holders no
@@ -4375,7 +4523,8 @@ pub fn repair_trays(host: &dyn Host) -> Result<Value, String> {
     )
 }
 
-/// `repairTrays` with its policy: only as the carrier (else `tasks.not_permitted`).
+/// `repairTrays` with its policy: only as the module's account, the carrier the schedule runs as
+/// (else `tasks.module_account_only`, as the other schedules).
 ///
 /// - Gives trays to holders that miss one, reading at most `SCAN_CAP` tasks of the filter `held`
 ///   from a start point that moves with the day and wraps around, within `CHUNK_COST`. A holder
@@ -4387,29 +4536,35 @@ pub fn repair_trays(host: &dyn Host) -> Result<Value, String> {
 ///   later run. This path is tested only against the test kernel so far.
 /// - Only a run that created and took down nothing cleans up: it looks at up to `ROOMS_CHECKED`
 ///   rooms below `tasks-trays`, a window that moves on by its own size each day, and deletes those no
-///   tray names and that show nothing inside, each in its own order (at most `ORPHAN_ROOMS_MAX`,
-///   `ROOM_PAIR_COST` per pair). A room the carrier may not delete (`may(room, "delete")`, which
-///   is assumed to see content the carrier cannot read) is named in `notEmpty`. That `ends` shows
-///   the tray of a holder the carrier cannot read is assumed too; both are for the server test.
+///   tray names and that show nothing inside but absences (at most `ABSENCES_IN_ROOM`, deleted
+///   with the room: the absences of a holder that no longer exists) and what the kernel ends with
+///   the room (its seat groups, their memberships and assignments, `ends_with_room`), each room
+///   with its absences in an order of its own after the kernel's trial delete (`blockers`) found
+///   nothing in the way (at most `ORPHAN_ROOMS_MAX`, `ROOM_PAIR_COST` per pair); a room cannot be
+///   deleted in an explicit transaction. A room shown with anything else, or whose trial delete
+///   the kernel refuses (content the carrier cannot read, a group or assignment it may not end) or
+///   finds blocked, is named in `notEmpty`. That `ends` shows the tray of a holder the carrier
+///   cannot read is assumed; it is for the server test.
+/// - Deletes the absences that ended more than 30 days ago (`delete_expired`), reconciling the
+///   deputies of their tray first.
 ///
-/// Answers `{created, removed, rooms, scanned, truncated, roomsMore, oversized, notEmpty, failed}`.
+/// Answers `{created, removed, rooms, expired, expiredFailed, scanned, truncated, roomsMore,
+/// oversized, notEmpty, failed}`.
 pub fn repair_trays_with(host: &dyn Host, policy: &Repair) -> Result<Value, String> {
+    // `may(…, "create@base:Room")` is false for the carrier although it creates rooms there: the
+    // identity decides, as for the other schedules
     let trays_room = host.module_rooms()?[TRAYS_ROOM].as_str().map(String::from);
-    let carrier = match &trays_room {
-        Some(r) => host.may(r, &format!("create@{ROOM}"))?,
-        None => false,
-    };
-    let Some(trays_room) = trays_room.filter(|_| carrier) else {
+    let Some(trays_room) = trays_room.filter(|_| is_module_account(host)) else {
         return Err(error_with(
-            "tasks.not_permitted",
-            404,
+            "tasks.module_account_only",
+            422,
             "repairTrays runs only as the module's account",
             "It runs daily on its own; nothing to call.",
             json!({}),
         ));
     };
     let start = repair_start(host.now());
-    let mut sweep = Sweep::new(policy.eligible, SCAN_CAP, CHUNK_COST, TooBig::Report);
+    let mut sweep = Sweep::new(policy.eligible, SCAN_CAP, CHUNK_COST);
     sweep.run(host, Some(start.clone()), None)?;
     if sweep.stop == Stop::Exhausted {
         sweep.run(host, None, Some(&start))?;
@@ -4493,20 +4648,476 @@ pub fn repair_trays_with(host: &dyn Host, policy: &Repair) -> Result<Value, Stri
             if owned {
                 continue;
             }
-            if !shows_empty(&host.room_children(r, 1, "")?) || !host.may(r, "delete")? {
+            // the absences of a holder that no longer exists go with its tray; the room's seat
+            // groups, their memberships and assignments end with the room as the kernel's
+            let inside = host.room_children(r, ABSENCES_IN_ROOM as u32, "")?;
+            let objects: Vec<&Value> = inside["objects"].as_array().into_iter().flatten().collect();
+            let absences: Vec<String> = objects
+                .iter()
+                .filter(|o| only_absence(o))
+                .filter_map(|o| o["id"].as_str().map(String::from))
+                .collect();
+            let clean = child_rooms(&inside).is_empty()
+                && inside["next"].is_null()
+                && objects.iter().all(|o| only_absence(o) || ends_with_room(o));
+            if !clean {
                 not_empty.push(json!(r));
                 continue;
             }
-            host.order(&json!([{ "op": "delete", "id": r }]))?;
+            // deleting a room ends assignments, which no explicit transaction can hold
+            // (`tx.unsupported`), so the kernel's trial delete (`blockers`) asks first; a refusal
+            // (content the carrier cannot read, a group or assignment it may not end) or anything
+            // in the way leaves the room for later, and only then the open order deletes it
+            let mut ids = absences.clone();
+            ids.push(r.clone());
+            let free = host.blockers(&ids).is_ok_and(|b| {
+                b["blockers"].as_array().is_none_or(|a| a.is_empty())
+                    && b["more_hidden"] != json!(true)
+            });
+            if !free {
+                not_empty.push(json!(r));
+                continue;
+            }
+            let ops: Vec<Value> = ids
+                .iter()
+                .map(|a| json!({ "op": "delete", "id": a }))
+                .collect();
+            host.order(&Value::Array(ops))?;
             rooms += 1;
             spent += ROOM_PAIR_COST / 2;
         }
     }
+    let (expired, expired_failed) = delete_expired(host)?;
     Ok(json!({
-        "created": created, "removed": removed, "rooms": rooms, "scanned": sweep.read, "truncated": truncated,
+        "created": created, "removed": removed, "rooms": rooms, "expired": expired, "expiredFailed": expired_failed,
+        "scanned": sweep.read, "truncated": truncated,
         "roomsMore": rooms_more, "oversized": sweep.oversized.iter().map(|(h, _)| h.clone()).chain(torn_oversized).collect::<Vec<_>>(),
         "notEmpty": not_empty, "failed": sweep.failed,
     }))
+}
+
+// ---------- absences and deputies ----------
+
+/// An absence of the holder of a tray.
+pub const ABSENCE: &str = "tasks:Absence";
+/// Absences that run today, in the tenant's time zone: `from` and `until` are whole days, both
+/// included.
+pub const RUNNING_WHERE: &str = "from <= today() and until >= today()";
+/// Absences that have begun, ended ones included until they are deleted: their trays are
+/// reconciled hourly, so that a missed run leaves no deputy seated.
+pub const BEGUN_WHERE: &str = "from <= today()";
+/// Absences that ended more than 30 days ago: the daily repair deletes them.
+pub const EXPIRED_WHERE: &str = "until < today() - 30 days";
+/// Most absences one run reads per query; the rest follows in the next run.
+pub const ABSENCES_MAX: usize = 2000;
+/// Most expired absences one run of `repairTrays` deletes.
+pub const EXPIRED_MAX: usize = 50;
+/// The kernel's types of accounts; a deputy carries one of them.
+const ACCOUNT_TYPES: [&str; 4] = [
+    "base:Account",
+    "base:PersonAccount",
+    "base:AgentAccount",
+    "base:DroneAccount",
+];
+/// The kernel's type of groups.
+const GROUP_TYPE: &str = "base:Group";
+/// The kernel's assignments and memberships: those of a seat group end with its room.
+const ASSIGNMENT_TYPE: &str = "base:Assignment";
+const MEMBERSHIP_TYPE: &str = "base:GroupMembership";
+/// The supertype of groups, which `room_children` names with them.
+const CARRIER_TYPE: &str = "base:Carrier";
+
+/// The IDs of every object of type `t` matching `wh`, page by page, at most `max`.
+fn query_ids(host: &dyn Host, t: &str, wh: &str, max: usize) -> Result<Vec<String>, String> {
+    let mut out = vec![];
+    let mut after = Value::Null;
+    while out.len() < max {
+        let limit = (max - out.len()).min(100);
+        let page = host.query(t, &json!({ "where": wh, "after": after, "limit": limit }))?;
+        out.extend(
+            page["items"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(|i| i["id"].as_str().map(String::from)),
+        );
+        after = page["next"].clone();
+        if after.is_null() {
+            break;
+        }
+    }
+    Ok(out)
+}
+
+/// The task tray an absence lies in, as `(room, holder)`: only for an object that carries nothing
+/// but `tasks:Absence` and lies in exactly one room, the `taskRoom` of a holder's tray. An absence
+/// attached to a task that lies in several trays (one assigned to two holders) would otherwise
+/// seat its deputy in a tray its writer has no right in. A room the kernel shows as the `taskRoom`
+/// of more than one holder is refused (`tasks.end_ambiguous`), never read as the first holder's.
+fn tray_of(host: &dyn Host, view: &Value) -> Result<Option<(String, String)>, String> {
+    let alone = view["parts"]
+        .as_array()
+        .is_some_and(|p| !p.is_empty() && p.iter().all(|x| x["type"] == ABSENCE));
+    let mut rooms = view_rooms(view).unwrap_or_default();
+    if let Some(r) = view["room"].as_str()
+        && !rooms.iter().any(|x| x == r)
+    {
+        rooms.push(r.to_string());
+    }
+    let [room] = rooms.as_slice() else {
+        return Ok(None);
+    };
+    if !alone {
+        return Ok(None);
+    }
+    Ok(single_end_of(host, room, END_TASK_ROOM_OF)?.map(|holder| (room.clone(), holder)))
+}
+
+/// Whether an object view carries one of the types `ts`.
+fn carries_any(view: &Value, ts: &[&str]) -> bool {
+    ts.iter().any(|t| part(view, t).is_some())
+}
+
+/// Why the account `deputy` cannot stand in for the holder of a tray, if it cannot: the holder
+/// itself (`holder`), no account the module's account can read (`unknown`, also a deleted one), a
+/// group (`group`), an object that is no account (`not_account`), or an agent a person invited
+/// (`delegated`), which sits on no seat.
+fn deputy_fault(host: &dyn Host, deputy: &str, holder: &str) -> Option<&'static str> {
+    if deputy == holder {
+        return Some("holder");
+    }
+    let Ok(view) = host.get(deputy) else {
+        return Some("unknown");
+    };
+    if part(&view, GROUP_TYPE).is_some() {
+        return Some("group");
+    }
+    if !carries_any(&view, &ACCOUNT_TYPES) {
+        return Some("not_account");
+    }
+    if is_delegated(&view) {
+        return Some("delegated");
+    }
+    None
+}
+
+fn deputy_invalid(id: &str, deputy: &str, reason: &str) -> String {
+    error_with(
+        "tasks.deputy_invalid",
+        422,
+        "the deputy of an absence must be another person's or an agent's account, not a group nor an invited agent",
+        "Name the account of someone else as the deputy.",
+        json!({ "id": id, "deputy": deputy, "reason": reason }),
+    )
+}
+
+fn deputy_by_agent(id: &str) -> String {
+    error_with(
+        "tasks.deputy_by_agent",
+        422,
+        "an agent invited by a person does not write absences: it would give the deputy access",
+        "Let the person write the absence.",
+        json!({ "id": id }),
+    )
+}
+
+fn absence_misplaced(id: &str) -> String {
+    error_with(
+        "tasks.absence_misplaced",
+        422,
+        "an absence lies in the task tray of a person's account",
+        "Create the absence in the task tray of the person who is absent.",
+        json!({ "id": id }),
+    )
+}
+
+fn absence_dates(id: &str) -> String {
+    error_with(
+        "tasks.absence_dates",
+        422,
+        "an absence ends on or after the day it begins",
+        "Set `until` to the day of `from` or later.",
+        json!({ "id": id }),
+    )
+}
+
+/// Whether the account `writer` may not decide seats through an absence, as `carrier` (the
+/// module's account) reads it: a delegated account, and also one the carrier cannot read at all.
+/// The kernel keeps an invited agent's account where the module's account does not read it, so
+/// an unreadable writer counts as one; the carrier itself is never one.
+fn writer_is_agent(carrier: &dyn Host, writer: &str) -> bool {
+    writer != carrier.me() && carrier.get(writer).map_or(true, |v| is_delegated(&v))
+}
+
+/// Whether any of the accounts that wrote a change (`by` of a transaction entry: one or a list)
+/// is an invited agent (`writer_is_agent`), as the module's account reads them.
+fn written_by_agent(host: &dyn Host, by: &Value) -> bool {
+    let ids: Vec<&str> = match by {
+        Value::String(s) => vec![s.as_str()],
+        Value::Array(a) => a.iter().filter_map(Value::as_str).collect(),
+        _ => vec![],
+    };
+    ids.into_iter().any(|id| writer_is_agent(host, id))
+}
+
+/// The data rules of an absence on the end state of an order (from `checkTasks`, as the module's
+/// account): it lies in the task tray of a person's account (`tasks.absence_misplaced`), it ends
+/// on or after it begins (`tasks.absence_dates`), its deputy may stand in (`deputy_fault`,
+/// `tasks.deputy_invalid`), and no invited agent wrote it (`tasks.deputy_by_agent`): every
+/// attribute of an absence is one that decides a seat.
+fn check_absence(host: &dyn Host, entry: &Value, view: &Value, id: &str) -> Result<(), String> {
+    let Some(absence) = part(view, ABSENCE) else {
+        return Ok(());
+    };
+    let written = ["create", "update", "attach"]
+        .iter()
+        .any(|k| has_kind(entry, k));
+    if !written {
+        return Ok(());
+    }
+    if written_by_agent(host, &entry["by"]) {
+        return Err(deputy_by_agent(id));
+    }
+    let Some((_, holder)) = tray_of(host, view)? else {
+        return Err(absence_misplaced(id));
+    };
+    if !host.get(&holder).is_ok_and(|h| part(&h, ACCOUNT).is_some()) {
+        return Err(absence_misplaced(id));
+    }
+    if let (Some(from), Some(until)) = (day(absence.get("from")), day(absence.get("until")))
+        && until < from
+    {
+        return Err(absence_dates(id));
+    }
+    if let Some(deputy) = text(absence, "deputy")
+        && let Some(reason) = deputy_fault(host, deputy, &holder)
+    {
+        // decided on what the module's account reads; an object that is no account is not told
+        // apart from an unknown one (`onAbsence` has already answered by the writer's own view)
+        let reason = if reason == "not_account" {
+            "unknown"
+        } else {
+            reason
+        };
+        return Err(deputy_invalid(id, deputy, reason));
+    }
+    Ok(())
+}
+
+/// The running absences, each as `(tray room, deputy)` where it names a deputy and lies in a tray.
+fn running_deputies(host: &dyn Host) -> Result<Vec<(String, String)>, String> {
+    let mut out = vec![];
+    for id in query_ids(host, ABSENCE, RUNNING_WHERE, ABSENCES_MAX)? {
+        let Ok(view) = host.get(&id) else {
+            continue;
+        };
+        let Some(deputy) = part(&view, ABSENCE).and_then(|a| text(a, "deputy")) else {
+            continue;
+        };
+        if let Some((room, _)) = tray_of(host, &view)? {
+            out.push((room, deputy.to_string()));
+        }
+    }
+    Ok(out)
+}
+
+/// The seat and unseat operations that bring the seat `deputy` of the task tray `room` of
+/// `holder` to exactly the deputies of its running absences (`running`) that may stand in;
+/// deputies that may not (a deleted account, a group, …) are passed over. Empty when all holds.
+fn deputy_ops(
+    host: &dyn Host,
+    room: &str,
+    holder: &str,
+    running: &[(String, String)],
+) -> Result<Vec<Value>, String> {
+    let mut wanted: Vec<String> = running
+        .iter()
+        .filter(|(r, _)| r == room)
+        .map(|(_, d)| d.clone())
+        .collect();
+    wanted.sort();
+    wanted.dedup();
+    wanted.retain(|d| deputy_fault(host, d, holder).is_none());
+    let seated = host.seat_holders(room, SEAT_DEPUTY)?;
+    let mut ops = vec![];
+    for d in seated.iter().filter(|d| !wanted.contains(d)) {
+        ops.push(json!({ "op": "unseat", "room": room, "seat": SEAT_DEPUTY, "holder": d }));
+    }
+    for d in wanted.iter().filter(|d| !seated.contains(d)) {
+        ops.push(json!({ "op": "seat", "room": room, "seat": SEAT_DEPUTY, "holder": d }));
+    }
+    Ok(ops)
+}
+
+/// Hook `onAbsence` (after `create`, `update` and `delete` of `tasks:Absence`): reconciles the
+/// seat `deputy` of the absence's tray with the running absences at once, in the open order, as
+/// the module's account, so that an absence that begins today takes effect now and a shortened
+/// one ends now. A failure refuses writing the absence. An invited agent's order is refused
+/// before anything is seated (`tasks.deputy_by_agent`), and so is a deputy that may not stand in
+/// (`tasks.deputy_invalid`; the module's account decides, the reason tells the writer only of what
+/// it reads). The kernel lets the hook read an absence deleted in the order, so its deputy goes at
+/// once; one that cannot be read or lies in no tray is left to the hourly run and to `checkTasks`. Answers `{seated, unseated}` or
+/// `{skipped}`.
+pub fn on_absence(host: &dyn Host, params: &Value) -> Result<Value, String> {
+    let id = params["id"].as_str().ok_or_else(|| {
+        error(
+            "tasks.bad_params",
+            "the hook got no absence",
+            "onAbsence runs as a hook on writing an absence.",
+            json!({}),
+        )
+    })?;
+    let carrier = host.as_carrier("system")?;
+    let deleting = params["on"] == "delete";
+    if !deleting && writer_is_agent(&*carrier, &host.me()) {
+        return Err(deputy_by_agent(id));
+    }
+    let Ok(view) = carrier.get(id) else {
+        return Ok(json!({ "skipped": "gone" }));
+    };
+    let Some((room, holder)) = tray_of(&*carrier, &view)? else {
+        return Ok(json!({ "skipped": "no_tray" }));
+    };
+    if !deleting && let Some(deputy) = part(&view, ABSENCE).and_then(|a| text(a, "deputy")) {
+        // the module's account decides; the reason tells the writer only of what it reads
+        // itself (a person need not read the deputy's account to name it)
+        if let Some(reason) = deputy_fault(&*carrier, deputy, &holder) {
+            let told =
+                if reason == "not_account" || (reason != "holder" && host.get(deputy).is_err()) {
+                    "unknown"
+                } else {
+                    reason
+                };
+            return Err(deputy_invalid(id, deputy, told));
+        }
+    }
+    let running = running_deputies(&*carrier)?;
+    let ops = deputy_ops(&*carrier, &room, &holder, &running)?;
+    let count = |op: &str| ops.iter().filter(|o| o["op"] == op).count();
+    let out = json!({ "seated": count("seat"), "unseated": count("unseat") });
+    if !ops.is_empty() {
+        carrier.order(&Value::Array(ops))?;
+    }
+    Ok(out)
+}
+
+/// Schedule `syncDeputies` (hourly, as the module's account; any other identity gets
+/// `tasks.module_account_only`): for every tray with an absence that has begun and is not deleted
+/// yet, seats exactly the deputies of its running absences that may stand in and unseats the
+/// rest, one order per tray in the open order: seats are memberships, which the kernel does not
+/// let an explicit transaction write (`tx.unsupported`), so a refusal aborts the whole run and the
+/// next run repeats it. It looks at the state, not at what happened since the last run. A tray
+/// whose deputies cannot be read is named in `failed`. Answers `{trays, seated, unseated, failed}`.
+pub fn sync_deputies(host: &dyn Host) -> Result<Value, String> {
+    if !is_module_account(host) {
+        return Err(error_with(
+            "tasks.module_account_only",
+            422,
+            "syncDeputies runs only as the module's account",
+            "It runs hourly on its own; nothing to call.",
+            json!({}),
+        ));
+    }
+    let mut trays: Vec<(String, String)> = vec![];
+    for id in query_ids(host, ABSENCE, BEGUN_WHERE, ABSENCES_MAX)? {
+        let Ok(view) = host.get(&id) else {
+            continue;
+        };
+        if let Some(tray) = tray_of(host, &view)?
+            && !trays.contains(&tray)
+        {
+            trays.push(tray);
+        }
+    }
+    let running = running_deputies(host)?;
+    let (mut seated, mut unseated) = (0, 0);
+    let mut failed = vec![];
+    for (room, holder) in &trays {
+        let ops = match deputy_ops(host, room, holder, &running) {
+            Ok(ops) => ops,
+            Err(e) => {
+                failed.push(json!({ "room": room, "error": error_id(&e) }));
+                continue;
+            }
+        };
+        if ops.is_empty() {
+            continue;
+        }
+        let (s, u) = (
+            ops.iter().filter(|o| o["op"] == "seat").count(),
+            ops.iter().filter(|o| o["op"] == "unseat").count(),
+        );
+        // seating and unseating write memberships, which no explicit transaction can hold
+        // (`tx.unsupported`): the open order writes them; a refusal aborts the run, which the next
+        // one repeats
+        host.order(&Value::Array(ops))?;
+        seated += s;
+        unseated += u;
+    }
+    Ok(json!({ "trays": trays.len(), "seated": seated, "unseated": unseated, "failed": failed }))
+}
+
+/// The types of an object as `room_children` lists it.
+fn listed_types(item: &Value) -> Vec<&str> {
+    item["types"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|t| t.as_str().or_else(|| t["type"].as_str()))
+        .collect()
+}
+
+/// Whether an object in a tray room ends with the room as the kernel's: what `room_children`
+/// lists of it is a group (with its supertype `base:Carrier`), an assignment or a membership, the
+/// kinds the kernel itself does not count when it asks whether a room is empty. Seat groups, their
+/// assignments and memberships end with the room; any other group or assignment still needs its
+/// own right, so the transaction that deletes the room fails on it and leaves the room.
+fn ends_with_room(item: &Value) -> bool {
+    let types = listed_types(item);
+    types
+        .iter()
+        .any(|t| [GROUP_TYPE, ASSIGNMENT_TYPE, MEMBERSHIP_TYPE].contains(t))
+        && types
+            .iter()
+            .all(|t| [GROUP_TYPE, CARRIER_TYPE, ASSIGNMENT_TYPE, MEMBERSHIP_TYPE].contains(t))
+}
+
+/// Whether an object as `room_children` lists it carries nothing but an absence.
+fn only_absence(item: &Value) -> bool {
+    listed_types(item) == [ABSENCE]
+}
+
+/// Deletes the absences that ended more than 30 days ago (at most `EXPIRED_MAX` per run), each
+/// in a transaction of its own; only objects that carry nothing but the absence. It writes no seat:
+/// a refused seat in the open order would abort the whole run. Answers `(deleted, failed)`.
+fn delete_expired(host: &dyn Host) -> Result<(usize, Vec<Value>), String> {
+    let mut deleted = 0;
+    let mut failed = vec![];
+    let ids = query_ids(host, ABSENCE, EXPIRED_WHERE, EXPIRED_MAX)?;
+    if ids.is_empty() {
+        return Ok((0, failed));
+    }
+    for id in ids {
+        let Ok(view) = host.get(&id) else {
+            continue;
+        };
+        let alone = view["parts"]
+            .as_array()
+            .is_some_and(|p| p.iter().all(|x| x["type"] == ABSENCE));
+        if !alone {
+            continue;
+        }
+        // its deputy was unseated by the hourly run when it ended; one still seated makes the
+        // delete hook unseat inside the transaction, which the kernel refuses, so the absence is
+        // named in `failed` and goes once the hourly run has caught up
+        match write_alone(host, vec![json!({ "op": "delete", "id": id })]) {
+            Ok(()) => deleted += 1,
+            Err(TxFailure::Begin(e) | TxFailure::Write(e)) => {
+                failed.push(json!({ "id": id, "error": error_id(&e) }));
+            }
+        }
+    }
+    Ok((deleted, failed))
 }
 
 #[cfg(test)]

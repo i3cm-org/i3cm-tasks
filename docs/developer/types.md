@@ -34,9 +34,9 @@ deleted; `concerns`, `assignees`, `escalateTo` and `editor` hold nothing back in
 ([weak ends](#reference-ends)). See
 [operations](operations.md#freezeclosed).
 
-**Deleting another module's object** (since 0.8.0-alpha.3): deleting an object that carries types
-of other modules needs the right to delete it as a whole or one of those types, or that module's
-carrier; a task's rights alone never delete another module's object (`tasks.delete_reserved`,
+**Deleting another module's object** (since 0.9.0-alpha.1): the right to delete at the object's room
+decides, under the kernel's rule of transition; the module only refuses a delete that would take an
+open task the deleter cannot see (`tasks.open_task_hidden`,
 [operations](operations.md#ontaskdelete-object-hook)).
 
 **Deleting a template** (since 0.8.0-alpha.3) dissolves its series: `onTaskDelete` unlinks
@@ -363,18 +363,40 @@ adds the targets to `assignees` ([operations](operations.md#escalate)).
   modules' facets on tasks. They are not known on `tasks:Deadline`, and a node path of a view
   cannot name them (paths start with a name of the node's type, its supertypes or its host).
 
-## `tasks:Tray` (planned)
+## `tasks:Tray`
 
-Declared for the planned adaptation to kernel 0.12 (see
-[decision 0010](../decisions/0010-assignee-access-through-trays.md)); no operation declared in
-`module.ts` writes it yet. A facet (`@requires(base:Carrier)`) on an account or group: the two rooms
-the module would keep for that rights holder.
+A facet (`@requires(base:Carrier)`) on an account or group: the two rooms the module keeps for that
+holder under `tasks-trays` ([0016](../decisions/0016-trays-as-room-kinds-with-seats.md),
+[operations](operations.md#trays-since-090-alpha1)). Only the module's account writes it.
 
 | Attribute or end | Type | Meaning |
 |---|---|---|
 | `traySince` | `DateTime`, required, indexed | when the module set the trays up |
-| `taskRoom` | `Ref<base:Room>`, required; reverse end `taskRoomOf` (0..1) | room for tasks assigned to the holder |
-| `watchRoom` | `Ref<base:Room>`, required; reverse end `watchRoomOf` (0..1) | room for tasks that would be escalated to the holder |
+| `taskRoom` | `Ref<base:Room>`, required; reverse end `taskRoomOf` (0..1) | the task tray: a room of the kind `tasks:tray` and a folder; the kernel places the holder's assigned tasks in it |
+| `watchRoom` | `Ref<base:Room>`, required; reverse end `watchRoomOf` (0..1) | the watch room, of the kind `tasks:watch`; tasks the holder is an escalation target of |
+
+The room kinds (`roomKinds` in `module.ts`) declare the seats:
+
+| Kind | Served by | Seat | Profiles | Filled by |
+|---|---|---|---|---|
+| `tray` | `tasks:Tray.taskRoom`, folder | `holder` | `tasks:assignee`, `tasks:absenceOwner` | the module |
+| | | `deputy` | `tasks:deputy` | the module, while an absence runs |
+| `watch` | `tasks:Tray.watchRoom` | `holder` | `tasks:escalation` | the module |
+
+## `tasks:Absence`
+
+An object of its own (`@noFreeze`, `@noClone`) in its holder's task tray: a time a person is away.
+
+| Attribute | Type | Meaning |
+|---|---|---|
+| `from` | `LocalDate`, required, indexed | first day away, whole day in the tenant's time zone |
+| `until` | `LocalDate`, required, indexed | last day away, included |
+| `deputy` | `string`, optional | the ID of another account (not a group, not delegated) that reads the tray while the absence runs |
+
+Who writes it: the holder (`tasks:absenceOwner` on the seat), or an office with `tasks:absenceOffice`
+at `tasks-trays`. The rules are checked at the end of the order
+([operations](operations.md#absences-since-090-alpha1)). The module deletes absences that ended more
+than 30 days ago.
 
 ## `tasks:Deadline`
 

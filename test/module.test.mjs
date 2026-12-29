@@ -85,10 +85,26 @@ test("a commented-out condition does not count", () => {
   assert.deepEqual(profileFindings(commented), []);
 });
 
-test("every right names a room", () => {
-  const rights = [...block(moduleTs, "profiles").matchAll(/\{\s*sign:[^{}]*\}/g)].map((m) => m[0]);
-  assert.ok(rights.length > 0);
-  for (const r of rights) assert.match(r, /room:\s*"[^"]+"/, r);
+/** The profiles that name no room: those of the seats, which act at the room of the seat, and
+ *  those an administrator assigns at a room of the trays. */
+const ROOMLESS = ["assignee", "absenceOwner", "escalation", "deputy", "absenceOffice", "absenceReader"];
+
+/** The rights of one profile, as written. */
+function profileRights(name) {
+  const p = block(moduleTs, "profiles").match(new RegExp(`name:\\s*"${name}"[\\s\\S]*?\\] \\},`));
+  assert.ok(p, `the profile ${name} is declared`);
+  return [...p[0].matchAll(/\{\s*sign:[^{}]*\}/g)].map((m) => m[0]);
+}
+
+test("every right of the other profiles names a room; the profiles of the seats name none", () => {
+  for (const name of ["reader", "worker", "system"]) {
+    for (const r of profileRights(name)) assert.match(r, /room:\s*"[^"]+"/, `${name}: ${r}`);
+  }
+  for (const name of ROOMLESS) {
+    const rights = profileRights(name);
+    assert.ok(rights.length > 0, name);
+    for (const r of rights) assert.doesNotMatch(r, /\broom:/, `${name}: ${r}`);
+  }
 });
 
 test("workers neither place nor remove", () => {
@@ -97,17 +113,44 @@ test("workers neither place nor remove", () => {
   assert.doesNotMatch(worker[0], /"place"|"remove"/);
 });
 
-test("assignee and escalation act only at tasks-trays", () => {
-  const profiles = block(moduleTs, "profiles");
-  for (const name of ["assignee", "escalation"]) {
-    const p = profiles.match(new RegExp(`name:\\s*"${name}"[\\s\\S]*?\\] \\},`));
-    assert.ok(p, `the profile ${name} is declared`);
-    const rooms = [...p[0].matchAll(/room:\s*"([^"]+)"/g)].map((m) => m[1]);
-    assert.deepEqual([...new Set(rooms)], ["tasks-trays"], name);
+test("the profiles of the seats are flat, name only the module's types and reserve nothing", () => {
+  for (const name of ["assignee", "absenceOwner", "escalation", "deputy"]) {
+    const p = block(moduleTs, "profiles").match(new RegExp(`name:\\s*"${name}"[^\\n]*`))[0];
+    assert.doesNotMatch(p, /\bincludes\b/, name);
+    for (const r of profileRights(name)) {
+      assert.doesNotMatch(r, /"(grant|place|remove|delete|freeze)"|"\*"/, `${name}: ${r}`);
+      for (const t of r.match(/types:\s*\[([^\]]*)\]/)[1].matchAll(/"([^"]+)"/g)) {
+        assert.ok(t[1].startsWith("tasks:"), `${name}: ${t[1]}`);
+      }
+    }
+  }
+  // the deputy and the watch only read
+  for (const name of ["escalation", "deputy", "absenceReader"]) {
+    for (const r of profileRights(name)) assert.match(r, /art:\s*\["read"\]/, `${name}: ${r}`);
   }
 });
 
-test("every operation a hook runs is for hooks only, only onTaskStep, onTaskDelete, escalate and freezeClosed impersonate, none is a data source, setParent, trayRooms and hasParent are not declared", () => {
+test("the trays are room kinds with seats filled only by the module, and two placement rules fill them", () => {
+  const code = stripComments(moduleTs);
+  const kinds = code.match(/export const roomKinds[\s\S]*?\n\];/)[0];
+  assert.match(kinds, /name:\s*"tray",[\s\S]*?serves:\s*\{\s*type:\s*"tasks:Tray",\s*via:\s*"taskRoom"\s*\},\s*folder:\s*true/);
+  assert.match(kinds, /name:\s*"holder",[^\n]*profiles:\s*\["assignee", "absenceOwner"\],\s*fill:\s*"operation"/);
+  assert.match(kinds, /name:\s*"deputy",[^\n]*profiles:\s*\["deputy"\],\s*fill:\s*"operation"/);
+  assert.match(kinds, /name:\s*"watch",[\s\S]*?serves:\s*\{\s*type:\s*"tasks:Tray",\s*via:\s*"watchRoom"\s*\},\s*seats/);
+  assert.match(kinds, /profiles:\s*\["escalation"\],\s*fill:\s*"operation"/);
+  assert.doesNotMatch(kinds, /fill:\s*"grant"|single:/);
+  const placements = code.match(/export const placements[\s\S]*?\n\];/)[0];
+  assert.match(placements, /\{\s*name:\s*"tray",\s*type:\s*"tasks:Task",\s*on:\s*"assignees",\s*action:\s*"place",\s*target:\s*"assignees\.taskRoom",\s*fallback:\s*"@tasks"\s*\}/);
+  assert.match(placements, /\{\s*name:\s*"watch",\s*type:\s*"tasks:Task",\s*on:\s*"escalateTo",\s*action:\s*"place",\s*target:\s*"escalateTo\.watchRoom",\s*fallback:\s*"@tasks"\s*\}/);
+  // the kinds and the code name the same seats
+  const lib = readFileSync(root + "ops/logic/src/lib.rs", "utf8");
+  assert.match(lib, /pub const TRAY_KIND: &str = "tasks:tray";/);
+  assert.match(lib, /pub const WATCH_KIND: &str = "tasks:watch";/);
+  assert.match(lib, /pub const SEAT_HOLDER: &str = "holder";/);
+  assert.match(lib, /pub const SEAT_DEPUTY: &str = "deputy";/);
+});
+
+test("every operation a hook runs is for hooks only, only the named ones impersonate, none is a data source, setParent, trayRooms and hasParent are not declared", () => {
   const ops = entries(moduleTs, "operations");
   // whatever a hook or a lifecycle hook names, and nothing a schedule names
   const hooked = new Set([...stripComments(moduleTs).matchAll(/\bop:\s*"([^"]+)"/g)].map((m) => m[1]));
@@ -117,7 +160,7 @@ test("every operation a hook runs is for hooks only, only onTaskStep, onTaskDele
   assert.ok(scheduled.has("escalate"), "the schedule runs escalate");
   assert.ok(scheduled.has("freezeClosed"), "the schedule runs freezeClosed");
   for (const name of scheduled) hooked.delete(name);
-  for (const name of ["onTaskStep", "checkTasks", "onSeriesStart", "onSeriesEnd", "unlinkRoleSeries", "markOpenTasks", "migrateEscalations", "onTaskDelete"]) {
+  for (const name of ["onTaskStep", "checkTasks", "onSeriesStart", "onSeriesEnd", "unlinkRoleSeries", "markOpenTasks", "migrateEscalations", "onTaskDelete", "ensureTray", "trayForAccount", "setUpTrays", "onAbsence"]) {
     assert.ok(hooked.has(name), `${name} is run by a hook`);
   }
   for (const name of hooked) {
@@ -130,13 +173,18 @@ test("every operation a hook runs is for hooks only, only onTaskStep, onTaskDele
   // onTaskStep settles a task's state as the module's carrier; escalate only tells whether it
   // runs as the module's account; checkTasks only reads
   assert.match(ops.get("onTaskStep"), /impersonates:\s*\["system"\]/);
-  // escalate and freezeClosed only tell whether they run as the module's account
-  for (const name of ["escalate", "freezeClosed"]) {
+  // the hooks of the trays and the absences act as the module's account
+  for (const name of ["ensureTray", "trayForAccount", "onAbsence"]) {
+    assert.match(ops.get(name), /impersonates:\s*\["system"\]/, name);
+  }
+  // escalate, freezeClosed, syncDeputies and repairTrays only tell whether they run as the
+  // module's account
+  for (const name of ["escalate", "freezeClosed", "syncDeputies", "repairTrays"]) {
     assert.match(ops.get(name), /impersonates:\s*\["system"\]/, name);
     assert.doesNotMatch(ops.get(name), /\bhookOnly\b/, name);
   }
   for (const [name, def] of ops) {
-    if (!["onTaskStep", "onTaskDelete", "escalate", "freezeClosed"].includes(name)) assert.doesNotMatch(def, /\bimpersonates\b/, name);
+    if (!["onTaskStep", "onTaskDelete", "escalate", "freezeClosed", "ensureTray", "trayForAccount", "onAbsence", "syncDeputies", "repairTrays"].includes(name)) assert.doesNotMatch(def, /\bimpersonates\b/, name);
   }
   for (const name of ["onDone", "checkRule"]) assert.equal(ops.has(name), false, `${name} is gone`);
   assert.doesNotMatch(block(moduleTs, "operations"), /\bdataSource\b/);
@@ -146,12 +194,18 @@ test("every operation a hook runs is for hooks only, only onTaskStep, onTaskDele
   }
 });
 
-test("the module's account reads no rooms", () => {
-  const system = block(moduleTs, "profiles").match(/name:\s*"system"[\s\S]*?\] \},/);
-  assert.ok(system, "the profile system is declared");
+test("the module's account keeps the trays only at tasks-trays", () => {
+  const system = profileRights("system");
   // onTaskStep tells a module's carrier by base:Registered, read as the carrier of tasks
-  assert.match(system[0], /"base:Registered"/);
-  assert.doesNotMatch(system[0], /"base:Room"/);
+  assert.ok(system.some((r) => /"base:Registered"/.test(r)));
+  // rooms, placing, seating and absences only at tasks-trays
+  for (const r of system) {
+    if (/"base:Room"|"base:GroupMembership"|"place"|"grant"/.test(r) || (/"tasks:Absence"/.test(r) && /"create"|"write"/.test(r))) assert.match(r, /room:\s*"tasks-trays"/, r);
+  }
+  for (const [art, type] of [["create", "base:Room"], ["create", "base:Folder"], ["place", "*"], ["grant", "base:GroupMembership"], ["create", "tasks:Absence"]]) {
+    assert.ok(system.some((r) => r.includes(`"${art}"`) && r.includes(`"${type}"`)), `${art} ${type}`);
+  }
+  assert.ok(system.some((r) => /"create"/.test(r) && /"tasks:Tray"/.test(r) && /room:\s*"root"/.test(r)));
 });
 
 test("rooms, colour and version", () => {
@@ -165,7 +219,7 @@ test("rooms, colour and version", () => {
   assert.equal(version[1], cargo[1], "module.ts and ops/Cargo.toml name the same version");
 });
 
-test("one hook runs after every step of a task, before an update and a detach, at the end of the order, none at commit", () => {
+test("one hook runs after every step of a task, before an update, a detach and a link under a parent, at the end of the order, none at commit", () => {
   const hooks = block(moduleTs, "hooks");
   for (const on of ["create", "update", "attach", "detach"]) {
     assert.match(
@@ -175,23 +229,29 @@ test("one hook runs after every step of a task, before an update and a detach, a
     );
   }
   for (const end of ["parent", "subtasks"]) {
-    assert.match(
-      hooks,
-      new RegExp(`on:\\s*"link",\\s*end:\\s*"${end}",\\s*phase:\\s*"after",\\s*op:\\s*"onTaskStep"`),
-      end,
-    );
+    for (const phase of ["after", "before"]) {
+      assert.match(
+        hooks,
+        new RegExp(`on:\\s*"link",\\s*end:\\s*"${end}",\\s*phase:\\s*"${phase}",\\s*op:\\s*"onTaskStep"`),
+        `${end} ${phase}`,
+      );
+    }
   }
   assert.match(
     hooks,
     /\{\s*type:\s*"tasks:Task",\s*phase:\s*"transaction",\s*on:\s*\[[^\]]*"part"[^\]]*\],\s*op:\s*"checkTasks"\s*\}/,
   );
   assert.doesNotMatch(hooks, /phase:\s*"commit"/);
-  // the only `before` hooks: the checks on the state before an update, a detach and a delete
+  // the only `before` hooks: the checks on the state before an update, a detach, a link under a
+  // parent and a delete
   const before = [...hooks.matchAll(/\{[^{}]*phase:\s*"before"[^{}]*\}/g)].map((m) => m[0]);
-  assert.equal(before.length, 3);
-  assert.match(before[2], /type:\s*"tasks:Task",\s*on:\s*"delete",\s*phase:\s*"before",\s*op:\s*"onTaskDelete"/);
+  assert.equal(before.length, 5);
+  assert.match(before[4], /type:\s*"tasks:Task",\s*on:\s*"delete",\s*phase:\s*"before",\s*op:\s*"onTaskDelete"/);
   for (const [i, on] of ["update", "detach"].entries()) {
     assert.match(before[i], new RegExp(`type:\\s*"tasks:Task",\\s*on:\\s*"${on}",\\s*phase:\\s*"before",\\s*op:\\s*"onTaskStep"`));
+  }
+  for (const [i, end] of ["parent", "subtasks"].entries()) {
+    assert.match(before[i + 2], new RegExp(`type:\\s*"tasks:Task",\\s*on:\\s*"link",\\s*end:\\s*"${end}",\\s*phase:\\s*"before",\\s*op:\\s*"onTaskStep"`));
   }
 });
 
@@ -217,13 +277,13 @@ test("the upgrade converts escalatedAt of earlier versions last, after the other
   const hooks = block(moduleTs, "hooks");
   for (const on of ["activate", "upgrade"]) {
     const order = [...hooks.matchAll(new RegExp(`\\{\\s*on:\\s*"${on}",\\s*op:\\s*"([^"]+)"\\s*\\}`, "g"))].map((m) => m[1]);
-    assert.deepEqual(order, ["unlinkRoleSeries", "markOpenTasks", "migrateEscalations"], on);
+    assert.deepEqual(order, ["unlinkRoleSeries", "markOpenTasks", "setUpTrays", "migrateEscalations"], on);
   }
 });
 
-test("the module needs kernel 0.13.0-beta.2 and its features clone, blockers and weak-references", () => {
-  assert.match(stripComments(moduleTs), /minKernel:\s*"0\.13\.0-beta\.2"/);
-  assert.match(stripComments(moduleTs), /kernelFeatures:\s*\["clone",\s*"blockers",\s*"weak-references"\]/);
+test("the module needs kernel 0.13.0-beta.5 or later with room kinds, seats and folders", () => {
+  assert.match(stripComments(moduleTs), /minKernel:\s*"0\.13\.0-beta\.5"/);
+  assert.match(stripComments(moduleTs), /kernelFeatures:\s*\["clone",\s*"blockers",\s*"weak-references",\s*"room-kinds",\s*"seats",\s*"folders"\]/);
 });
 
 test("a task's links to people and objects are weak; its own structure is not", () => {
@@ -351,11 +411,12 @@ test("closed trees are frozen hourly by the module's account, with freeze only o
   const rights = (name) => profiles.match(new RegExp(`name:\\s*"${name}"[\\s\\S]*?\\] \\},`))[0];
   const freeze = [...rights("system").matchAll(/\{[^{}]*"freeze"[^{}]*\}/g)].map((m) => m[0]);
   assert.equal(freeze.length, 2);
+  // a right on the room alone, only at the module's rooms; the code freezes only closed trees
   for (const [i, room] of ["tasks", "tasks-trays"].entries()) {
-    assert.match(freeze[i], new RegExp(`art:\\s*\\["freeze"\\],\\s*types:\\s*\\["tasks:Task", "tasks:Deadline", "tasks:Escalation"\\],\\s*room:\\s*"${room}"`));
+    assert.match(freeze[i], new RegExp(`art:\\s*\\["delete", "freeze"\\],\\s*(types:\\s*\\["\\*"\\],\\s*)?room:\\s*"${room}"`));
   }
   // nobody else is given freeze by this module
-  for (const name of ["reader", "worker", "assignee", "escalation"]) assert.doesNotMatch(rights(name), /"freeze"/, name);
+  for (const name of ["reader", "worker", ...ROOMLESS]) assert.doesNotMatch(rights(name), /"freeze"/, name);
 });
 
 test("the candidates of freezeClosed are the named filter freezeCandidates, worded as the code's FREEZE_WHERE", () => {
@@ -376,19 +437,21 @@ test("deleting a task runs onTaskDelete before and after the delete", () => {
   assert.match(hooks, /\{\s*type:\s*"tasks:Task",\s*on:\s*"delete",\s*phase:\s*"after",\s*op:\s*"onTaskDelete"\s*\}/);
 });
 
-test("delete of the workers and freeze are given only at the module's rooms, never at root", () => {
+test("delete on the room alone and freeze are given only at the module's rooms, never at root; workers delete only at tasks", () => {
   const profiles = block(moduleTs, "profiles");
   const rights = (name) => [...profiles.match(new RegExp(`name:\\s*"${name}"[\\s\\S]*?\\] \\},`))[0].matchAll(/\{\s*sign:[^{}]*\}/g)].map((m) => m[0]);
-  for (const name of ["reader", "worker", "assignee", "escalation", "system"]) {
+  for (const name of ["reader", "worker", ...ROOMLESS, "system"]) {
     for (const r of rights(name)) {
       if (/"freeze"/.test(r)) assert.match(r, /room:\s*"tasks(-trays)?"/, `${name}: ${r}`);
-      if (name !== "system" && /"delete"/.test(r)) assert.match(r, /room:\s*"tasks(-trays)?"/, `${name}: ${r}`);
+      if (name !== "system" && /"delete"/.test(r)) assert.match(r, /room:\s*"tasks"/, `${name}: ${r}`);
+      // a right without types is a right on the room: never at root
+      if (!/types:/.test(r) || (/types:\s*\["\*"\]/.test(r) && !/"place"/.test(r))) assert.match(r, /room:\s*"tasks(-trays)?"/, `${name}: ${r}`);
     }
   }
-  // the worker deletes all four types in both rooms
-  for (const room of ["tasks", "tasks-trays"]) {
-    assert.ok(rights("worker").some((r) => /art:\s*\["delete"\]/.test(r) && r.includes(`room: "${room}"`) && /"tasks:Task", "tasks:Deadline", "tasks:Open", "tasks:Escalation"/.test(r)), room);
-  }
+  // the worker deletes on the room at tasks, and its four types there to detach them
+  assert.ok(rights("worker").some((r) => /art:\s*\["delete"\],\s*(types:\s*\["\*"\],\s*)?room:\s*"tasks"/.test(r)));
+  assert.ok(rights("worker").some((r) => /art:\s*\["delete"\]/.test(r) && r.includes(`room: "tasks"`) && /"tasks:Task", "tasks:Deadline", "tasks:Open", "tasks:Escalation"/.test(r)));
+  assert.ok(!rights("worker").some((r) => r.includes(`room: "tasks-trays"`)));
   // the module's account attaches and detaches the marker and the record at tasks in any room
   assert.ok(rights("system").some((r) => /art:\s*\["create", "delete"\],\s*types:\s*\["tasks:Open", "tasks:Escalation"\],\s*room:\s*"root"/.test(r)));
 });

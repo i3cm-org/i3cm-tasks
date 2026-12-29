@@ -22,7 +22,8 @@ jobs:
       rust-toolchain: stable
       typecat: true
       lint-command: node --test test/module.test.mjs   # the module declaration, read as text
-      kernel-ref: v0.13.0-beta.2      # the kernel ref the module is built against
+      # the kernel ref the module is built against (a release pins the kernel's tag)
+      kernel-ref: v0.13.0-beta.5
 
   release:
     needs: ci

@@ -3,6 +3,101 @@
 Notable changes per version of the `tasks` module, newest first. i3cm is not stable before 1.0;
 read the entry of every version you skip.
 
+## 0.9.0-alpha.1 (2026-12-29) — trays: assigning gives access again; absences with a deputy
+
+Needs kernel 0.13.0-beta.5 or later with the features `clone`, `blockers`, `weak-references`,
+`room-kinds`, `seats` and `folders`; an older kernel refuses the install
+([0016](docs/decisions/0016-trays-as-room-kinds-with-seats.md)). The component binds the kernel
+interface with `seat-holders`, `seats-of` and `may-caller`.
+
+**Known gaps:**
+
+- `tasks:worker` and `tasks:system` are meant to hold rights on the room alone (`delete`, `freeze`
+  without `types`). The kernel still requires `types` in every right, so until it reads rights on
+  the room alone these rights name every type (`types: ["*"]`).
+- The kernel writes no rooms, seats, assignments or memberships inside an explicit transaction
+  (`tx.unsupported`). An order run in an explicit transaction that gives a holder its first tray (a
+  first assignment of a group or an agent, a new person account) fails with `tasks.tray_failed`;
+  run such an order outside a transaction. The same holds for writing or deleting an absence that
+  seats or unseats a deputy at once (`tx.unsupported` from `onAbsence`). The module's schedules seat
+  and delete rooms only in their open order.
+- An invited agent's account lies where the module's account does not read it. Such an agent gets
+  no tray, and any account the module's account cannot read counts as an invited agent when it
+  writes an absence.
+
+- **Trays.** The module declares the room kinds `tray` and `watch` and the placement rules `tray`
+  and `watch`. Every holder of tasks gets two rooms under `tasks-trays`: a task tray (also a folder)
+  and a watch room, recorded in `tasks:Tray`, with the holder seated on the seat `holder` of both.
+  The kernel places a task into the tray of each assignee and the watch room of each escalation
+  target. An assignee reads and writes its tasks again, an escalation target reads them.
+- Trays are set up for a person account when it is created (`trayForAccount`), for any other holder
+  at its first link as an assignee or escalation target (`ensureTray`), and on activate and upgrade
+  for every person account and every holder of an open task (`setUpTrays`, in sections, ends at once
+  from 0.9.0-alpha.1). An account an agent acts for on behalf of a person gets no tray. A holder too
+  big for one order (more than about 540 tasks to place) or one the module's account cannot read is
+  left out of the upgrade and named in its answer (`oversized`, `failed`) instead of failing it: a
+  failed upgrade would lock the module in the tenant. Such a holder has no tray and does not reach
+  its tasks through one until it gets one: the next assignment tries again in the assigning order,
+  which may be refused for the same size (`tasks.tray_failed`); `repairTrays` names it under
+  `oversized` every day. Known gap, to be closed with a tray set up in steps.
+- **Profiles.** `tasks:assignee` and `tasks:escalation` name no room any more: they act at the room
+  of their seat. New profiles `tasks:absenceOwner`, `tasks:deputy`, `tasks:absenceOffice` and
+  `tasks:absenceReader`. `tasks:worker` deletes on the room `tasks` only, no longer in
+  `tasks-trays`. The module's account creates rooms and folders, places, seats and deletes in
+  `tasks-trays`, deletes and freezes on the rooms `tasks` and `tasks-trays`, and reads the account
+  types, groups, delegations and absences everywhere.
+- **Behaviour change:** deleting an object of another module with its task is no longer refused by
+  the module (the error `tasks.delete_reserved` is gone); the right to delete at the room decides.
+  A task hidden from the deleter still blocks (`tasks.open_task_hidden`).
+- **Absences.** New type `tasks:Absence` (`from`, `until`, whole days inclusive; optional `deputy`,
+  an account's ID), lying in its holder's task tray. While it runs, the deputy sits on the seat
+  `deputy` of that tray and reads it. Synced when an absence is written (`onAbsence`) and every hour
+  (`syncDeputies`). An absence counts only as an object of its own, lying in exactly one room, the
+  task tray. The order is refused with `tasks.deputy_invalid` (the holder itself, a group, a
+  delegated account, or no account the module's account knows; the reason names only what the
+  writer reads itself, so a person names a deputy whose account it does not read), `tasks.deputy_by_agent` (written by an
+  agent acting for a person, or by any account the module's account cannot read; such an agent
+  writes no absence at all), `tasks.absence_misplaced` (not alone in a person's task tray) or
+  `tasks.absence_dates` (`until` before `from`). The daily repair deletes absences that ended more
+  than 30 days ago.
+- The daily repair (`repairTrays`) also deletes the rooms of holders that are gone together with the
+  absences left in them; the seat groups and their assignments end with the rooms. It is refused
+  for any identity but the module's account with `tasks.module_account_only` (422).
+- **Hardening: ends that hold at most one object.** Kernels before 0.13.0-beta.5 checked the
+  cardinality of a reference end only at the end of an order; the kernel this version needs checks
+  it at the link, so no hook sees two objects there. As a second line, the module no longer reads
+  the first of several objects at such an end as the one: it refuses with the new error
+  `tasks.end_ambiguous` (409, `params`: `id`, `end`). This covers the template and
+  current occurrence of a series (`complete`, `advance`, `adoptSeries`, `onTaskStep`,
+  `freezeClosed`), the parent of a task (`onTaskStep`, `checkTasks`), the series of an occurrence
+  when its template is deleted (`onTaskDelete`, which otherwise never stands in the way of the
+  delete) and the holder of a task tray (`onAbsence`, `checkTasks`, `syncDeputies`,
+  `repairTrays`). No exploitable path was found in earlier versions; see
+  [operations](docs/developer/operations.md#ends-that-hold-at-most-one-object).
+- **Fix: subtasks created under another module's task at once.** A task created as a part of a whole
+  in the create itself (`create` with `sameWholeAs`, or a clone of a subtask) is linked to its parent
+  without a link hook, so the check that a task at another module's object takes no subtasks did not
+  run. The create hook now checks the parent too (`tasks.subtask_not_allowed`).
+- **Hardening: subtasks deleted with their parent.** The kernel deletes the parts of a whole with
+  it and runs no `delete` hook for them; a part lies in the rooms of its whole, where the whole's
+  rights reach it. Two module checks now cover that:
+  - A new `before` hook on links at `parent` and `subtasks` refuses hanging an existing task under a
+    parent that the identity may delete while it may not delete the task itself, with the new error
+    `tasks.part_not_deletable` (422, `params`: `id`, `parent`). New tasks (`create` with
+    `sameWholeAs`, clones, a link naming the task by its local name in the order that creates it)
+    are not checked; an id in any spelling the kernel reads (capitals, without hyphens, braced,
+    `urn:uuid:`) counts as the id. The kernel already asks `place` in every room of the parent where the task
+    does not lie yet, so the module's own profiles (workers do not place) never reached this; it
+    closes the path for identities that hold `place` and `delete` at a room from elsewhere (another
+    module's profile, an administrator's assignment).
+  - Deleting an object whose task the deleter cannot see is refused with
+    `tasks.open_task_hidden` also when an open subtask at any level below it is hidden from the
+    deleter (before, only the object's own task counted); see
+    [operations](docs/developer/operations.md#ontaskdelete-object-hook).
+  **Behaviour change:** an identity that may delete the parent but not the existing task can no
+  longer hang the task under that parent; it asks someone who may delete the task, or uses a
+  parent it may not delete either.
+
 ## 0.8.0-alpha.8 (2026-12-26) — the work page has an icon
 
 Needs kernel 0.13.0-beta.2 or later with the features `clone`, `blockers` and `weak-references`,
