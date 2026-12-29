@@ -29,7 +29,7 @@ The kernel's documentation explains the concepts these pages build on:
 
 ## State
 
-These pages describe module version 0.9.0-alpha.1 (unreleased), a pre-release for kernel
+These pages describe module version 0.9.0-alpha.1, a pre-release for kernel
 0.13.0-beta.5 or later (features `clone`, `blockers`, `weak-references`, `room-kinds`, `seats` and
 `folders`; see the [CHANGELOG](../CHANGELOG.md)). Since 0.7.0 other
 modules attach tasks to their objects ([Tasks from other modules](developer/types.md#tasks-from-other-modules)),

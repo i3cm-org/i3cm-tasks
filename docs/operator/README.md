@@ -313,7 +313,7 @@ of each series generator catches up on what is due.
 
 ## Trays (0.9.0-alpha.1)
 
-0.9.0-alpha.1 (not released yet) needs the kernel 0.13.0-beta.5 or later with the features
+0.9.0-alpha.1 needs the kernel 0.13.0-beta.5 or later with the features
 `room-kinds`, `seats` and `folders`; an older kernel refuses the install. It builds the trays
 ([0010](../decisions/0010-assignee-access-through-trays.md),
 [0016](../decisions/0016-trays-as-room-kinds-with-seats.md)):

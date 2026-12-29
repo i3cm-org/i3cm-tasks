@@ -1,7 +1,6 @@
 // i3cm:module@0.13.0. Below this header, byte for byte: wit/module.wit of i3cm-org/i3cm-base
-// at commit 4b95692b0f75bc37e2a08414ed1203bbb696fb89 (the kernel's 0.13.0-beta.5 release commit, before
-// its tag), the WIT of kernel 0.13.0 with `seat-holders`, `seats-of`, `may-caller` and `get-with`.
-// Replace it with the kernel's file of the tag a release builds against.
+// at tag v0.13.0-beta.5, the WIT of kernel 0.13.0 with `seat-holders`, `seats-of`, `may-caller` and
+// `get-with`. Replace it with the kernel's file of the tag a release builds against.
 
 package i3cm:module@0.13.0;
 
