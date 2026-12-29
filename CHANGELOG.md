@@ -18,8 +18,9 @@ interface with `seat-holders`, `seats-of` and `may-caller`.
 - The kernel writes no rooms, seats, assignments or memberships inside an explicit transaction
   (`tx.unsupported`). An order run in an explicit transaction that gives a holder its first tray (a
   first assignment of a group or an agent, a new person account) fails with `tasks.tray_failed`;
-  run such an order outside a transaction. The module itself seats and deletes rooms only in its
-  open order.
+  run such an order outside a transaction. The same holds for writing or deleting an absence that
+  seats or unseats a deputy at once (`tx.unsupported` from `onAbsence`). The module's schedules seat
+  and delete rooms only in their open order.
 - An invited agent's account lies where the module's account does not read it. Such an agent gets
   no tray, and any account the module's account cannot read counts as an invited agent when it
   writes an absence.
@@ -35,8 +36,10 @@ interface with `seat-holders`, `seats-of` and `may-caller`.
   from 0.9.0-alpha.1). An account an agent acts for on behalf of a person gets no tray. A holder too
   big for one order (more than about 540 tasks to place) or one the module's account cannot read is
   left out of the upgrade and named in its answer (`oversized`, `failed`) instead of failing it: a
-  failed upgrade would lock the module in the tenant. Such a holder gets its tray at its next
-  assignment.
+  failed upgrade would lock the module in the tenant. Such a holder has no tray and does not reach
+  its tasks through one until it gets one: the next assignment tries again in the assigning order,
+  which may be refused for the same size (`tasks.tray_failed`); `repairTrays` names it under
+  `oversized` every day. Known gap, to be closed with a tray set up in steps.
 - **Profiles.** `tasks:assignee` and `tasks:escalation` name no room any more: they act at the room
   of their seat. New profiles `tasks:absenceOwner`, `tasks:deputy`, `tasks:absenceOffice` and
   `tasks:absenceReader`. `tasks:worker` deletes on the room `tasks` only, no longer in
@@ -51,7 +54,8 @@ interface with `seat-holders`, `seats-of` and `may-caller`.
   `deputy` of that tray and reads it. Synced when an absence is written (`onAbsence`) and every hour
   (`syncDeputies`). An absence counts only as an object of its own, lying in exactly one room, the
   task tray. The order is refused with `tasks.deputy_invalid` (the holder itself, a group, a
-  delegated account, or an account unknown to the writer), `tasks.deputy_by_agent` (written by an
+  delegated account, or no account the module's account knows; the reason names only what the
+  writer reads itself, so a person names a deputy whose account it does not read), `tasks.deputy_by_agent` (written by an
   agent acting for a person, or by any account the module's account cannot read; such an agent
   writes no absence at all), `tasks.absence_misplaced` (not alone in a person's task tray) or
   `tasks.absence_dates` (`until` before `from`). The daily repair deletes absences that ended more

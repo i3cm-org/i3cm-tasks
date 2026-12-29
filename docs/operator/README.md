@@ -326,8 +326,9 @@ of each series generator catches up on what is due.
   the background, in batches; until it has finished, the new access does not yet reach every existing
   task. A holder too big for one order (more than about 540 tasks to place) or one the module's account
   cannot read is left out and named in the hook's answer (`oversized`, `failed`) rather than failing
-  the upgrade; it gets its tray at its next assignment. An upgrade from 0.9.0-alpha.1 or later does
-  nothing here.
+  the upgrade. It has no tray until one is set up: its next assignment tries again and may be refused
+  for the same size, and `repairTrays` names it under `oversized` every day. An upgrade from
+  0.9.0-alpha.1 or later does nothing here.
 - **New schedules:** `syncDeputies` hourly (seats and unseats the deputies of running absences, one
   order per tray) and `repairTrays` daily (removes the rooms of accounts and groups that no
   longer exist, with the absences left in them, and absences that ended more than 30 days ago).

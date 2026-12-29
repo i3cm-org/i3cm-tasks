@@ -10529,6 +10529,9 @@ fn an_existing_task_named_by_its_id_in_another_spelling_is_still_checked() {
         );
     }
     assert_eq!(canonical_uuid("new-task"), None);
+    // a local name with characters beyond ASCII is no id, and no reason to fail
+    assert_eq!(canonical_uuid("teilaufgäbe"), None);
+    assert_eq!(canonical_uuid("urn:uuid:ä"), None);
     assert_eq!(canonical_uuid(&x.to_uppercase()).as_deref(), Some(x));
 }
 
@@ -11900,7 +11903,7 @@ fn a_running_absence_seats_its_deputy_and_its_end_unseats_it() {
     // the last day is included
     set_today(&k, "2026-11-28");
     assert_eq!(sync(&k)["unseated"], 0);
-    // ended: the deputy goes, in a transaction of its own
+    // ended: the deputy goes, in the open order
     set_today(&k, "2026-11-29");
     assert_eq!(sync(&k)["unseated"], 1);
     assert!(k.seated(&tray, SEAT_DEPUTY).is_empty());

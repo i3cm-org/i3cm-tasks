@@ -39,8 +39,8 @@ pub const GENERATOR_RULE: &str = "FREQ=HOURLY";
 /// Cost budget of one order the tray migration and `repairTrays` write: about the number of
 /// objects one order may write and place within the kernel's deadline of 10 s.
 pub const CHUNK_COST: usize = 400;
-/// Above this cost a holder gets no tray from `repairTrays` (`oversized`), and the tray migration
-/// fails before writing; between `CHUNK_COST` and this, one is written alone. Derived from the
+/// Above this cost a holder gets no tray from `repairTrays` or the tray migration (`oversized`);
+/// between `CHUNK_COST` and this, one is written alone. Derived from the
 /// budget until the server has measured how much one order can write; raise it only after that
 /// measurement.
 pub const OVERSIZED: usize = CHUNK_COST * 7 / 5;
@@ -1478,10 +1478,10 @@ fn check_link_before(host: &dyn Host, params: &Value, id: &str) -> Result<(), St
 /// as a local name.
 fn canonical_uuid(text: &str) -> Option<String> {
     let t = text.trim();
-    let t = if t.len() > 9 && t[..9].eq_ignore_ascii_case("urn:uuid:") {
-        &t[9..]
-    } else {
-        t
+    // by bytes only where they are ASCII: a local name may hold any character
+    let t = match t.get(..9) {
+        Some(p) if t.len() > 9 && p.eq_ignore_ascii_case("urn:uuid:") => &t[9..],
+        _ => t,
     };
     let t = t
         .strip_prefix('{')
@@ -4421,8 +4421,8 @@ fn keeps_trays(from: &Value) -> bool {
 ///   holder whose tray alone exceeds the budget gets a section of its own; one above `OVERSIZED`
 ///   is left out and named in `oversized` (`[{holder, placements}]`), and one the carrier cannot
 ///   read in `failed` (`[{holder, error}]`), both only when not empty: a failed lifecycle hook
-///   would lock the module in the tenant. Such a holder gets its tray at its next assignment
-///   (`ensureTray`) or from `repairTrays`.
+///   would lock the module in the tenant. Such a holder has no tray until its next assignment
+///   (`ensureTray`) sets one up, which may fail for the same size; `repairTrays` names it daily.
 ///
 /// Writes no task. Kernel errors of the orders come back unchanged, with `params.holder`.
 pub fn set_up_trays(host: &dyn Host, params: &Value) -> Result<Value, String> {
@@ -4954,8 +4954,9 @@ fn deputy_ops(
 /// the module's account, so that an absence that begins today takes effect now and a shortened
 /// one ends now. A failure refuses writing the absence. An invited agent's order is refused
 /// before anything is seated (`tasks.deputy_by_agent`), and so is a deputy that may not stand in
-/// (`tasks.deputy_invalid`). An absence the module's account can no longer read (deleted) or that
-/// lies in no tray is left to the hourly run and to `checkTasks`. Answers `{seated, unseated}` or
+/// (`tasks.deputy_invalid`; the module's account decides, the reason tells the writer only of what
+/// it reads). The kernel lets the hook read an absence deleted in the order, so its deputy goes at
+/// once; one that cannot be read or lies in no tray is left to the hourly run and to `checkTasks`. Answers `{seated, unseated}` or
 /// `{skipped}`.
 pub fn on_absence(host: &dyn Host, params: &Value) -> Result<Value, String> {
     let id = params["id"].as_str().ok_or_else(|| {
@@ -5087,8 +5088,8 @@ fn only_absence(item: &Value) -> bool {
 }
 
 /// Deletes the absences that ended more than 30 days ago (at most `EXPIRED_MAX` per run), each
-/// in a transaction of its own after its tray is reconciled once more; only objects that carry
-/// nothing but the absence. Answers `(deleted, failed)`.
+/// in a transaction of its own; only objects that carry nothing but the absence. It writes no seat:
+/// a refused seat in the open order would abort the whole run. Answers `(deleted, failed)`.
 fn delete_expired(host: &dyn Host) -> Result<(usize, Vec<Value>), String> {
     let mut deleted = 0;
     let mut failed = vec![];
@@ -5096,7 +5097,6 @@ fn delete_expired(host: &dyn Host) -> Result<(usize, Vec<Value>), String> {
     if ids.is_empty() {
         return Ok((0, failed));
     }
-    let running = running_deputies(host)?;
     for id in ids {
         let Ok(view) = host.get(&id) else {
             continue;
@@ -5107,14 +5107,9 @@ fn delete_expired(host: &dyn Host) -> Result<(usize, Vec<Value>), String> {
         if !alone {
             continue;
         }
-        // the deputies of its tray first, in the open order (memberships cannot be written in an
-        // explicit transaction); then the absence alone in a transaction of its own
-        if let Some((room, holder)) = tray_of(host, &view)? {
-            let seats = deputy_ops(host, &room, &holder, &running)?;
-            if !seats.is_empty() {
-                host.order(&Value::Array(seats))?;
-            }
-        }
+        // its deputy was unseated by the hourly run when it ended; one still seated makes the
+        // delete hook unseat inside the transaction, which the kernel refuses, so the absence is
+        // named in `failed` and goes once the hourly run has caught up
         match write_alone(host, vec![json!({ "op": "delete", "id": id })]) {
             Ok(()) => deleted += 1,
             Err(TxFailure::Begin(e) | TxFailure::Write(e)) => {
