@@ -24,7 +24,7 @@ jobs:
       lint-command: node --test test/module.test.mjs   # the module declaration, read as text
       # the kernel ref the module is built against: the kernel commit with room kinds and seats,
       # until its tag v0.13.0-beta.5 exists (a release pins the tag)
-      kernel-ref: 175b6e3e7e1964c2f9c261fba1e97bf1c241d2ad
+      kernel-ref: 4b95692b0f75bc37e2a08414ed1203bbb696fb89
 
   release:
     needs: ci

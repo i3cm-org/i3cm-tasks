@@ -1,6 +1,6 @@
 // i3cm:module@0.13.0. Below this header, byte for byte: wit/module.wit of i3cm-org/i3cm-base
-// at commit 175b6e3e7e1964c2f9c261fba1e97bf1c241d2ad (the kernel with room kinds and seats, before
-// its tag v0.13.0-beta.5), the WIT of kernel 0.13.0 with `seat-holders`, `seats-of` and `may-caller`.
+// at commit 4b95692b0f75bc37e2a08414ed1203bbb696fb89 (the kernel's 0.13.0-beta.5 release commit, before
+// its tag), the WIT of kernel 0.13.0 with `seat-holders`, `seats-of`, `may-caller` and `get-with`.
 // Replace it with the kernel's file of the tag a release builds against.
 
 package i3cm:module@0.13.0;
@@ -10,8 +10,9 @@ package i3cm:module@0.13.0;
 /// 0.13.0 (kernel 0.13) adds explicit transactions for module code: `begin-transaction`,
 /// `end-transaction`, `rollback-transaction`, `transaction-lock` and `transactions`, and `order` takes
 /// `"transaction": "<id>"`; it also adds `fail`, a failed attempt of processing work, and
-/// `may-with`, `may` with options (`exceptOwn`), and `blockers`, what would stand in the way of a
-/// delete; with the kernel feature `seats` also `seat-holders`, `seats-of` and `may-caller`. The kernel
+/// `may-with`, `may` with options (`exceptOwn`), `blockers`, what would stand in the way of a
+/// delete, and `get-with`, `get` with a choice of reference ends; with the kernel feature `seats`
+/// also `seat-holders`, `seats-of` and `may-caller`. The kernel
 /// still runs components built against 0.12 (`wit/compat/module-0.12.0.wit`), 0.11, 0.10, 0.9,
 /// 0.8, 0.7 and 0.6.
 ///
@@ -368,6 +369,13 @@ interface host {
     /// report another attempt, take the lock anew. Answers `{"attempts", "retries", "failed",
     /// "counted", "failureType", "retryAfter"}`. Not on a read-only handle.
     fail: func(id: string, request: string) -> result<string, string>;
+    /// `get` with options (0.13.0, added after 0.13.0-beta.4): `options` is JSON
+    /// `{"ends": ["<end>", ...]}` (an empty string is `{}`). `ends` names the reference ends
+    /// `references` reports: only those (each as `get` reports it, at most 100 targets; a name
+    /// the object does not have is left out), none for an empty list; without `ends`, all filled
+    /// ends as `get`. Malformed options are `module.bad_get_options`. Naming fewer ends reads
+    /// less: each end costs its targets' read checks.
+    get-with: func(id: string, options: string) -> result<string, string>;
   }
 }
 
