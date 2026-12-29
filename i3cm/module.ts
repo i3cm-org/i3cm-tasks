@@ -222,6 +222,11 @@ export const hooks: HookDef[] = [
    *  the writer may read; `escalatedAt` is set only to the value it has. */
   { type: "tasks:Task", on: "update", phase: "before", op: "onTaskStep" },
   { type: "tasks:Task", on: "detach", phase: "before", op: "onTaskStep" },
+  /** Before a link at `parent` and `subtasks`, on the state before it: an existing task is not hung
+   *  under a parent the identity may delete while it may not delete the task itself (a part goes
+   *  with its whole, without a delete hook of its own). */
+  { type: "tasks:Task", on: "link", end: "parent", phase: "before", op: "onTaskStep" },
+  { type: "tasks:Task", on: "link", end: "subtasks", phase: "before", op: "onTaskStep" },
   { type: "tasks:Task", phase: "transaction", on: ["create", "update", "attach", "detach", "link", "part"], op: "checkTasks" },
   /** Before deleting an object that carries a task: an open task the deleter cannot see holds its
    *  object back; otherwise who may delete at a room deletes the object as a whole. After a

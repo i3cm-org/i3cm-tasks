@@ -62,6 +62,24 @@ refuses both rules (`placement.bad_target`, reason `unknown end`).
   in the create itself (`create` with `sameWholeAs`, or a clone of a subtask) is linked to its parent
   without a link hook, so the check that a task at another module's object takes no subtasks did not
   run. The create hook now checks the parent too (`tasks.subtask_not_allowed`).
+- **Hardening: subtasks deleted with their parent.** The kernel deletes the parts of a whole with
+  it and runs no `delete` hook for them; a part lies in the rooms of its whole, where the whole's
+  rights reach it. Two module checks now cover that:
+  - A new `before` hook on links at `parent` and `subtasks` refuses hanging an existing task under a
+    parent that the identity may delete while it may not delete the task itself, with the new error
+    `tasks.part_not_deletable` (422, `params`: `id`, `parent`). New tasks (`create` with
+    `sameWholeAs`, clones, a link naming the task by its local name in the order that creates it)
+    are not checked. The kernel already asks `place` in every room of the parent where the task
+    does not lie yet, so the module's own profiles (workers do not place) never reached this; it
+    closes the path for identities that hold `place` and `delete` at a room from elsewhere (another
+    module's profile, an administrator's assignment).
+  - Deleting an object whose task the deleter cannot see is refused with
+    `tasks.open_task_hidden` also when an open subtask at any level below it is hidden from the
+    deleter (before, only the object's own task counted); see
+    [operations](docs/developer/operations.md#ontaskdelete-object-hook).
+  **Behaviour change:** an identity that may delete the parent but not the existing task can no
+  longer hang the task under that parent; it asks someone who may delete the task, or uses a
+  parent it may not delete either.
 
 ## 0.8.0-alpha.8 (2026-12-26) — the work page has an icon
 

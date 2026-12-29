@@ -13,7 +13,7 @@ code is in the kernel's
 | `escalate` | the schedule, hourly, as `tasks:system` only (`impersonates: ["system"]`, to tell that identity) | `escalate` |
 | `freezeClosed` | the schedule, hourly, as `tasks:system` only (`impersonates: ["system"]`, to tell that identity) | `freeze_closed` |
 | `onTaskDelete` | object hook only (`hookOnly`, `impersonates: ["system"]`, to read the object and the deleter's account also as the module's account, and to ask the kernel's `blockers` as it after a template is deleted): `tasks:Task`, phases `before` and `after`, on `delete` | `on_task_delete` |
-| `onTaskStep` | object hook only (`hookOnly`, `impersonates: ["system"]`): `tasks:Task`, phase `after`, on `create`, `update`, `attach`, `detach`, and `link` at the ends `parent` and `subtasks`; phase `before` on `update` and `detach` (only reads) | `on_task_step` |
+| `onTaskStep` | object hook only (`hookOnly`, `impersonates: ["system"]`): `tasks:Task`, phase `after`, on `create`, `update`, `attach`, `detach`, and `link` at the ends `parent` and `subtasks`; phase `before` on `update`, `detach` and `link` at `parent` and `subtasks` (only reads) | `on_task_step` |
 | `checkTasks` | transaction hook only (`hookOnly`): `tasks:Task`, phase `transaction`, on `create`, `update`, `attach`, `detach`, `link` and `part` | `check_tasks` |
 | `onSeriesStart` | filter hook only (`hookOnly`): `@seriesRoot`, `enter` | `on_series_start` |
 | `onSeriesEnd` | filter hook only (`hookOnly`): `@seriesRoot`, `leave` | `on_series_end` |
@@ -106,6 +106,18 @@ step, only reading):
 - detaching `tasks:Task` from a task whose role is of another module is refused with
   `tasks.part_reserved` (422, `params`: `id`, `modules`) unless the order runs as that module's
   carrier.
+
+**Before a link at `parent` or `subtasks`** (phase `before`, on the state before the link, only
+reading; since 0.9.0-alpha.1): a part goes with its whole when the whole is deleted, the kernel runs
+no `delete` hook for it, and it lies in the whole's rooms, where the whole's rights reach it. So
+hanging an existing task under a parent that the identity may delete, while it may not delete the
+task itself (`may(id, "delete")` is false), is refused with `tasks.part_not_deletable` (422, `params`: `id` the task, `parent`).
+Moving a subtask to a parent the identity may not delete either stays open to whoever may write
+it, and so does hanging it under a parent when the identity may delete the task as well. Not
+checked are new tasks: the links the kernel makes for a `create` with `sameWholeAs` and for a clone
+(their `op` is the `create`), and an explicit link that names the subtask by the local name (`ref`)
+of an object created earlier in the same order. A task created in the same order but linked by its
+id is checked like an existing one.
 
 The carrier is told by `base:Registered` on the order's account, read as the module's account:
 when that fails (`as_carrier` refused, the account not readable), the writer counts as no
@@ -320,6 +332,12 @@ identity of the order:
   closed task goes with its object. The check asks the module's account whether the task is open,
   so it cannot apply where the module's account cannot read the object (an object hidden from it,
   one in a personal room): there the delete is left to the kernel's rights.
+- The same holds for the subtasks below the object (since 0.9.0-alpha.1): they are deleted with it,
+  and the kernel runs no `delete` hook for them. When the deleter cannot see `tasks:Task` on the
+  object, the module's account walks its subtasks at every level; an open one the deleter cannot
+  see refuses the delete with `tasks.open_task_hidden` (`params`: `id` of the object deleted,
+  nothing of the subtask). A tree of more than 1,000 subtasks, or one not walked within 7 seconds,
+  is refused the same way. A deleter who sees the object's task reads its subtasks through it.
 - Everything else is left to the kernel (since 0.9.0-alpha.1): the right to delete at the object's
   room decides, under the kernel's rule of transition also for another module's object together
   with its task. Before, the module refused such a delete with `tasks.delete_reserved` unless the
@@ -940,6 +958,7 @@ and `repairTrays` (the holder of the tray an absence lies in).
 | `tasks.deputy_by_agent` | 422 | an absence written by an account an agent uses on behalf of a person (`params`: `id`) |
 | `tasks.open_task_hidden` | 422 | an object with an open task deleted by an identity that cannot see `tasks:Task` on it (`params`: `id`); close or detach the task first, or let someone who sees it delete the object |
 | `tasks.part_not_allowed` | 422 | the task part of another module's object was hung under a task (`params`: `id`, `type`, `parent`) |
+| `tasks.part_not_deletable` | 422 | an existing task was hung under a parent the identity may delete, while it may not delete the task itself (`params`: `id`, `parent`) |
 | `tasks.subtask_not_allowed` | 422 | a subtask was hung under the task of another module's object (`params`: `id`, `type`, `subtask`) |
 | `tasks.escalation_reserved` | 422 | `tasks:Escalation` updated by someone other than the module's account; detaching it stays open (`params`: `id`) |
 | `tasks.escalated_at_reserved` | 422 | `escalatedAt` set to a value; only clearing it (`null`) is allowed (`params`: `id`) |

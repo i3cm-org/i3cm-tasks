@@ -917,7 +917,7 @@ fn unchanged(id: &str) -> Value {
 
 /// Object hook `onTaskStep` (phase `after`; `create`, which attaching `tasks:Task` runs too,
 /// `update`, `attach` and `detach` of any type of a task's object, and `link` at `parent` and
-/// `subtasks`). It makes the checks that depend on the step, what was written and by whom, and
+/// `subtasks`; phase `before` on `update`, `detach` and those links, only reading). It makes the checks that depend on the step, what was written and by whom, and
 /// writes the step's consequences:
 ///
 /// - checks: who attaches or detaches `tasks:Task` at another module's object
@@ -949,6 +949,7 @@ pub fn on_task_step(host: &dyn Host, params: &Value) -> Result<Value, String> {
                 check_waiting_for_before(host, params, id)?;
             }
             Some("detach") if params["typeName"] == TASK => check_detach_before(host, id)?,
+            Some("link") => check_link_before(host, params, id)?,
             _ => {}
         }
         return Ok(unchanged(id));
@@ -1391,6 +1392,53 @@ fn check_link(host: &dyn Host, params: &Value, id: &str) -> Result<(), String> {
             check_takes_subtasks(host, &view, id, other.unwrap_or_default())?;
         }
         _ => {}
+    }
+    Ok(())
+}
+
+/// `tasks.part_not_deletable` (422): an existing task would be hung under a whole the identity may
+/// delete while it may not delete the task itself.
+fn part_not_deletable(part: &str, parent: &str) -> String {
+    error_with(
+        "tasks.part_not_deletable",
+        422,
+        "the task would be deleted with a parent you may delete, but you may not delete the task itself",
+        "Hang it under a parent you may not delete either, or ask someone who may delete the task to move it.",
+        json!({ "id": part, "parent": parent }),
+    )
+}
+
+/// Phase `before` of a link at `parent` (the hook runs for the subtask, `other` is the parent) or
+/// `subtasks` (for the parent, `other` is the subtask), on the state before the link. A part is
+/// deleted with its whole, and the kernel runs no `delete` hook of its own for it; it lies in the
+/// whole's rooms, where the whole's rights reach it. So hanging an existing task under a parent
+/// must not give the identity a delete it lacks: when the identity may delete the parent but not
+/// the task, the link is refused (`tasks.part_not_deletable`). Moving a subtask between parents the
+/// identity may not delete either stays open to whoever may write it.
+///
+/// A new part is not checked: the links the kernel makes for a `create` with `sameWholeAs` and for
+/// a clone come with that `create` (`op.op` is `"create"`), and an explicit link that names the
+/// part by the local name of an object created earlier in the same order names it by something
+/// other than its id. A part created in the order and linked by its id is checked like an existing
+/// one.
+fn check_link_before(host: &dyn Host, params: &Value, id: &str) -> Result<(), String> {
+    let op = &params["op"];
+    if op["op"] != "link" {
+        return Ok(());
+    }
+    let Some(other) = params["other"].as_str() else {
+        return Ok(());
+    };
+    let (part_id, whole) = match params["end"].as_str() {
+        Some("parent") => (id, other),
+        Some("subtasks") => (other, id),
+        _ => return Ok(()),
+    };
+    if op["from"] != part_id && op["to"] != part_id {
+        return Ok(());
+    }
+    if host.may(whole, "delete")? && !host.may(part_id, "delete")? {
+        return Err(part_not_deletable(part_id, whole));
     }
     Ok(())
 }
@@ -3538,11 +3586,52 @@ fn check_open_task_seen(host: &dyn Host, id: &str, view: &Value) -> Result<(), S
     if visible_types(view).contains(&TASK) {
         return Ok(());
     }
-    let Ok(own) = host.as_carrier("system").and_then(|c| c.get(id)) else {
+    let Ok(carrier) = host.as_carrier("system") else {
+        return Ok(());
+    };
+    let Ok(own) = carrier.get(id) else {
         return Ok(());
     };
     if part(&own, TASK).is_some_and(|t| !is_closed(t)) {
         return Err(open_task_hidden(id));
+    }
+    check_open_parts_seen(host, &*carrier, id)
+}
+
+/// Most subtasks `check_open_parts_seen` looks at below one deleted object; a larger tree is not
+/// deleted by an identity that cannot see the object's task.
+pub const DELETE_TREE_MAX: usize = 1_000;
+
+/// The subtasks below a deleted object go with it, and the kernel runs no `delete` hook for them:
+/// an open one (as the module's account sees it) that the identity cannot see holds the object back
+/// as well (`tasks.open_task_hidden`, naming only the object). Asked only when the identity cannot
+/// see the object's own task: one who sees it reads its parts through it. A tree larger than
+/// `DELETE_TREE_MAX`, or one not walked within `UNLINK_UNTIL_MS`, is refused the same way.
+fn check_open_parts_seen(host: &dyn Host, carrier: &dyn Host, id: &str) -> Result<(), String> {
+    let mut seen: Vec<String> = vec![id.to_string()];
+    let mut next = 0;
+    while next < seen.len() {
+        let subs = all_ends(carrier, &seen[next], "subtasks").unwrap_or_default();
+        next += 1;
+        for sub in subs {
+            if seen.contains(&sub) {
+                continue;
+            }
+            if seen.len() > DELETE_TREE_MAX || host.elapsed_ms() >= UNLINK_UNTIL_MS {
+                return Err(open_task_hidden(id));
+            }
+            let open = carrier
+                .get(&sub)
+                .is_ok_and(|v| part(&v, TASK).is_some_and(|t| !is_closed(t)));
+            if open
+                && !host
+                    .get(&sub)
+                    .is_ok_and(|v| visible_types(&v).contains(&TASK))
+            {
+                return Err(open_task_hidden(id));
+            }
+            seen.push(sub);
+        }
     }
     Ok(())
 }
@@ -3550,8 +3639,8 @@ fn check_open_task_seen(host: &dyn Host, id: &str, view: &Value) -> Result<(), S
 /// Phase `before` of deleting an object that carries `tasks:Task`, on the state before the delete.
 /// Deleting is a right on the room alone: who may delete at a room the object lies in deletes it
 /// as a whole, whatever types of other modules it carries; the kernel decides that. The module
-/// keeps one rule of its own: an open task the identity cannot see is not deleted with its object
-/// (`check_open_task_seen`, `tasks.open_task_hidden`). A part of a frozen whole deleted on its own
+/// keeps one rule of its own: an open task the identity cannot see, on the object or on a subtask
+/// below it, is not deleted with the object (`check_open_task_seen`, `tasks.open_task_hidden`). A part of a frozen whole deleted on its own
 /// is left to the kernel (`object.frozen`). Detaching `tasks:Task` (which runs the type's `delete`
 /// hooks too) is checked by `onTaskStep`, not here.
 fn check_delete_before(host: &dyn Host, params: &Value) -> Result<(), String> {

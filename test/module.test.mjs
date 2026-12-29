@@ -218,7 +218,7 @@ test("rooms, colour and version", () => {
   assert.equal(version[1], cargo[1], "module.ts and ops/Cargo.toml name the same version");
 });
 
-test("one hook runs after every step of a task, before an update and a detach, at the end of the order, none at commit", () => {
+test("one hook runs after every step of a task, before an update, a detach and a link under a parent, at the end of the order, none at commit", () => {
   const hooks = block(moduleTs, "hooks");
   for (const on of ["create", "update", "attach", "detach"]) {
     assert.match(
@@ -228,23 +228,29 @@ test("one hook runs after every step of a task, before an update and a detach, a
     );
   }
   for (const end of ["parent", "subtasks"]) {
-    assert.match(
-      hooks,
-      new RegExp(`on:\\s*"link",\\s*end:\\s*"${end}",\\s*phase:\\s*"after",\\s*op:\\s*"onTaskStep"`),
-      end,
-    );
+    for (const phase of ["after", "before"]) {
+      assert.match(
+        hooks,
+        new RegExp(`on:\\s*"link",\\s*end:\\s*"${end}",\\s*phase:\\s*"${phase}",\\s*op:\\s*"onTaskStep"`),
+        `${end} ${phase}`,
+      );
+    }
   }
   assert.match(
     hooks,
     /\{\s*type:\s*"tasks:Task",\s*phase:\s*"transaction",\s*on:\s*\[[^\]]*"part"[^\]]*\],\s*op:\s*"checkTasks"\s*\}/,
   );
   assert.doesNotMatch(hooks, /phase:\s*"commit"/);
-  // the only `before` hooks: the checks on the state before an update, a detach and a delete
+  // the only `before` hooks: the checks on the state before an update, a detach, a link under a
+  // parent and a delete
   const before = [...hooks.matchAll(/\{[^{}]*phase:\s*"before"[^{}]*\}/g)].map((m) => m[0]);
-  assert.equal(before.length, 3);
-  assert.match(before[2], /type:\s*"tasks:Task",\s*on:\s*"delete",\s*phase:\s*"before",\s*op:\s*"onTaskDelete"/);
+  assert.equal(before.length, 5);
+  assert.match(before[4], /type:\s*"tasks:Task",\s*on:\s*"delete",\s*phase:\s*"before",\s*op:\s*"onTaskDelete"/);
   for (const [i, on] of ["update", "detach"].entries()) {
     assert.match(before[i], new RegExp(`type:\\s*"tasks:Task",\\s*on:\\s*"${on}",\\s*phase:\\s*"before",\\s*op:\\s*"onTaskStep"`));
+  }
+  for (const [i, end] of ["parent", "subtasks"].entries()) {
+    assert.match(before[i + 2], new RegExp(`type:\\s*"tasks:Task",\\s*on:\\s*"link",\\s*end:\\s*"${end}",\\s*phase:\\s*"before",\\s*op:\\s*"onTaskStep"`));
   }
 });
 

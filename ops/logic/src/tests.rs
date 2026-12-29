@@ -10338,6 +10338,137 @@ fn an_open_task_the_deleter_cannot_see_is_not_deleted_with_its_object() {
     );
 }
 
+/// The parameters of `onTaskStep` before a link of `tasks:Task.parent` from `from` to `to` (as the
+/// op names them), at the end `end` of `id`.
+fn linking(id: &str, end: &str, other: &str, from: &str, to: &str) -> Value {
+    json!({ "phase": "before", "on": "link", "type": TASK, "id": id, "end": end, "other": other,
+            "reference": "tasks:Task.parent",
+            "op": { "op": "link", "reference": "tasks:Task.parent", "from": from, "to": to } })
+}
+
+#[test]
+fn an_existing_task_is_not_hung_under_a_parent_the_identity_may_delete_but_not_the_task() {
+    // the worker deletes at `tasks` only: `x` in `r1` it may write but not delete
+    let mut k = world();
+    k.transition_delete = true;
+    let open = json!({ "subject": "s", "status": "open" });
+    k.add_task("x", "r1", open.clone(), json!({}));
+    k.add_task("p", ROOM_TASKS, open.clone(), json!({}));
+    k.add_task("q", "r2", open.clone(), json!({}));
+    k.add_task("y", ROOM_TASKS, open.clone(), json!({}));
+    for params in [
+        linking("x", "parent", "p", "x", "p"),
+        linking("p", "subtasks", "x", "x", "p"),
+    ] {
+        let e = err(step(&k, "worker", &params));
+        assert_eq!(
+            (
+                e["error_id"].clone(),
+                e["status"].clone(),
+                e["params"].clone()
+            ),
+            (
+                json!("tasks.part_not_deletable"),
+                json!(422),
+                json!({ "id": "x", "parent": "p" })
+            )
+        );
+    }
+    // the module's account deletes at `tasks` but not at `r1` either
+    assert_eq!(
+        err_id(step(&k, SYSTEM, &linking("x", "parent", "p", "x", "p"))),
+        "tasks.part_not_deletable"
+    );
+    // a parent the worker may not delete either: moving subtasks around stays open
+    assert!(step(&k, "worker", &linking("x", "parent", "q", "x", "q")).is_ok());
+    assert!(step(&k, "worker", &linking("q", "subtasks", "x", "x", "q")).is_ok());
+    // a task the worker may delete, under any parent
+    assert!(step(&k, "worker", &linking("y", "parent", "p", "y", "p")).is_ok());
+    assert!(step(&k, "worker", &linking("y", "parent", "q", "y", "q")).is_ok());
+    // whoever may delete at `r1` too may hang `x` there
+    k.assign("worker", "deleter", "r1");
+    assert!(step(&k, "worker", &linking("x", "parent", "p", "x", "p")).is_ok());
+}
+
+#[test]
+fn a_new_task_may_be_hung_under_a_parent_the_identity_may_delete() {
+    let mut k = world();
+    k.transition_delete = true;
+    let open = json!({ "subject": "s", "status": "open" });
+    k.add_task("x", "r1", open.clone(), json!({}));
+    k.add_task("p", ROOM_TASKS, open.clone(), json!({}));
+    // an explicit link naming the subtask by the local name of the create in the same order
+    assert!(step(&k, "worker", &linking("x", "parent", "p", "next", "p")).is_ok());
+    assert!(step(&k, "worker", &linking("p", "subtasks", "x", "next", "p")).is_ok());
+    // the links the kernel makes for a `create` with `sameWholeAs` or a clone: `op` is the create
+    let create = json!({ "phase": "before", "on": "link", "type": TASK, "id": "x", "end": "parent",
+        "other": "p", "reference": "tasks:Task.parent",
+        "op": { "op": "create", "room": "r1", "sameWholeAs": "y", "types": { TASK: open } } });
+    assert!(step(&k, "worker", &create).is_ok());
+    // the check runs before the link only: after it the task lies in the parent's room
+    assert!(step(&k, "worker", &linked("x", "parent", "p")).is_ok());
+}
+
+#[test]
+fn an_open_subtask_the_deleter_cannot_see_is_not_deleted_with_its_parent() {
+    // `doc` carries a closed task; below it `sub` and below that `subsub`, tasks of their own the
+    // second carrier of mail cannot see
+    let k = mail_world();
+    k.assign("mailer", "maildel", ROOT);
+    k.objects
+        .borrow_mut()
+        .insert("mailer2".into(), carrier("mailer2", "mail"));
+    k.placements
+        .borrow_mut()
+        .insert("mailer2".into(), vec![(ROOT.to_string(), String::new())]);
+    k.assign("mailer2", "maildel", ROOT);
+    k.objects.borrow_mut().get_mut("doc").unwrap()["parts"][0]["attributes"]["status"] =
+        json!("done");
+    k.add_task(
+        "sub",
+        "r1",
+        json!({ "subject": "sub", "status": "done" }),
+        json!({ "parent": ["doc"] }),
+    );
+    k.add_task(
+        "subsub",
+        "r1",
+        json!({ "subject": "deep", "status": "open" }),
+        json!({ "parent": ["sub"] }),
+    );
+    let before = json!({ "phase": "before", "on": "delete", "type": TASK, "id": "doc",
+        "op": { "op": "delete", "id": "doc" } });
+    let e = err(k.hook("mailer2", "onTaskDelete", &before));
+    assert_eq!(
+        (e["error_id"].clone(), e["params"].clone()),
+        (json!("tasks.open_task_hidden"), json!({ "id": "doc" }))
+    );
+    assert!(
+        !e.to_string().contains("subsub") && !e.to_string().contains("deep"),
+        "{e}"
+    );
+    // who sees the task of `doc` deletes it knowingly, with its subtasks
+    assert_eq!(
+        k.hook("mailer", "onTaskDelete", &before).unwrap(),
+        json!({ "changed": false })
+    );
+    // closed all the way down, the tree goes with the object
+    k.objects.borrow_mut().get_mut("subsub").unwrap()["parts"][0]["attributes"]["status"] =
+        json!("done");
+    assert_eq!(
+        k.hook("mailer2", "onTaskDelete", &before).unwrap(),
+        json!({ "changed": false })
+    );
+    // an open subtask the deleter does see does not hold it back
+    k.objects.borrow_mut().get_mut("sub").unwrap()["parts"][0]["attributes"]["status"] =
+        json!("open");
+    k.assign("mailer2", "reader", "r1");
+    assert_eq!(
+        k.hook("mailer2", "onTaskDelete", &before).unwrap(),
+        json!({ "changed": false })
+    );
+}
+
 #[test]
 fn the_right_to_delete_at_the_room_deletes_another_modules_object_with_its_task() {
     // deleting is a right on the room alone: the worker deletes at `tasks` whatever the object
