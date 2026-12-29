@@ -324,10 +324,15 @@ of each series generator catches up on what is due.
 - **Upgrade.** The lifecycle hook `setUpTrays` creates the trays of every person account and of every
   holder of an open task, in sections. The kernel then recomputes the placements of existing tasks in
   the background, in batches; until it has finished, the new access does not yet reach every existing
-  task. An upgrade from 0.9.0-alpha.1 or later does nothing here.
+  task. A holder too big for one order (more than about 540 tasks to place) or one the module's account
+  cannot read is left out and named in the hook's answer (`oversized`, `failed`) rather than failing
+  the upgrade; it gets its tray at its next assignment. An upgrade from 0.9.0-alpha.1 or later does
+  nothing here.
 - **New schedules:** `syncDeputies` hourly (seats and unseats the deputies of running absences, one
-  transaction per tray) and `repairTrays` daily (removes the rooms of accounts and groups that no
+  order per tray) and `repairTrays` daily (removes the rooms of accounts and groups that no
   longer exist, with the absences left in them, and absences that ended more than 30 days ago).
+- Orders in an explicit transaction cannot give a holder its first tray: the kernel writes no rooms
+  and seats in a transaction (`tx.unsupported`, seen as `tasks.tray_failed`).
 - Deleting another module's object with its task is no longer refused by the module
   (`tasks.delete_reserved` is gone); the right to delete at the room decides.
 - Still planned: the next occurrence of a series created by the kernel in the same ordinary rooms and

@@ -862,74 +862,91 @@ The module keeps two rooms per holder of tasks under `tasks-trays`, of the room 
 (also a `base:Folder`) and `tasks:watch`, recorded in `tasks:Tray` on the holder
 ([0016](../decisions/0016-trays-as-room-kinds-with-seats.md)). The placement rules `tray`
 (`assignees.taskRoom`) and `watch` (`escalateTo.watchRoom`) place the tasks; the module only sets the
-trays up, in one order of its account:
+trays up, in one order of its account (the local names carry the holder's id, since the kernel keeps
+local names for every order of a frame and the migration writes several trays in one):
 
 ```json
 [
-  { "op": "create", "ref": "taskRoom", "room": "tasks-trays",
+  { "op": "create", "ref": "taskRoom-<holder>", "room": "tasks-trays",
     "types": { "base:Room": { "name": "tasks", "kind": "tasks:tray" }, "base:Folder": {} } },
-  { "op": "create", "ref": "watchRoom", "room": "tasks-trays",
+  { "op": "create", "ref": "watchRoom-<holder>", "room": "tasks-trays",
     "types": { "base:Room": { "name": "watch", "kind": "tasks:watch" } } },
   { "op": "attach", "id": "<holder>", "type": "tasks:Tray", "values": { "traySince": "<now>" } },
-  { "op": "link", "reference": "tasks:Tray.taskRoom", "from": "<holder>", "to": "taskRoom" },
-  { "op": "link", "reference": "tasks:Tray.watchRoom", "from": "<holder>", "to": "watchRoom" },
-  { "op": "seat", "room": "taskRoom", "seat": "holder", "holder": "<holder>" },
-  { "op": "seat", "room": "watchRoom", "seat": "holder", "holder": "<holder>" }
+  { "op": "link", "reference": "tasks:Tray.taskRoom", "from": "<holder>", "to": "taskRoom-<holder>" },
+  { "op": "link", "reference": "tasks:Tray.watchRoom", "from": "<holder>", "to": "watchRoom-<holder>" },
+  { "op": "seat", "room": "taskRoom-<holder>", "seat": "holder", "holder": "<holder>" },
+  { "op": "seat", "room": "watchRoom-<holder>", "seat": "holder", "holder": "<holder>" }
 ]
 ```
 
 A holder that already has `tasks:Tray` gets nothing. A delegated account (an agent acting on behalf
-of a person) gets no tray. When the kernel refuses the order, the hook refuses what caused it with
-`tasks.tray_failed` (409, `params`: `holder`, `error`: the kernel's `error_id`).
+of a person) gets no tray; the kernel keeps such an account where the module's account does not
+read it, and a holder the module's account cannot read gets no tray either. When the kernel refuses
+the order, the hook refuses what caused it with `tasks.tray_failed` (409, `params`: `holder`,
+`error`: the kernel's `error_id`). The kernel writes no rooms and seats inside an explicit
+transaction (`tx.unsupported`): an order in such a transaction that gives a holder its first tray
+fails this way.
 
 - **`ensureTray`** (object hook, after a link at `assignees` or `escalateTo`, acting as
   `tasks:system`): the trays of the linked holder.
 - **`trayForAccount`** (object hook, after creating a `base:PersonAccount`, acting as
-  `tasks:system`): the trays of the new account. Answers `{tray: "created" | "exists"}`.
+  `tasks:system`): the trays of the new account. Answers `{tray: "created" | "exists" | "none"}`.
 - **`setUpTrays`** (lifecycle hook at `activate` and `upgrade`, after `markOpenTasks`): in sections,
   first every person account, then the holders of open tasks (`@tasks:held`). Each section answers
-  `{more: true, state: {phase, after}}` until the last answers `{trays, tasks}`. An upgrade from
-  0.9.0-alpha.1 or later answers `{skipped: "current"}` without reading.
-- **`repairTrays`** (schedule, daily, as `tasks:system`): deletes tray rooms whose holder is gone
-  (together with the absences left in them) and absences that ended more than 30 days ago. Answers
-  `{rooms, failed, expired, expiredFailed, ...}`.
+  `{more: true, state: {phase, after}}` until the last answers `{trays, tasks}`. A holder too big
+  for one order (`OVERSIZED` placements) is left out and named in `oversized` (`[{holder,
+  placements}]`), one the module's account cannot read in `failed` (`[{holder, error}]`): a failed
+  lifecycle hook would lock the module in the tenant. An upgrade from 0.9.0-alpha.1 or later answers
+  `{skipped: "current"}` without reading.
+- **`repairTrays`** (schedule, daily, as `tasks:system` only, else `tasks.module_account_only`):
+  gives trays to holders that miss one, deletes tray rooms whose holder is gone (together with the
+  absences left in them; the seat groups and their assignments end with the room) and absences that
+  ended more than 30 days ago. A room is deleted in the open order after the kernel's trial delete
+  (`blockers`) found nothing in the way, since a room cannot be deleted inside an explicit
+  transaction; a room that holds anything else is named in `notEmpty`. It looks at the first 500
+  rooms below `tasks-trays` only (the kernel lists no more). Answers `{created, rooms, notEmpty,
+  failed, expired, expiredFailed, ...}`.
 
 ## Absences (since 0.9.0-alpha.1)
 
-`tasks:Absence` lies in its holder's task tray ([types](types.md#tasksabsence)). While one runs
+`tasks:Absence` lies in its holder's task tray ([types](types.md#tasksabsence)), as an object of its
+own and in that room only; an absence attached to another object, or lying in a second room, belongs
+to no tray. While one runs
 (`from <= today <= until`, in the tenant's time zone), its `deputy` sits on the seat `deputy` of that
 tray.
 
 - **`checkTasks`** (transaction hook) also checks every absence created, updated or attached in the
   order: it lies in a person's task tray (`tasks.absence_misplaced`), `until` is not before `from`
   (`tasks.absence_dates`), the deputy is another account (not a group) that is not delegated
-  (`tasks.deputy_invalid`, `params.reason`: `holder`, `unknown`, `group`, `not_account`,
-  `delegated`), and no delegated account wrote it (`tasks.deputy_by_agent`). An account that wrote
+  (`tasks.deputy_invalid`, `params.reason`: `holder`, `unknown`, `group`, `delegated`; an object
+  that is no account, or one the writer cannot read, is `unknown`), and no delegated account wrote it (`tasks.deputy_by_agent`). An account that wrote
   it and that `tasks:system` cannot read counts as delegated: the kernel keeps an invited agent's
   account where module accounts do not read it.
 - **`onAbsence`** (object hook, after create, update and delete of an absence, acting as
   `tasks:system`): syncs the deputies of the absence's tray at once, in the order that wrote it.
-  Answers `{seated, unseated}`, or `{skipped: "gone" | "no_tray"}`. A deleted absence can no longer
-  be read; its deputy goes at the next `syncDeputies`.
+  Answers `{seated, unseated}`, or `{skipped: "gone" | "no_tray"}`. The kernel lets the hook read
+  an absence deleted in the order, so deleting one unseats its deputy at once.
 - **`syncDeputies`** (schedule, hourly, as `tasks:system` only, else `tasks.module_account_only`):
-  for every tray with a running or recently ended absence, seats whoever should sit and unseats
-  whoever should not, one transaction per tray. Answers `{trays, seated, unseated, failed}`.
+  for every tray with an absence that has begun and is not deleted, seats whoever should sit and
+  unseats whoever should not, one order per tray in the open order: seats are memberships, which
+  the kernel does not write inside an explicit transaction. A refusal aborts the run; the next run
+  repeats it. It reads at most 2,000 running absences. Answers `{trays, seated, unseated, failed}`
+  (`failed`: trays whose deputies could not be read).
 
 The seats are read through the kernel's host function `seat-holders` (the direct holders of the
 seat `deputy`; the module's account reads every tray).
 
 ## Ends that hold at most one object
 
-The kernel checks the cardinality of a reference end at the end of an order, not at each
-operation: within one order a `link` at an end that holds at most one object adds a second link
-beside the first (it replaces nothing and runs no `unlink` hook), and the order only has to undo
-it before it ends. A hook that runs in between can therefore see two objects at such an end. The
-module never takes the first of them as "the" object: wherever it reads `parent`, `series` or
-`current` of a task, or the holder of a task tray (`taskRoomOf` of its room), to decide something,
-two or more objects refuse the order with `tasks.end_ambiguous` (409, `params`: `id`, `end`).
-Unlink the extra object before any operation that sets off one of the module's hooks. Places
-where the module only asks whether such an end is empty are not affected; links of `parent` are
-checked on the link's own other end, which the kernel names.
+The kernel this version needs (0.13.0-beta.5) checks the maximum of a reference end at the link:
+a second link at an end that holds at most one object is refused, and an order replaces the object
+with `unlink` and `link` or with `link` and `replace: true`. Earlier kernels checked only at the end
+of the order, so a hook could see two objects there. As a second line, the module never takes the
+first of several objects as "the" object: wherever it reads `parent`, `series` or `current` of a
+task, or the holder of a task tray (`taskRoomOf` of its room), to decide something, two or more
+objects refuse with `tasks.end_ambiguous` (409, `params`: `id`, `end`). Places where the module only
+asks whether such an end is empty are not affected; links of `parent` are checked on the link's own
+other end, which the kernel names.
 
 Where this applies (since 0.9.0-alpha.1): `complete`, `advance`, `adoptSeries` and `onTaskStep`
 (the template of a series and its current occurrence), `onTaskStep` and `checkTasks` (the parent of
@@ -951,9 +968,11 @@ and `repairTrays` (the holder of the tray an absence lies in).
 | `tasks.role_invalid` | 422 | `role` is not a profile name of a module whose type the object carries (`params`: `id`, `role`) |
 | `tasks.role_not_allowed` | 422 | a task with a `role` has a rule, a parent, subtasks or a link of a series, or a subtask is hung under it (`params`: `id`, `with`; `parent` in the second case) |
 | `tasks.part_reserved` | 422 | `tasks:Task` attached to or detached from an object carrying another module's type by someone who may neither write the whole object nor runs as the carrier of one of those modules (`params`: `id`, `modules`); also `tasks:Task` detached from a task with a role of another module by anyone but that module's carrier (checked before the detach) |
-| `tasks.module_account_only` | 422 | `escalate` or `freezeClosed` run by any identity but the module's account `tasks:system` |
+| `tasks.module_account_only` | 422 | `escalate`, `freezeClosed`, `syncDeputies` or `repairTrays` run by any identity but the module's account `tasks:system` |
 | `tasks.waiting_for_needs_waiting` | 422 | `waitingFor` written with a new value while the task's resulting status is not `waiting` (`params`: `id`, `status`); write `status: "waiting"` in the same step. An empty or blank text counts as no value, as `null` does |
 | `tasks.tray_failed` | 409 | the kernel refused the order that sets up a holder's trays (`params`: `holder`, `error`) |
+| `tasks.not_a_holder` | 422 | a task assigned or escalated to an object that takes no tray, neither an account nor a group (`params`: `holder`) |
+| `tasks.tray_conflict` | 409 | the holder got its tray from another order at the same time; repeat the assignment (`params`: `holder`) |
 | `tasks.absence_misplaced` | 422 | an absence that does not lie in a person's task tray (`params`: `id`) |
 | `tasks.absence_dates` | 422 | an absence whose `until` is before its `from` (`params`: `id`) |
 | `tasks.deputy_invalid` | 422 | an absence names a deputy that may not stand in (`params`: `id`, `deputy`, `reason`) |

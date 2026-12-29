@@ -10,15 +10,19 @@ Needs kernel 0.13.0-beta.5 or later with the features `clone`, `blockers`, `weak
 ([0016](docs/decisions/0016-trays-as-room-kinds-with-seats.md)). The component binds the kernel
 interface with `seat-holders`, `seats-of` and `may-caller`.
 
-**Known gap:** `tasks:worker` and `tasks:system` are meant to hold rights on the room alone
-(`delete`, `freeze` without `types`). The kernel with room kinds and seats still requires `types` in
-every right, so until it reads rights on the room alone these rights name every type (`types: ["*"]`).
-For testing against the kernel branch the module declares `minKernel` 0.13.0-beta.4; the features
-`room-kinds`, `seats` and `folders` keep it off any kernel without seats. The release raises
-`minKernel` to 0.13.0-beta.5. The placement rules `tray` and `watch` step from a task over `assignees` and
-`escalateTo` (which point at `base:Carrier`) to `taskRoom` and `watchRoom` of the facet `tasks:Tray`;
-that kernel resolves the second end only on the type the first end points at, not on its facets, and
-refuses both rules (`placement.bad_target`, reason `unknown end`).
+**Known gaps:**
+
+- `tasks:worker` and `tasks:system` are meant to hold rights on the room alone (`delete`, `freeze`
+  without `types`). The kernel still requires `types` in every right, so until it reads rights on
+  the room alone these rights name every type (`types: ["*"]`).
+- The kernel writes no rooms, seats, assignments or memberships inside an explicit transaction
+  (`tx.unsupported`). An order run in an explicit transaction that gives a holder its first tray (a
+  first assignment of a group or an agent, a new person account) fails with `tasks.tray_failed`;
+  run such an order outside a transaction. The module itself seats and deletes rooms only in its
+  open order.
+- An invited agent's account lies where the module's account does not read it. Such an agent gets
+  no tray, and any account the module's account cannot read counts as an invited agent when it
+  writes an absence.
 
 - **Trays.** The module declares the room kinds `tray` and `watch` and the placement rules `tray`
   and `watch`. Every holder of tasks gets two rooms under `tasks-trays`: a task tray (also a folder)
@@ -28,7 +32,11 @@ refuses both rules (`placement.bad_target`, reason `unknown end`).
 - Trays are set up for a person account when it is created (`trayForAccount`), for any other holder
   at its first link as an assignee or escalation target (`ensureTray`), and on activate and upgrade
   for every person account and every holder of an open task (`setUpTrays`, in sections, ends at once
-  from 0.9.0-alpha.1). An account an agent acts for on behalf of a person gets no tray.
+  from 0.9.0-alpha.1). An account an agent acts for on behalf of a person gets no tray. A holder too
+  big for one order (more than about 540 tasks to place) or one the module's account cannot read is
+  left out of the upgrade and named in its answer (`oversized`, `failed`) instead of failing it: a
+  failed upgrade would lock the module in the tenant. Such a holder gets its tray at its next
+  assignment.
 - **Profiles.** `tasks:assignee` and `tasks:escalation` name no room any more: they act at the room
   of their seat. New profiles `tasks:absenceOwner`, `tasks:deputy`, `tasks:absenceOffice` and
   `tasks:absenceReader`. `tasks:worker` deletes on the room `tasks` only, no longer in
@@ -41,18 +49,21 @@ refuses both rules (`placement.bad_target`, reason `unknown end`).
 - **Absences.** New type `tasks:Absence` (`from`, `until`, whole days inclusive; optional `deputy`,
   an account's ID), lying in its holder's task tray. While it runs, the deputy sits on the seat
   `deputy` of that tray and reads it. Synced when an absence is written (`onAbsence`) and every hour
-  (`syncDeputies`). The order is refused with `tasks.deputy_invalid` (the holder itself, a group, a
-  delegated or unknown account), `tasks.deputy_by_agent` (written by an agent acting for a person,
-  or by any account the module's account cannot read),
-  `tasks.absence_misplaced` (not in a person's task tray) or `tasks.absence_dates` (`until` before
-  `from`). The daily repair deletes absences that ended more than 30 days ago.
+  (`syncDeputies`). An absence counts only as an object of its own, lying in exactly one room, the
+  task tray. The order is refused with `tasks.deputy_invalid` (the holder itself, a group, a
+  delegated account, or an account unknown to the writer), `tasks.deputy_by_agent` (written by an
+  agent acting for a person, or by any account the module's account cannot read; such an agent
+  writes no absence at all), `tasks.absence_misplaced` (not alone in a person's task tray) or
+  `tasks.absence_dates` (`until` before `from`). The daily repair deletes absences that ended more
+  than 30 days ago.
 - The daily repair (`repairTrays`) also deletes the rooms of holders that are gone together with the
-  absences left in them.
-- **Hardening: ends that hold at most one object.** The kernel checks the cardinality of a
-  reference end only at the end of an order, so within an order an end such as `parent`, `series`
-  or `current` can hold a second object for a while, and a hook may run in between. The module no
-  longer reads the first of several objects at such an end as the one: it refuses the order with
-  the new error `tasks.end_ambiguous` (409, `params`: `id`, `end`). This covers the template and
+  absences left in them; the seat groups and their assignments end with the rooms. It is refused
+  for any identity but the module's account with `tasks.module_account_only` (422).
+- **Hardening: ends that hold at most one object.** Kernels before 0.13.0-beta.5 checked the
+  cardinality of a reference end only at the end of an order; the kernel this version needs checks
+  it at the link, so no hook sees two objects there. As a second line, the module no longer reads
+  the first of several objects at such an end as the one: it refuses with the new error
+  `tasks.end_ambiguous` (409, `params`: `id`, `end`). This covers the template and
   current occurrence of a series (`complete`, `advance`, `adoptSeries`, `onTaskStep`,
   `freezeClosed`), the parent of a task (`onTaskStep`, `checkTasks`), the series of an occurrence
   when its template is deleted (`onTaskDelete`, which otherwise never stands in the way of the
@@ -70,7 +81,8 @@ refuses both rules (`placement.bad_target`, reason `unknown end`).
     parent that the identity may delete while it may not delete the task itself, with the new error
     `tasks.part_not_deletable` (422, `params`: `id`, `parent`). New tasks (`create` with
     `sameWholeAs`, clones, a link naming the task by its local name in the order that creates it)
-    are not checked. The kernel already asks `place` in every room of the parent where the task
+    are not checked; an id in any spelling the kernel reads (capitals, without hyphens, braced,
+    `urn:uuid:`) counts as the id. The kernel already asks `place` in every room of the parent where the task
     does not lie yet, so the module's own profiles (workers do not place) never reached this; it
     closes the path for identities that hold `place` and `delete` at a room from elsewhere (another
     module's profile, an administrator's assignment).

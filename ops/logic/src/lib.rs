@@ -726,7 +726,15 @@ impl TrayFailure {
 /// now visible); that failed order still aborts the open order in the kernel. Kernel errors are
 /// returned unchanged.
 fn try_tray_seen(carrier: &dyn Host, holder: &str) -> Result<(TrayOutcome, bool), TrayFailure> {
-    let view = carrier.get(holder).map_err(TrayFailure::Before)?;
+    // the kernel keeps an invited agent's account where the module's account does not read it;
+    // the agent links itself, and gets no tray, as `eligible` refuses one it can read
+    let view = match carrier.get(holder) {
+        Ok(v) => v,
+        Err(e) if error_id(&e).as_deref() == Some("object.not_found") => {
+            return Ok((TrayOutcome::None, false));
+        }
+        Err(e) => return Err(TrayFailure::Before(e)),
+    };
     if part(&view, TRAY).is_some() {
         return Ok((TrayOutcome::Exists, false));
     }
@@ -1449,13 +1457,53 @@ fn check_link_before(host: &dyn Host, params: &Value, id: &str) -> Result<(), St
     if params["new"].as_str() == Some(part_side) {
         return Ok(());
     }
-    if op["from"] != part_id && op["to"] != part_id {
+    // the kernel takes an id in any spelling a UUID parser reads (capitals, without hyphens,
+    // braced, `urn:uuid:`); a local name names an object created earlier in this order
+    let part_uuid = canonical_uuid(part_id);
+    let names_part = [&op["from"], &op["to"]]
+        .iter()
+        .filter_map(|v| v.as_str())
+        .any(|v| v == part_id || (part_uuid.is_some() && canonical_uuid(v) == part_uuid));
+    if !names_part {
         return Ok(());
     }
     if host.may(whole, "delete")? && !host.may(part_id, "delete")? {
         return Err(part_not_deletable(part_id, whole));
     }
     Ok(())
+}
+
+/// A UUID in its canonical form (lower case, hyphenated) from any spelling the kernel's parser
+/// takes: hyphenated or not, braced, with `urn:uuid:`, in any case. `None` for anything else, such
+/// as a local name.
+fn canonical_uuid(text: &str) -> Option<String> {
+    let t = text.trim();
+    let t = if t.len() > 9 && t[..9].eq_ignore_ascii_case("urn:uuid:") {
+        &t[9..]
+    } else {
+        t
+    };
+    let t = t
+        .strip_prefix('{')
+        .and_then(|x| x.strip_suffix('}'))
+        .unwrap_or(t);
+    let hex: String = match t.len() {
+        32 => t.to_string(),
+        36 if [8, 13, 18, 23].iter().all(|&i| t.as_bytes()[i] == b'-') => t.replace('-', ""),
+        _ => return None,
+    };
+    if hex.len() != 32 || !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return None;
+    }
+    let h = hex.to_ascii_lowercase();
+    Some(format!(
+        "{}-{}-{}-{}-{}",
+        &h[0..8],
+        &h[8..12],
+        &h[12..16],
+        &h[16..20],
+        &h[20..32]
+    ))
 }
 
 /// The task part of another module's object hung under a task would make that object a part of
@@ -4041,15 +4089,6 @@ impl Host for Counted<'_> {
     }
 }
 
-/// What to do with a holder whose tray would exceed `OVERSIZED` placements.
-#[derive(Clone, Copy, PartialEq)]
-enum TooBig {
-    /// End before writing (`tasks.migrate_incomplete`).
-    Fail,
-    /// Leave it out and name it (`oversized`).
-    Report,
-}
-
 #[derive(Clone, Copy, PartialEq, Debug)]
 enum Stop {
     /// The filter has no more tasks.
@@ -4064,13 +4103,12 @@ enum Stop {
 
 /// One pass over the tasks of the filter `held`, planning trays for holders without one: holders
 /// already seen are not read again, and the cost of each new tray is estimated before it is
-/// planned (`TRAY_COST` plus its placements). Only reads. With `TooBig::Report` a holder that
-/// cannot be read is collected in `failed` and the pass goes on.
+/// planned (`TRAY_COST` plus its placements). Only reads. A holder that cannot be read is
+/// collected in `failed`, one too big for one order in `oversized`, and the pass goes on.
 struct Sweep<'a> {
     eligible: &'a dyn Fn(&Value) -> bool,
     cap: usize,
     budget: usize,
-    too_big: TooBig,
     all_tasks: bool,
     reads: std::cell::Cell<usize>,
     seen: Vec<String>,
@@ -4085,17 +4123,11 @@ struct Sweep<'a> {
 }
 
 impl<'a> Sweep<'a> {
-    fn new(
-        eligible: &'a dyn Fn(&Value) -> bool,
-        cap: usize,
-        budget: usize,
-        too_big: TooBig,
-    ) -> Self {
+    fn new(eligible: &'a dyn Fn(&Value) -> bool, cap: usize, budget: usize) -> Self {
         Sweep {
             eligible,
             cap,
             budget,
-            too_big,
             all_tasks: false,
             reads: std::cell::Cell::new(0),
             seen: vec![],
@@ -4226,13 +4258,12 @@ impl<'a> Sweep<'a> {
         }
         let view = match host.get(&holder) {
             Ok(v) => v,
-            Err(e) if self.too_big == TooBig::Report => {
+            Err(e) => {
                 self.failed
                     .push(json!({ "holder": holder, "error": error_id(&e) }));
                 self.seen.push(holder);
                 return Ok(true);
             }
-            Err(e) => return Err(with_param(e, "holder", &holder)),
         };
         if part(&view, TRAY).is_some() || !(self.eligible)(&view) {
             self.seen.push(holder);
@@ -4247,18 +4278,9 @@ impl<'a> Sweep<'a> {
         let placements =
             tray_placements(host, &holder, limit).map_err(|e| with_param(e, "holder", &holder))?;
         if first && TRAY_COST + placements > OVERSIZED {
-            match self.too_big {
-                TooBig::Fail => {
-                    return Err(migrate_incomplete(
-                        json!({ "holder": holder, "placements": placements, "reason": "oversized" }),
-                    ));
-                }
-                TooBig::Report => {
-                    self.oversized.push((holder.clone(), placements));
-                    self.seen.push(holder);
-                    return Ok(true);
-                }
-            }
+            self.oversized.push((holder.clone(), placements));
+            self.seen.push(holder);
+            return Ok(true);
         }
         let cost = TRAY_COST + placements;
         if !first && self.cost + cost > self.budget {
@@ -4375,16 +4397,6 @@ fn error_id(e: &str) -> Option<String> {
         .map(String::from)
 }
 
-fn migrate_incomplete(params: Value) -> String {
-    error_with(
-        "tasks.migrate_incomplete",
-        409,
-        "the tasks module could not give every holder of tasks its trays",
-        "The kernel has to run the migration as an upgrade in sections; report this to the operator.",
-        params,
-    )
-}
-
 /// Whether `from` is a readable version that already kept trays (`TRAYS_SINCE` or later).
 fn keeps_trays(from: &Value) -> bool {
     match (
@@ -4407,24 +4419,30 @@ fn keeps_trays(from: &Value) -> bool {
 ///   state: {phase, after}}` until it answers `{trays, tasks}` (those two count only the last
 ///   section; `tasks` only the tasks read). A
 ///   holder whose tray alone exceeds the budget gets a section of its own; one above `OVERSIZED`
-///   ends the section before its first order with `tasks.migrate_incomplete`.
+///   is left out and named in `oversized` (`[{holder, placements}]`), and one the carrier cannot
+///   read in `failed` (`[{holder, error}]`), both only when not empty: a failed lifecycle hook
+///   would lock the module in the tenant. Such a holder gets its tray at its next assignment
+///   (`ensureTray`) or from `repairTrays`.
 ///
-/// Writes no task. Kernel errors come back unchanged, with `params.holder`.
+/// Writes no task. Kernel errors of the orders come back unchanged, with `params.holder`.
 pub fn set_up_trays(host: &dyn Host, params: &Value) -> Result<Value, String> {
     match params["on"].as_str() {
         Some("upgrade") if keeps_trays(&params["from"]) => Ok(json!({ "skipped": "current" })),
         Some("upgrade" | "activate") => {
             let mut after = state_after(params);
-            let mut sweep = Sweep::new(&eligible, SCAN_CAP, CHUNK_COST, TooBig::Fail);
+            // a holder too big for one order, or one that cannot be read, is named and left out:
+            // a failed lifecycle hook would lock the module in the tenant
+            let mut sweep = Sweep::new(&eligible, SCAN_CAP, CHUNK_COST);
             let mut accounts = 0;
             if params["state"]["phase"] != json!("tasks") {
                 sweep.run_accounts(host, after.clone())?;
                 if sweep.stop != Stop::Exhausted {
                     sweep.write(host, false)?;
-                    let after = sweep.done_after.or(after);
-                    return Ok(
+                    let after = sweep.done_after.clone().or(after);
+                    return Ok(left_out(
                         json!({ "more": true, "state": { "phase": "accounts", "after": after } }),
-                    );
+                        &sweep,
+                    ));
                 }
                 // every account is planned: the open tasks follow in the same section
                 accounts = sweep.read;
@@ -4434,10 +4452,16 @@ pub fn set_up_trays(host: &dyn Host, params: &Value) -> Result<Value, String> {
             sweep.run(host, after.clone(), None)?;
             let trays = sweep.write(host, false)?;
             if sweep.stop == Stop::Exhausted {
-                return Ok(json!({ "trays": trays, "tasks": sweep.read - accounts }));
+                return Ok(left_out(
+                    json!({ "trays": trays, "tasks": sweep.read - accounts }),
+                    &sweep,
+                ));
             }
-            let after = sweep.done_after.or(after);
-            Ok(json!({ "more": true, "state": { "phase": "tasks", "after": after } }))
+            let after = sweep.done_after.clone().or(after);
+            Ok(left_out(
+                json!({ "more": true, "state": { "phase": "tasks", "after": after } }),
+                &sweep,
+            ))
         }
         _ => Err(error(
             "tasks.bad_params",
@@ -4446,6 +4470,22 @@ pub fn set_up_trays(host: &dyn Host, params: &Value) -> Result<Value, String> {
             json!({ "on": params["on"] }),
         )),
     }
+}
+
+/// A section's answer with the holders it left out: `oversized` (`[{holder, placements}]`, too big
+/// for one order) and `failed` (`[{holder, error}]`, not readable), each only when not empty.
+fn left_out(mut answer: Value, sweep: &Sweep) -> Value {
+    if !sweep.oversized.is_empty() {
+        answer["oversized"] = sweep
+            .oversized
+            .iter()
+            .map(|(h, p)| json!({ "holder": h, "placements": p }))
+            .collect();
+    }
+    if !sweep.failed.is_empty() {
+        answer["failed"] = json!(sweep.failed);
+    }
+    answer
 }
 
 /// How `repairTrays` runs: which holders may keep or get a tray, and whether trays of holders no
@@ -4484,7 +4524,7 @@ pub fn repair_trays(host: &dyn Host) -> Result<Value, String> {
 }
 
 /// `repairTrays` with its policy: only as the module's account, the carrier the schedule runs as
-/// (else `tasks.not_permitted`).
+/// (else `tasks.module_account_only`, as the other schedules).
 ///
 /// - Gives trays to holders that miss one, reading at most `SCAN_CAP` tasks of the filter `held`
 ///   from a start point that moves with the day and wraps around, within `CHUNK_COST`. A holder
@@ -4516,15 +4556,15 @@ pub fn repair_trays_with(host: &dyn Host, policy: &Repair) -> Result<Value, Stri
     let trays_room = host.module_rooms()?[TRAYS_ROOM].as_str().map(String::from);
     let Some(trays_room) = trays_room.filter(|_| is_module_account(host)) else {
         return Err(error_with(
-            "tasks.not_permitted",
-            404,
+            "tasks.module_account_only",
+            422,
             "repairTrays runs only as the module's account",
             "It runs daily on its own; nothing to call.",
             json!({}),
         ));
     };
     let start = repair_start(host.now());
-    let mut sweep = Sweep::new(policy.eligible, SCAN_CAP, CHUNK_COST, TooBig::Report);
+    let mut sweep = Sweep::new(policy.eligible, SCAN_CAP, CHUNK_COST);
     sweep.run(host, Some(start.clone()), None)?;
     if sweep.stop == Stop::Exhausted {
         sweep.run(host, None, Some(&start))?;
@@ -4709,22 +4749,28 @@ fn query_ids(host: &dyn Host, t: &str, wh: &str, max: usize) -> Result<Vec<Strin
     Ok(out)
 }
 
-/// The task tray an object lies in, as `(room, holder)`: the first of its rooms that is the
-/// `taskRoom` of a holder's tray. A room the kernel shows as the `taskRoom` of more than one holder
-/// is refused (`tasks.end_ambiguous`), never read as the first holder's.
+/// The task tray an absence lies in, as `(room, holder)`: only for an object that carries nothing
+/// but `tasks:Absence` and lies in exactly one room, the `taskRoom` of a holder's tray. An absence
+/// attached to a task that lies in several trays (one assigned to two holders) would otherwise
+/// seat its deputy in a tray its writer has no right in. A room the kernel shows as the `taskRoom`
+/// of more than one holder is refused (`tasks.end_ambiguous`), never read as the first holder's.
 fn tray_of(host: &dyn Host, view: &Value) -> Result<Option<(String, String)>, String> {
+    let alone = view["parts"]
+        .as_array()
+        .is_some_and(|p| !p.is_empty() && p.iter().all(|x| x["type"] == ABSENCE));
     let mut rooms = view_rooms(view).unwrap_or_default();
     if let Some(r) = view["room"].as_str()
         && !rooms.iter().any(|x| x == r)
     {
         rooms.push(r.to_string());
     }
-    for room in rooms {
-        if let Some(holder) = single_end_of(host, &room, END_TASK_ROOM_OF)? {
-            return Ok(Some((room, holder)));
-        }
+    let [room] = rooms.as_slice() else {
+        return Ok(None);
+    };
+    if !alone {
+        return Ok(None);
     }
-    Ok(None)
+    Ok(single_end_of(host, room, END_TASK_ROOM_OF)?.map(|holder| (room.clone(), holder)))
 }
 
 /// Whether an object view carries one of the types `ts`.
@@ -4846,6 +4892,13 @@ fn check_absence(host: &dyn Host, entry: &Value, view: &Value, id: &str) -> Resu
     if let Some(deputy) = text(absence, "deputy")
         && let Some(reason) = deputy_fault(host, deputy, &holder)
     {
+        // decided on what the module's account reads; an object that is no account is not told
+        // apart from an unknown one (`onAbsence` has already answered by the writer's own view)
+        let reason = if reason == "not_account" {
+            "unknown"
+        } else {
+            reason
+        };
         return Err(deputy_invalid(id, deputy, reason));
     }
     Ok(())
@@ -4924,11 +4977,16 @@ pub fn on_absence(host: &dyn Host, params: &Value) -> Result<Value, String> {
     let Some((room, holder)) = tray_of(&*carrier, &view)? else {
         return Ok(json!({ "skipped": "no_tray" }));
     };
-    if !deleting
-        && let Some(deputy) = part(&view, ABSENCE).and_then(|a| text(a, "deputy"))
-        && let Some(reason) = deputy_fault(&*carrier, deputy, &holder)
-    {
-        return Err(deputy_invalid(id, deputy, reason));
+    if !deleting && let Some(deputy) = part(&view, ABSENCE).and_then(|a| text(a, "deputy")) {
+        // the reason tells the writer only of what it reads itself
+        let reason = if deputy != holder && host.get(deputy).is_err() {
+            Some("unknown")
+        } else {
+            deputy_fault(&*carrier, deputy, &holder)
+        };
+        if let Some(reason) = reason {
+            return Err(deputy_invalid(id, deputy, reason));
+        }
     }
     let running = running_deputies(&*carrier)?;
     let ops = deputy_ops(&*carrier, &room, &holder, &running)?;
@@ -4943,9 +5001,10 @@ pub fn on_absence(host: &dyn Host, params: &Value) -> Result<Value, String> {
 /// Schedule `syncDeputies` (hourly, as the module's account; any other identity gets
 /// `tasks.module_account_only`): for every tray with an absence that has begun and is not deleted
 /// yet, seats exactly the deputies of its running absences that may stand in and unseats the
-/// rest, each tray in a transaction of its own. It looks at the state, not at what happened since
-/// the last run: a missed run leaves nothing behind. A tray the kernel refuses is named in
-/// `failed` and tried again in the next run. Answers `{trays, seated, unseated, failed}`.
+/// rest, one order per tray in the open order: seats are memberships, which the kernel does not
+/// let an explicit transaction write (`tx.unsupported`), so a refusal aborts the whole run and the
+/// next run repeats it. It looks at the state, not at what happened since the last run. A tray
+/// whose deputies cannot be read is named in `failed`. Answers `{trays, seated, unseated, failed}`.
 pub fn sync_deputies(host: &dyn Host) -> Result<Value, String> {
     if !is_module_account(host) {
         return Err(error_with(
@@ -4985,15 +5044,12 @@ pub fn sync_deputies(host: &dyn Host) -> Result<Value, String> {
             ops.iter().filter(|o| o["op"] == "seat").count(),
             ops.iter().filter(|o| o["op"] == "unseat").count(),
         );
-        match write_alone(host, ops) {
-            Ok(()) => {
-                seated += s;
-                unseated += u;
-            }
-            Err(TxFailure::Begin(e) | TxFailure::Write(e)) => {
-                failed.push(json!({ "room": room, "error": error_id(&e) }));
-            }
-        }
+        // seating and unseating write memberships, which no explicit transaction can hold
+        // (`tx.unsupported`): the open order writes them; a refusal aborts the run, which the next
+        // one repeats
+        host.order(&Value::Array(ops))?;
+        seated += s;
+        unseated += u;
     }
     Ok(json!({ "trays": trays.len(), "seated": seated, "unseated": unseated, "failed": failed }))
 }
@@ -5049,12 +5105,15 @@ fn delete_expired(host: &dyn Host) -> Result<(usize, Vec<Value>), String> {
         if !alone {
             continue;
         }
-        let mut ops = match tray_of(host, &view)? {
-            Some((room, holder)) => deputy_ops(host, &room, &holder, &running)?,
-            None => vec![],
-        };
-        ops.push(json!({ "op": "delete", "id": id }));
-        match write_alone(host, ops) {
+        // the deputies of its tray first, in the open order (memberships cannot be written in an
+        // explicit transaction); then the absence alone in a transaction of its own
+        if let Some((room, holder)) = tray_of(host, &view)? {
+            let seats = deputy_ops(host, &room, &holder, &running)?;
+            if !seats.is_empty() {
+                host.order(&Value::Array(seats))?;
+            }
+        }
+        match write_alone(host, vec![json!({ "op": "delete", "id": id })]) {
             Ok(()) => deleted += 1,
             Err(TxFailure::Begin(e) | TxFailure::Write(e)) => {
                 failed.push(json!({ "id": id, "error": error_id(&e) }));

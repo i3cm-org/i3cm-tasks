@@ -198,8 +198,9 @@ export const operations: OperationDef[] = [
    *  seats the deputies of the running absences of its tray, as the module's account. */
   { name: "onAbsence", hookOnly: true, impersonates: ["system"] },
   /** The hourly schedule's operation: seats and unseats the deputies of every tray with an absence
-   *  that has begun, one transaction per tray; it refuses any identity but the module's account
-   *  and impersonates it only to tell whether it already runs as it. */
+   *  that has begun, one order per tray in the open order (seats cannot be written in a
+   *  transaction); it refuses any identity but the module's account and impersonates it only to
+   *  tell whether it already runs as it. */
   { name: "syncDeputies", impersonates: ["system"] },
   /** The daily schedule's operation, as the module's account: trays for holders that miss one,
    *  deletes absences 30 days after their end, and the trays of holders that no longer exist. It

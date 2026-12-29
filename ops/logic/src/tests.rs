@@ -1810,13 +1810,14 @@ impl<'a> As<'a> {
             k.txs.borrow_mut().get_mut(tx).unwrap().state = "aborted";
             return Err(upgrade_pending());
         }
-        // deleting a room ends assignments, which no transaction holds yet
-        if ops
-            .as_array()
-            .into_iter()
-            .flatten()
-            .any(|op| op["op"] == "delete" && op["id"].as_str().is_some_and(|id| k.is_room(id)))
-        {
+        // rooms, assignments and memberships are not written in a transaction yet: deleting a
+        // room ends its assignments, seating writes a membership, a new room its tree
+        if ops.as_array().into_iter().flatten().any(|op| {
+            (op["op"] == "delete" && op["id"].as_str().is_some_and(|id| k.is_room(id)))
+                || op["op"] == "seat"
+                || op["op"] == "unseat"
+                || (op["op"] == "create" && op["types"].get(ROOM).is_some())
+        }) {
             k.txs.borrow_mut().get_mut(tx).unwrap().state = "aborted";
             return Err(kernel_error("tx.unsupported"));
         }
@@ -5541,16 +5542,13 @@ fn a_target_that_takes_no_tray_is_refused() {
 }
 
 #[test]
-fn a_holder_the_carrier_cannot_read_aborts_loudly() {
+fn a_holder_the_carrier_cannot_read_gets_no_tray() {
+    // as the kernel keeps an invited agent's account: out of the module's account's sight
     let mut k = hooked();
     k.hidden.insert(SYSTEM, ["h".to_string()].into());
-    let e = err(k.order_as("worker", &assign_op("t", "h")));
-    assert_eq!(e["error_id"], "tasks.tray_failed");
-    assert_eq!(
-        e["params"],
-        json!({ "holder": "h", "error": "object.not_found" })
-    );
-    assert_eq!(k.refs("t", "assignees"), json!([]));
+    k.order_as("worker", &assign_op("t", "h")).unwrap();
+    assert_eq!(k.refs("t", "assignees"), json!(["h"]));
+    assert!(part(&k.obj("h"), TRAY).is_none());
 }
 
 #[test]
@@ -5997,7 +5995,7 @@ fn activate_works_in_sections_like_the_upgrade() {
 }
 
 #[test]
-fn an_oversized_holder_ends_the_migration_before_its_section_writes() {
+fn an_oversized_holder_is_left_out_of_the_migration_and_named() {
     let k = world();
     put_task(&k, "a", "r1", json!({ "assignees": ["e"] }));
     put_task(&k, "z", "r1", json!({ "assignees": ["h"] }));
@@ -6008,13 +6006,14 @@ fn an_oversized_holder_ends_the_migration_before_its_section_writes() {
     assert_eq!(r["more"], true);
     assert!(part(&k.obj("e"), TRAY).is_some());
     let orders = carrier_orders(&k).len();
-    let e = err(upgrade(&k, Value::Null, r["state"].clone()));
-    assert_eq!(e["error_id"], "tasks.migrate_incomplete");
+    // h is named and left out: a failed upgrade would lock the module in the tenant
+    let r = upgrade(&k, Value::Null, r["state"].clone()).unwrap();
     assert_eq!(
-        e["params"],
-        json!({ "holder": "h", "placements": OVERSIZED + 1, "reason": "oversized" })
+        r["oversized"],
+        json!([{ "holder": "h", "placements": OVERSIZED + 1 }])
     );
     assert_eq!(carrier_orders(&k).len(), orders);
+    assert!(part(&k.obj("h"), TRAY).is_none());
     // the earlier section stays written
     assert!(part(&k.obj("e"), TRAY).is_some());
 }
@@ -6085,8 +6084,8 @@ fn repair_runs_only_as_the_carrier() {
         json!({ "assignees": ["h"] }),
     );
     let e = err(k.request("worker", "repairTrays", &json!({})));
-    assert_eq!(e["error_id"], "tasks.not_permitted");
-    assert_eq!(e["status"], 404);
+    assert_eq!(e["error_id"], "tasks.module_account_only");
+    assert_eq!(e["status"], 422);
     assert!(part(&k.obj("h"), TRAY).is_none());
 }
 
@@ -6361,8 +6360,8 @@ fn counting_placements_stops_reading_at_the_limit() {
     }
     k.apply_rules();
     k.ends_log.borrow_mut().clear();
-    let e = err(upgrade(&k, Value::Null, json!({})));
-    assert_eq!(e["error_id"], "tasks.migrate_incomplete");
+    let r = upgrade(&k, Value::Null, json!({})).unwrap();
+    assert_eq!(r["oversized"][0]["holder"], "h", "{r}");
     let pages = k
         .ends_log
         .borrow()
@@ -10496,6 +10495,44 @@ fn an_existing_task_is_not_hung_under_a_parent_the_identity_may_delete_but_not_t
 }
 
 #[test]
+fn an_existing_task_named_by_its_id_in_another_spelling_is_still_checked() {
+    let x = "0a1b2c3d-0000-4000-8000-00000000000a";
+    let mut k = world();
+    k.transition_delete = true;
+    let open = json!({ "subject": "s", "status": "open" });
+    k.add_task(x, "r1", open.clone(), json!({}));
+    k.add_task("p", ROOM_TASKS, open, json!({}));
+    for spelled in [
+        x.to_uppercase(),
+        x.replace('-', ""),
+        format!("{{{x}}}"),
+        format!("urn:uuid:{x}"),
+        format!("URN:UUID:{}", x.to_uppercase()),
+    ] {
+        assert_eq!(
+            err_id(step(
+                &k,
+                "worker",
+                &linking(x, "parent", "p", &spelled, "p")
+            )),
+            "tasks.part_not_deletable",
+            "{spelled}"
+        );
+        assert_eq!(
+            err_id(step(
+                &k,
+                "worker",
+                &linking("p", "subtasks", x, &spelled, "p")
+            )),
+            "tasks.part_not_deletable",
+            "{spelled}"
+        );
+    }
+    assert_eq!(canonical_uuid("new-task"), None);
+    assert_eq!(canonical_uuid(&x.to_uppercase()).as_deref(), Some(x));
+}
+
+#[test]
 fn a_new_task_may_be_hung_under_a_parent_the_identity_may_delete() {
     let mut k = world();
     k.transition_delete = true;
@@ -12046,6 +12083,73 @@ fn an_invited_agent_the_module_cannot_read_writes_no_absence() {
     // a person the module reads and the module's own account still write absences
     assert!(check_absence_entry(&k, "later", "h").is_ok());
     assert!(check_absence_entry(&k, "later", SYSTEM).is_ok());
+}
+
+#[test]
+fn an_absence_on_a_task_in_two_trays_seats_nobody() {
+    let k = absent_world();
+    k.give_tray("e");
+    let (tray_h, _) = k.trays_of("h");
+    let (tray_e, _) = k.trays_of("e");
+    // a task assigned to h and e lies in both trays; h attaches an absence naming itself
+    put_absence(&k, "shared", &tray_e, "2026-11-27", "2026-11-30", Some("h"));
+    {
+        let mut objects = k.objects.borrow_mut();
+        objects.get_mut("shared").unwrap()["parts"]
+            .as_array_mut()
+            .unwrap()
+            .push(json!({ "type": TASK, "attributes": { "subject": "s", "status": "open" } }));
+    }
+    k.placements
+        .borrow_mut()
+        .get_mut("shared")
+        .unwrap()
+        .push((tray_h.clone(), String::new()));
+    let r = k
+        .hook(
+            "h",
+            "onAbsence",
+            &json!({ "phase": "after", "on": "update", "type": ABSENCE, "id": "shared" }),
+        )
+        .unwrap();
+    assert_eq!(r, json!({ "skipped": "no_tray" }));
+    assert!(k.seated(&tray_e, SEAT_DEPUTY).is_empty());
+    // an absence alone in one tray is one
+    put_absence(&k, "own", &tray_h, "2026-11-27", "2026-11-30", None);
+    assert!(check_absence_entry(&k, "own", "h").is_ok());
+    // nor does one lying in two trays count, even alone
+    put_absence(&k, "twice", &tray_h, "2026-11-27", "2026-11-30", None);
+    k.placements
+        .borrow_mut()
+        .get_mut("twice")
+        .unwrap()
+        .push((tray_e, String::new()));
+    assert_eq!(
+        err_id(check_absence_entry(&k, "twice", "h")),
+        "tasks.absence_misplaced"
+    );
+}
+
+#[test]
+fn a_deputy_the_writer_cannot_read_is_unknown_to_it() {
+    let mut k = absent_world();
+    // e exists and is an account, but h does not read it
+    k.hidden.entry("h").or_default().insert("e".to_string());
+    let (tray, _) = k.trays_of("h");
+    put_absence(&k, "a", &tray, "2026-11-27", "2026-11-30", Some("e"));
+    let e = err(k.hook(
+        "h",
+        "onAbsence",
+        &json!({ "phase": "after", "on": "create", "type": ABSENCE, "id": "a" }),
+    ));
+    assert_eq!(
+        (e["error_id"].clone(), e["params"]["reason"].clone()),
+        (json!("tasks.deputy_invalid"), json!("unknown"))
+    );
+    // the order's end tells an object that is no account apart from nothing at all neither
+    put_absence(&k, "b", &tray, "2026-11-27", "2026-11-30", Some("r1"));
+    let e = err(check_absence_entry(&k, "b", "h"));
+    assert_eq!(e["params"]["reason"], "unknown");
 }
 
 #[test]

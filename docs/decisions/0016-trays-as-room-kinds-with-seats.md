@@ -71,5 +71,6 @@ without taking over the work.
   the rules (`placement.bad_target`); this version needs a kernel that resolves it on the facets too.
 - A tray order fails as a whole when the kernel refuses a part of it; the hook then refuses the order,
   link or account that caused it, with the kernel's error in the message.
-- The hourly sync is the safety net for absences that begin or end without being written, and for a
-  deleted absence the hook can no longer read.
+- The hourly sync is the safety net for absences that begin or end without being written. Seats are
+  memberships, which the kernel does not write inside an explicit transaction: the module seats and
+  unseats in its open order only.
