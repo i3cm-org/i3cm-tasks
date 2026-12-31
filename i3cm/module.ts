@@ -59,9 +59,10 @@ export const profiles: RoomProfileDef[] = [
   /** Seat `holder` of a task tray: reads and writes the tasks assigned to the holder. */
   { name: "assignee", rights: [
     { sign: "+", art: ["read", "write"], types: ["tasks:Task", "tasks:Deadline", "tasks:Open", "tasks:Escalation"] } ] },
-  /** Seat `holder` of a task tray: the holder's own absences. */
+  /** Seat `holder` of a task tray: the holder's own absences, deleting them included (the deputy
+   *  goes at once). */
   { name: "absenceOwner", rights: [
-    { sign: "+", art: ["read", "create", "write"], types: ["tasks:Absence"] } ] },
+    { sign: "+", art: ["read", "create", "write", "delete"], types: ["tasks:Absence"] } ] },
   /** Seat `holder` of a watch room: reads the tasks that may be escalated to the holder. */
   { name: "escalation", rights: [
     { sign: "+", art: ["read"], types: ["tasks:Task", "tasks:Deadline", "tasks:Open", "tasks:Escalation"] } ] },

@@ -1592,7 +1592,7 @@ fn world() -> Kernel {
         ),
         (
             "absenceOwner",
-            vec![(vec!["read", "create", "write"], vec![ABSENCE])],
+            vec![(vec!["read", "create", "write", "delete"], vec![ABSENCE])],
         ),
         (
             "deputy",
@@ -12494,4 +12494,14 @@ fn an_absence_placed_into_a_second_room_loses_its_deputy_in_the_hourly_run() {
         (json!(2), json!(1), json!([]))
     );
     assert!(k.seated(&tray, SEAT_DEPUTY).is_empty());
+}
+
+#[test]
+fn the_holder_deletes_its_own_absence_and_the_deputy_does_not() {
+    let k = absent_world();
+    let (tray, _) = k.trays_of("h");
+    put_absence(&k, "a1", &tray, "2026-11-27", "2026-11-27", Some("e"));
+    sync(&k);
+    assert!(k.who("h").may("a1", "delete").unwrap());
+    assert!(!k.who("e").may("a1", "delete").unwrap());
 }

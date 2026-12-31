@@ -36,7 +36,7 @@ profile of that module; the module's documentation names it.
 | `tasks:reader` | read on all tasks and deadlines in the tenant | people who must see all tasks without changing them (controlling, auditors) |
 | `tasks:worker` | everything of `tasks:reader`, and write and create on all tasks and deadlines; delete only in the module room `tasks` (since 0.9.0-alpha.1 no longer in `tasks-trays`); no place or remove | people who create, assign and manage tasks for others (team leads, dispatchers, the office) |
 | `tasks:assignee` | read and write on tasks and deadlines, at the room of its seat | nobody: the module seats each holder in its own tray |
-| `tasks:absenceOwner` | read, create and write absences, at the room of its seat | nobody: comes with the seat in the own tray |
+| `tasks:absenceOwner` | read, create, write and delete absences, at the room of its seat (delete since 0.9.0-alpha.2) | nobody: comes with the seat in the own tray |
 | `tasks:escalation` | read on tasks and deadlines, at the room of its seat | nobody: the module seats each holder in its own watch room |
 | `tasks:deputy` | read on tasks, deadlines and absences, at the room of its seat | nobody: the module seats a deputy while an absence runs |
 | `tasks:absenceOffice` | read, create and write absences | the office that records absences for others: assign it **at** the room `tasks-trays` (or at one person's tray) |

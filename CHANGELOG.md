@@ -20,6 +20,9 @@ kernel interface of 0.13.0-beta.6 (adds `room-protection`, not used yet).
   keeps for its own work, is refused as a deputy (`tasks.deputy_invalid`, `reason: unknown` to the
   writer) and passed over hourly. Before, the kernel refused its seat for good and aborted every
   `syncDeputies` run of the tenant.
+- **Holders delete their own absences.** The profile `tasks:absenceOwner` (seat `holder` of the
+  task tray) gives `delete` on `tasks:Absence` too; before, a person could only end an absence by
+  changing its dates. Deleting a running absence unseats its deputy at once (`onAbsence`).
 - **An absence placed into a second room** no longer keeps its deputy seated: `syncDeputies` now
   reconciles every tray an absence lies in.
 - **Docs.** Fixed four places that contradicted each other: deleting objects with a task (types,
