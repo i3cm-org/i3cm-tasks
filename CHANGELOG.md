@@ -3,7 +3,7 @@
 Notable changes per version of the `tasks` module, newest first. i3cm is not stable before 1.0;
 read the entry of every version you skip.
 
-## 0.9.0-alpha.2 (unreleased) — kernel 0.13.0-beta.6; deactivated accounts
+## 0.9.0-alpha.2 (2026-12-31) — kernel 0.13.0-beta.6; deactivated accounts
 
 Needs kernel 0.13.0-beta.6 or later (same features as 0.9.0-alpha.1). The component binds the
 kernel interface of 0.13.0-beta.6 (adds `room-protection`, not used yet).
