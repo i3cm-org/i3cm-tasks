@@ -11639,6 +11639,7 @@ fn agent(k: &Kernel, id: &str, purpose: Option<&str>) {
     parts.retain(|p| p["type"] != ACCOUNT);
     let mut attrs = json!({ "login": id });
     if let Some(p) = purpose {
+        // a free label; only `host` marks a controller account
         attrs["purpose"] = json!(p);
     }
     parts.push(json!({ "type": "base:Account", "attributes": { "login": id } }));
@@ -12525,10 +12526,10 @@ fn the_holder_deletes_its_own_absence_and_the_deputy_does_not() {
 }
 
 #[test]
-fn an_agents_account_without_a_purpose_stands_in() {
+fn an_agents_account_with_a_label_as_purpose_stands_in() {
     let k = absent_world();
     let (tray, _) = k.trays_of("h");
-    agent(&k, "e", None);
+    agent(&k, "e", Some("Posteingang"));
     put_absence(&k, "a1", &tray, "2026-11-27", "2026-11-27", Some("e"));
     assert_eq!(sync(&k)["seated"], 1);
     assert_eq!(k.seated(&tray, SEAT_DEPUTY), ["e"]);

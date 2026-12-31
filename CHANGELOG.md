@@ -17,8 +17,8 @@ kernel interface of 0.13.0-beta.6 (adds `room-protection`, not used yet).
     is written. A deputy switched off between that check and the seat is refused by the kernel in
     the same order, and the writer gets the kernel's `seat.holder_invalid`;
   - passes over a deactivated deputy in `syncDeputies` and unseats one seated before.
-- **Deputies are persons' or agents' accounts.** A drone's account (`base:DroneAccount`) and an
-  agent's account with a `purpose` (such as a host's controller account) are refused as a deputy
+- **Deputies are persons' or agents' accounts.** A drone's account (`base:DroneAccount`) and a
+  host's controller account (an agent's account with `purpose: "host"`) are refused as a deputy
   (`tasks.deputy_invalid`, `reason: unknown` to the writer) and passed over hourly. Before, a host's
   controller account as deputy made the kernel refuse its seat (`grant.reserved`) and abort every
   `syncDeputies` run of the tenant.
@@ -29,6 +29,10 @@ kernel interface of 0.13.0-beta.6 (adds `room-protection`, not used yet).
   changing its dates. Deleting a running absence unseats its deputy at once (`onAbsence`).
 - **An absence placed into a second room** no longer keeps its deputy seated: `syncDeputies` now
   reconciles every tray an absence lies in.
+- **Docs.** Fixed four places that contradicted each other: deleting objects with a task (types,
+  operations), access of assignees (types, tenant admin), copies and the escalation record (types,
+  type declaration), what the module's account does (operator README, module declaration).
+
 **Known gaps:**
 
 - A protected room (kernel 0.13.0-beta.6) takes no seat changes: a protected tray whose deputy
@@ -42,10 +46,8 @@ kernel interface of 0.13.0-beta.6 (adds `room-protection`, not used yet).
   absence in that tray is written or reconciled.
 - A holder deletes any absence that lies in its tray, also one an office recorded or an
   administrator placed there in addition.
-
-- **Docs.** Fixed four places that contradicted each other: deleting objects with a task (types,
-  operations), access of assignees (types, tenant admin), copies and the escalation record (types,
-  type declaration), what the module's account does (operator README, module declaration).
+- Inside an explicit transaction, a writer that cannot read the deputy's account may learn the
+  reason `deactivated` when the account is switched off during that transaction.
 
 ## 0.9.0-alpha.1 (2026-12-29) — trays: assigning gives access again; absences with a deputy
 

@@ -925,7 +925,8 @@ tray.
 - **`checkTasks`** (transaction hook) also checks every absence created, updated or attached in the
   order: it lies in a person's task tray (`tasks.absence_misplaced`), `until` is not before `from`
   (`tasks.absence_dates`), the deputy is another person's account or an agent's account (not a
-  group, not a drone's account, not one with a `purpose` such as a host's controller account) that
+  group, not a drone's account, not a host's controller account, `purpose: "host"`; any other
+  `purpose` is a free label) that
   is neither delegated nor deactivated (`tasks.deputy_invalid`,
   `params.reason`: `holder`, `unknown`, `group`, `delegated`, `deactivated`; an object that is no
   person's or agent's account is `unknown`, and so is any refused deputy the writer cannot read; the module's
@@ -942,8 +943,8 @@ tray.
   sit and unseats whoever should not, one order per tray in the open order: seats are memberships,
   which the kernel does not write inside an explicit transaction. Deputies that may not stand in
   (see `checkTasks` above, deactivated ones included) are passed over before any seat is written,
-  so a refusal is left only for an account switched off in between; it aborts the run, and the next
-  run passes it over. It reads at most 2,000 running absences. Answers
+  so a refusal is left for an account switched off in between (the next run passes it over) and
+  for a protected tray (until the protection is lifted); either aborts the run. It reads at most 2,000 running absences. Answers
   `{trays, seated, unseated, failed}` (`failed`: trays whose deputies could not be read, and rooms
   shown as the task room of more than one holder).
 

@@ -4733,23 +4733,23 @@ const ACCOUNT_TYPES: [&str; 4] = [
     "base:DroneAccount",
 ];
 /// The account types a deputy may be: a person's account, or an agent's account that is neither a
-/// drone's (`base:DroneAccount`, derived from `base:AgentAccount`) nor kept by the kernel for its
-/// own work (a `purpose`, such as a host's controller account, which the kernel refuses to seat
-/// with `grant.reserved`: such a seat would abort every hourly run).
+/// drone's (`base:DroneAccount`, derived from `base:AgentAccount`) nor a host's controller account
+/// (`purpose: "host"`), which the kernel refuses to seat (`grant.reserved`): such a seat would
+/// abort every hourly run. Any other `purpose` is a free label and does not count.
 const PERSON_ACCOUNT: &str = "base:PersonAccount";
 const AGENT_ACCOUNT: &str = "base:AgentAccount";
 const DRONE_ACCOUNT: &str = "base:DroneAccount";
+/// The `purpose` of a host's controller account.
+const HOST_PURPOSE: &str = "host";
 
 /// Whether an account (its view) may stand in as a deputy by its kind; see the types above.
 fn deputy_kind(view: &Value) -> bool {
     if part(view, PERSON_ACCOUNT).is_some() {
         return true;
     }
-    part(view, AGENT_ACCOUNT).is_some_and(|a| {
-        a.get("purpose")
-            .and_then(Value::as_str)
-            .is_none_or(|p| p.trim().is_empty())
-    }) && part(view, DRONE_ACCOUNT).is_none()
+    part(view, AGENT_ACCOUNT)
+        .is_some_and(|a| a.get("purpose").and_then(Value::as_str) != Some(HOST_PURPOSE))
+        && part(view, DRONE_ACCOUNT).is_none()
 }
 /// The kernel's type of groups.
 const GROUP_TYPE: &str = "base:Group";
@@ -4842,7 +4842,7 @@ fn deputy_invalid(id: &str, deputy: &str, reason: &str) -> String {
     error_with(
         "tasks.deputy_invalid",
         422,
-        "the deputy of an absence must be another person's or an agent's account, not a group nor an invited agent",
+        "the deputy of an absence must be another person's or an agent's account, not a group, an invited agent or a deactivated account",
         "Name the account of someone else as the deputy.",
         json!({ "id": id, "deputy": deputy, "reason": reason }),
     )
@@ -4952,9 +4952,13 @@ fn running_deputies(host: &dyn Host) -> Result<Vec<(String, String)>, String> {
             continue;
         };
         // a room shown as the task room of more than one holder is left out here (the hourly
-        // run names it in `failed`), so that it holds back no other tray
-        if let Ok(Some((room, _))) = tray_of(host, &view) {
-            out.push((room, deputy.to_string()));
+        // run names it in `failed`), so that it holds back no other tray; any other error stops
+        // the run, which the next one repeats, rather than unseat a deputy it could not read
+        match tray_of(host, &view) {
+            Ok(Some((room, _))) => out.push((room, deputy.to_string())),
+            Ok(None) => {}
+            Err(e) if error_id(&e).as_deref() == Some("tasks.end_ambiguous") => {}
+            Err(e) => return Err(e),
         }
     }
     Ok(out)

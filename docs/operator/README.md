@@ -212,7 +212,8 @@ It runs the schedules (`escalate`, `freezeClosed`, `syncDeputies`, `repairTrays`
 set up the trays and seat their holders and deputies. It never acts as a guardian and grants no
 rights beyond the seats of the trays.
 
-- Do not deactivate it: the escalation stops (its generator rests) until it is active again.
+- Do not deactivate it: the escalation, the freezing, the deputies and the repair of the trays stop
+  (their generators rest) until it is active again.
 - Do not delete it: purging refuses carriers of modules (`purge.carrier_in_use`).
 - It needs no token. Nobody signs in as it.
 
