@@ -118,7 +118,11 @@ test("the profiles of the seats are flat, name only the module's types and reser
     const p = block(moduleTs, "profiles").match(new RegExp(`name:\\s*"${name}"[^\\n]*`))[0];
     assert.doesNotMatch(p, /\bincludes\b/, name);
     for (const r of profileRights(name)) {
-      assert.doesNotMatch(r, /"(grant|place|remove|delete|freeze)"|"\*"/, `${name}: ${r}`);
+      // the holder deletes its own absences (and nothing else); no other seat deletes
+      const forbidden = name === "absenceOwner" && /types:\s*\["tasks:Absence"\]/.test(r)
+        ? /"(grant|place|remove|freeze)"|"\*"/
+        : /"(grant|place|remove|delete|freeze)"|"\*"/;
+      assert.doesNotMatch(r, forbidden, `${name}: ${r}`);
       for (const t of r.match(/types:\s*\[([^\]]*)\]/)[1].matchAll(/"([^"]+)"/g)) {
         assert.ok(t[1].startsWith("tasks:"), `${name}: ${t[1]}`);
       }
@@ -281,8 +285,8 @@ test("the upgrade converts escalatedAt of earlier versions last, after the other
   }
 });
 
-test("the module needs kernel 0.13.0-beta.5 or later with room kinds, seats and folders", () => {
-  assert.match(stripComments(moduleTs), /minKernel:\s*"0\.13\.0-beta\.5"/);
+test("the module needs kernel 0.13.0-beta.6 or later with room kinds, seats and folders", () => {
+  assert.match(stripComments(moduleTs), /minKernel:\s*"0\.13\.0-beta\.6"/);
   assert.match(stripComments(moduleTs), /kernelFeatures:\s*\["clone",\s*"blockers",\s*"weak-references",\s*"room-kinds",\s*"seats",\s*"folders"\]/);
 });
 
@@ -443,7 +447,9 @@ test("delete on the room alone and freeze are given only at the module's rooms, 
   for (const name of ["reader", "worker", ...ROOMLESS, "system"]) {
     for (const r of rights(name)) {
       if (/"freeze"/.test(r)) assert.match(r, /room:\s*"tasks(-trays)?"/, `${name}: ${r}`);
-      if (name !== "system" && /"delete"/.test(r)) assert.match(r, /room:\s*"tasks"/, `${name}: ${r}`);
+      // the holder's own absences are the one delete at the room of a seat (its own tray)
+      const ownAbsences = name === "absenceOwner" && /types:\s*\["tasks:Absence"\]/.test(r);
+      if (name !== "system" && !ownAbsences && /"delete"/.test(r)) assert.match(r, /room:\s*"tasks"/, `${name}: ${r}`);
       // a right without types is a right on the room: never at root
       if (!/types:/.test(r) || (/types:\s*\["\*"\]/.test(r) && !/"place"/.test(r))) assert.match(r, /room:\s*"tasks(-trays)?"/, `${name}: ${r}`);
     }

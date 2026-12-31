@@ -1592,7 +1592,7 @@ fn world() -> Kernel {
         ),
         (
             "absenceOwner",
-            vec![(vec!["read", "create", "write"], vec![ABSENCE])],
+            vec![(vec!["read", "create", "write", "delete"], vec![ABSENCE])],
         ),
         (
             "deputy",
@@ -2465,6 +2465,13 @@ impl<'a> As<'a> {
                         return Err(kernel_error("seat.holder_invalid"));
                     }
                     let sits = k.seated(&room, seat).contains(&holder);
+                    // from 0.13.0-beta.6 on: a deactivated account takes no seat it does not
+                    // hold yet; one it holds stays
+                    if op["op"] == "seat" && !sits && is_deactivated(&h) {
+                        return Err(json!({ "error_id": "seat.holder_invalid",
+                            "params": { "holder": holder, "reason": "deactivated" } })
+                        .to_string());
+                    }
                     if op["op"] == "seat" {
                         k.seat_group(&room, seat);
                         if !sits {
@@ -11603,6 +11610,54 @@ fn person(k: &Kernel, id: &str) {
         .push(json!({ "type": ACCOUNT, "attributes": { "login": id } }));
 }
 
+/// Switches an existing account off (`deactivated` on its account type).
+fn deactivate(k: &Kernel, id: &str) {
+    let mut objects = k.objects.borrow_mut();
+    for p in objects.get_mut(id).unwrap()["parts"]
+        .as_array_mut()
+        .unwrap()
+    {
+        if p["type"] == "base:Account" {
+            p["attributes"]["deactivated"] = json!(true);
+            return;
+        }
+    }
+    // like the kernel: the flag lies on `base:Account`, which every account view lists
+    objects.get_mut(id).unwrap()["parts"]
+        .as_array_mut()
+        .unwrap()
+        .push(json!({ "type": "base:Account", "attributes": { "deactivated": true } }));
+}
+
+/// Turns an existing holder into an agent's account (no person's account), with a `purpose` when
+/// given (a host's controller account has `host`).
+fn agent(k: &Kernel, id: &str, purpose: Option<&str>) {
+    let mut objects = k.objects.borrow_mut();
+    let parts = objects.get_mut(id).unwrap()["parts"]
+        .as_array_mut()
+        .unwrap();
+    parts.retain(|p| p["type"] != ACCOUNT);
+    let mut attrs = json!({ "login": id });
+    if let Some(p) = purpose {
+        // a free label; only `host` marks a controller account
+        attrs["purpose"] = json!(p);
+    }
+    parts.push(json!({ "type": "base:Account", "attributes": { "login": id } }));
+    parts.push(json!({ "type": "base:AgentAccount", "attributes": attrs }));
+}
+
+/// Makes an existing holder a drone's account (`base:DroneAccount`), which no seat of a tray takes.
+fn drone(k: &Kernel, id: &str) {
+    k.objects.borrow_mut().get_mut(id).unwrap()["parts"]
+        .as_array_mut()
+        .unwrap()
+        .extend([
+            json!({ "type": "base:Account", "attributes": { "login": id } }),
+            json!({ "type": "base:AgentAccount", "attributes": { "login": id } }),
+            json!({ "type": "base:DroneAccount", "attributes": {} }),
+        ]);
+}
+
 /// Makes an existing holder an agent a person invited (a delegated account).
 fn delegated(k: &Kernel, id: &str) {
     let mut objects = k.objects.borrow_mut();
@@ -12346,4 +12401,136 @@ fn a_task_created_as_a_part_of_another_modules_task_is_refused_without_a_link_ho
     let params = json!({ "phase": "after", "on": "create", "type": TASK, "id": "s2",
         "op": { "op": "create", "types": { TASK: { "subject": "Step", "status": "open" } } } });
     k.hook("p1", "onTaskStep", &params).unwrap();
+}
+
+// ---------- deactivated accounts (kernel 0.13.0-beta.6) ----------
+
+#[test]
+fn a_deactivated_account_gets_no_tray_and_the_assignment_goes_through() {
+    let k = hooked();
+    person(&k, "e");
+    deactivate(&k, "e");
+    k.order_as("worker", &assign_op("t", "e")).unwrap();
+    assert!(part(&k.obj("e"), TRAY).is_none());
+    assert_eq!(k.refs("t", "assignees"), json!(["e"]));
+    // created deactivated: no tray either
+    let k = world();
+    person(&k, "h");
+    deactivate(&k, "h");
+    let params = json!({ "phase": "after", "on": "create", "type": ACCOUNT, "id": "h" });
+    assert_eq!(
+        k.hook("admin", "trayForAccount", &params).unwrap(),
+        json!({ "tray": "none" })
+    );
+}
+
+#[test]
+fn a_holder_deactivated_after_its_tray_keeps_it() {
+    let k = hooked();
+    person(&k, "e");
+    k.order_as("worker", &assign_op("t", "e")).unwrap();
+    assert!(part(&k.obj("e"), TRAY).is_some());
+    deactivate(&k, "e");
+    let params = json!({ "phase": "after", "on": "create", "type": ACCOUNT, "id": "e" });
+    assert_eq!(
+        k.hook("admin", "trayForAccount", &params).unwrap(),
+        json!({ "tray": "exists" })
+    );
+}
+
+#[test]
+fn a_deactivated_or_drone_deputy_is_refused_and_passed_over() {
+    let k = absent_world();
+    let (tray, _) = k.trays_of("h");
+    deactivate(&k, "e");
+    put_absence(&k, "a1", &tray, "2026-11-27", "2026-11-27", Some("e"));
+    let e = err(k.hook(
+        "h",
+        "onAbsence",
+        &json!({ "phase": "after", "on": "create", "type": ABSENCE, "id": "a1" }),
+    ));
+    assert_eq!(
+        (e["error_id"].clone(), e["params"]["reason"].clone()),
+        (json!("tasks.deputy_invalid"), json!("deactivated"))
+    );
+    // a drone's account (an agent's account the kernel lists with its supertypes) is no deputy,
+    // nor a host's controller account (an agent's account with a purpose)
+    agent(&k, "n", None);
+    drone(&k, "n");
+    put_absence(&k, "a2", &tray, "2026-11-27", "2026-11-27", Some("n"));
+    agent(&k, "m", Some("host"));
+    put_absence(&k, "a3", &tray, "2026-11-27", "2026-11-27", Some("m"));
+    for id in ["a2", "a3"] {
+        let e = err(k.hook(
+            "h",
+            "onAbsence",
+            &json!({ "phase": "after", "on": "create", "type": ABSENCE, "id": id }),
+        ));
+        assert_eq!(e["error_id"], "tasks.deputy_invalid", "{id}");
+    }
+    // the hourly run passes over both and does not fail
+    let r = sync(&k);
+    assert_eq!(r["seated"], 0);
+    assert_eq!(r["failed"], json!([]));
+    assert!(k.seated(&tray, SEAT_DEPUTY).is_empty());
+}
+
+#[test]
+fn a_seated_deputy_deactivated_later_is_unseated_by_the_hourly_run() {
+    let k = absent_world();
+    let (tray, _) = k.trays_of("h");
+    put_absence(&k, "a1", &tray, "2026-11-27", "2026-11-27", Some("e"));
+    sync(&k);
+    assert_eq!(k.seated(&tray, SEAT_DEPUTY), ["e"]);
+    deactivate(&k, "e");
+    let r = sync(&k);
+    assert_eq!(
+        (r["unseated"].clone(), r["failed"].clone()),
+        (json!(1), json!([]))
+    );
+    assert!(k.seated(&tray, SEAT_DEPUTY).is_empty());
+}
+
+#[test]
+fn an_absence_placed_into_a_second_room_loses_its_deputy_in_the_hourly_run() {
+    let k = absent_world();
+    let (tray, _) = k.trays_of("h");
+    put_absence(&k, "a1", &tray, "2026-11-27", "2026-11-27", Some("e"));
+    sync(&k);
+    assert_eq!(k.seated(&tray, SEAT_DEPUTY), ["e"]);
+    k.placements
+        .borrow_mut()
+        .get_mut("a1")
+        .unwrap()
+        .push((k.trays_of("g").0, String::new()));
+    let r = sync(&k);
+    assert_eq!(
+        (
+            r["trays"].clone(),
+            r["unseated"].clone(),
+            r["failed"].clone()
+        ),
+        (json!(2), json!(1), json!([]))
+    );
+    assert!(k.seated(&tray, SEAT_DEPUTY).is_empty());
+}
+
+#[test]
+fn the_holder_deletes_its_own_absence_and_the_deputy_does_not() {
+    let k = absent_world();
+    let (tray, _) = k.trays_of("h");
+    put_absence(&k, "a1", &tray, "2026-11-27", "2026-11-27", Some("e"));
+    sync(&k);
+    assert!(k.who("h").may("a1", "delete").unwrap());
+    assert!(!k.who("e").may("a1", "delete").unwrap());
+}
+
+#[test]
+fn an_agents_account_with_a_label_as_purpose_stands_in() {
+    let k = absent_world();
+    let (tray, _) = k.trays_of("h");
+    agent(&k, "e", Some("Posteingang"));
+    put_absence(&k, "a1", &tray, "2026-11-27", "2026-11-27", Some("e"));
+    assert_eq!(sync(&k)["seated"], 1);
+    assert_eq!(k.seated(&tray, SEAT_DEPUTY), ["e"]);
 }

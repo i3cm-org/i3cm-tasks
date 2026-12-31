@@ -23,7 +23,7 @@ jobs:
       typecat: true
       lint-command: node --test test/module.test.mjs   # the module declaration, read as text
       # the kernel ref the module is built against (a release pins the kernel's tag)
-      kernel-ref: v0.13.0-beta.5
+      kernel-ref: v0.13.0-beta.6
 
   release:
     needs: ci

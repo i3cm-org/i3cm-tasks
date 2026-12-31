@@ -223,10 +223,10 @@ record `tasks:Escalation` (as the account of `tasks`, so the module needs no rig
 
 **Deleting an object that carries a task.** The kernel asks `delete` on every type of an object it
 deletes, the marker included. Either detach `tasks:Task` first (in the same order, before the
-`delete`; the marker goes with it), or give the module's account `delete` on `tasks:Open` too. Since
-0.8.0-alpha.3 the hook `onTaskDelete` also asks, before the delete, that the deleter may delete
-one of your module's types on the object (or is your carrier): `delete` on `tasks:Task` alone does
-not delete your object.
+`delete`; the marker goes with it), or give the module's account `delete` on `tasks:Open` too. From
+0.8.0-alpha.3 to 0.8 the hook `onTaskDelete` also asked that the deleter may delete one of your
+module's types on the object; since 0.9.0-alpha.1 the right to delete at the object's room decides,
+as the kernel rules it (see [operations](operations.md)).
 
 ### Rights
 
@@ -244,8 +244,8 @@ The task part grants nothing; rights come only from profiles.
   (every type it carries) adds `read` and `write` on `tasks:Open`.
 - Where the account of `tasks` cannot read the object (a room it holds no profile in, a hidden
   object), the marker is not kept: see [operations](operations.md#ontaskstep-object-hook).
-- Assignees and escalation targets are only named: in the interim version they read the object only
-  through a profile they hold (see [README](../../README.md)). Holders of `tasks:reader` and
+- Since 0.9.0-alpha.1 assigning gives access: the kernel places the object into the trays of its
+  assignees (read and write) and escalation targets (read), see [README](../../README.md). Holders of `tasks:reader` and
   `tasks:worker`, which act from the root room, read or write the task part of attached tasks too.
 
 ```ts
@@ -356,8 +356,7 @@ adds the targets to `assignees` ([operations](operations.md#escalate)).
   sends it back unchanged: a client that writes whole objects back leaves `tasks:Escalation` out.
 - **With the task.** It goes when `tasks:Task` is detached, and with the object when it is
   deleted. It does not hold its object open: a closed, escalated task freezes as any other.
-- **Copies.** A copy of a task should start without the record; the kernel has no marker for types
-  a copy leaves out yet, so the type carries none.
+- **Copies.** A clone starts without the record (`@noClone`): the copy is not escalated.
 - **Filters, not nodes.** Its attributes are filtered by name on `tasks:Task`
   (`escalationAt.exists()`); the prefix `escalation` keeps them apart from attributes of other
   modules' facets on tasks. They are not known on `tasks:Deadline`, and a node path of a view
@@ -391,7 +390,7 @@ An object of its own (`@noFreeze`, `@noClone`) in its holder's task tray: a time
 |---|---|---|
 | `from` | `LocalDate`, required, indexed | first day away, whole day in the tenant's time zone |
 | `until` | `LocalDate`, required, indexed | last day away, included |
-| `deputy` | `string`, optional | the ID of another account (not a group, not delegated) that reads the tray while the absence runs |
+| `deputy` | `string`, optional | the ID of another person's or agent's account (not a group, not a drone's, not delegated, not deactivated) that reads the tray while the absence runs |
 
 Who writes it: the holder (`tasks:absenceOwner` on the seat), or an office with `tasks:absenceOffice`
 at `tasks-trays`. The rules are checked at the end of the order

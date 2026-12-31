@@ -36,7 +36,7 @@ profile of that module; the module's documentation names it.
 | `tasks:reader` | read on all tasks and deadlines in the tenant | people who must see all tasks without changing them (controlling, auditors) |
 | `tasks:worker` | everything of `tasks:reader`, and write and create on all tasks and deadlines; delete only in the module room `tasks` (since 0.9.0-alpha.1 no longer in `tasks-trays`); no place or remove | people who create, assign and manage tasks for others (team leads, dispatchers, the office) |
 | `tasks:assignee` | read and write on tasks and deadlines, at the room of its seat | nobody: the module seats each holder in its own tray |
-| `tasks:absenceOwner` | read, create and write absences, at the room of its seat | nobody: comes with the seat in the own tray |
+| `tasks:absenceOwner` | read, create, write and delete absences, at the room of its seat (delete since 0.9.0-alpha.2) | nobody: comes with the seat in the own tray |
 | `tasks:escalation` | read on tasks and deadlines, at the room of its seat | nobody: the module seats each holder in its own watch room |
 | `tasks:deputy` | read on tasks, deadlines and absences, at the room of its seat | nobody: the module seats a deputy while an absence runs |
 | `tasks:absenceOffice` | read, create and write absences | the office that records absences for others: assign it **at** the room `tasks-trays` (or at one person's tray) |
@@ -84,8 +84,12 @@ task can give any account or group read and write on it and its subtasks by assi
 whole days in the tenant's time zone, and optionally a `deputy`, the ID of another account)
 in their own task tray. While it runs, the deputy sits on the seat `deputy` of that tray and reads the
 tasks in it, without writing. The module seats and unseats at once when an absence is written and
-checks every hour. The deputy must be another account: not the person themselves, not a group,
-not an account used by an agent on behalf of a person. An agent acting for a person cannot record an
+checks every hour. The deputy must be another person's or agent's account: not the person
+themselves, not a group, not a drone's account, not a host's controller account, not an account used by an agent on behalf of a
+person, and not a deactivated account (since 0.9.0-alpha.2). A deputy deactivated during an absence
+is unseated within the hour. A deactivated account gets no tray; once it is active again it gets
+one from the daily repair while it holds open tasks, otherwise at its first assignment, and only
+then can it record an absence. An agent acting for a person cannot record an
 absence. Absences that ended more than 30 days ago are deleted by the module.
 
 **Deleting.** `tasks:worker` deletes only in the room `tasks`. A task in another room (beside a
