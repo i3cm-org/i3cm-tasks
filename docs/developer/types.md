@@ -390,7 +390,7 @@ An object of its own (`@noFreeze`, `@noClone`) in its holder's task tray: a time
 |---|---|---|
 | `from` | `LocalDate`, required, indexed | first day away, whole day in the tenant's time zone |
 | `until` | `LocalDate`, required, indexed | last day away, included |
-| `deputy` | `string`, optional | the ID of another account (not a group, not delegated) that reads the tray while the absence runs |
+| `deputy` | `string`, optional | the ID of another person's or agent's account (not a group, not a drone's, not delegated, not deactivated) that reads the tray while the absence runs |
 
 Who writes it: the holder (`tasks:absenceOwner` on the seat), or an office with `tasks:absenceOffice`
 at `tasks-trays`. The rules are checked at the end of the order

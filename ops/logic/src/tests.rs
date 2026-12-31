@@ -11617,10 +11617,32 @@ fn deactivate(k: &Kernel, id: &str) {
         .as_array_mut()
         .unwrap()
     {
-        if p["type"].as_str().is_some_and(|t| t.ends_with("Account")) {
+        if p["type"] == "base:Account" {
             p["attributes"]["deactivated"] = json!(true);
+            return;
         }
     }
+    // like the kernel: the flag lies on `base:Account`, which every account view lists
+    objects.get_mut(id).unwrap()["parts"]
+        .as_array_mut()
+        .unwrap()
+        .push(json!({ "type": "base:Account", "attributes": { "deactivated": true } }));
+}
+
+/// Turns an existing holder into an agent's account (no person's account), with a `purpose` when
+/// given (a host's controller account has `host`).
+fn agent(k: &Kernel, id: &str, purpose: Option<&str>) {
+    let mut objects = k.objects.borrow_mut();
+    let parts = objects.get_mut(id).unwrap()["parts"]
+        .as_array_mut()
+        .unwrap();
+    parts.retain(|p| p["type"] != ACCOUNT);
+    let mut attrs = json!({ "login": id });
+    if let Some(p) = purpose {
+        attrs["purpose"] = json!(p);
+    }
+    parts.push(json!({ "type": "base:Account", "attributes": { "login": id } }));
+    parts.push(json!({ "type": "base:AgentAccount", "attributes": attrs }));
 }
 
 /// Makes an existing holder a drone's account (`base:DroneAccount`), which no seat of a tray takes.
@@ -11628,7 +11650,11 @@ fn drone(k: &Kernel, id: &str) {
     k.objects.borrow_mut().get_mut(id).unwrap()["parts"]
         .as_array_mut()
         .unwrap()
-        .push(json!({ "type": "base:DroneAccount", "attributes": { "login": id } }));
+        .extend([
+            json!({ "type": "base:Account", "attributes": { "login": id } }),
+            json!({ "type": "base:AgentAccount", "attributes": { "login": id } }),
+            json!({ "type": "base:DroneAccount", "attributes": {} }),
+        ]);
 }
 
 /// Makes an existing holder an agent a person invited (a delegated account).
@@ -12426,13 +12452,21 @@ fn a_deactivated_or_drone_deputy_is_refused_and_passed_over() {
         (e["error_id"].clone(), e["params"]["reason"].clone()),
         (json!("tasks.deputy_invalid"), json!("deactivated"))
     );
-    // a drone's account (without a person's account) is no deputy
-    k.objects.borrow_mut().get_mut("n").unwrap()["parts"]
-        .as_array_mut()
-        .unwrap()
-        .retain(|p| p["type"] != ACCOUNT);
+    // a drone's account (an agent's account the kernel lists with its supertypes) is no deputy,
+    // nor a host's controller account (an agent's account with a purpose)
+    agent(&k, "n", None);
     drone(&k, "n");
     put_absence(&k, "a2", &tray, "2026-11-27", "2026-11-27", Some("n"));
+    agent(&k, "m", Some("host"));
+    put_absence(&k, "a3", &tray, "2026-11-27", "2026-11-27", Some("m"));
+    for id in ["a2", "a3"] {
+        let e = err(k.hook(
+            "h",
+            "onAbsence",
+            &json!({ "phase": "after", "on": "create", "type": ABSENCE, "id": id }),
+        ));
+        assert_eq!(e["error_id"], "tasks.deputy_invalid", "{id}");
+    }
     // the hourly run passes over both and does not fail
     let r = sync(&k);
     assert_eq!(r["seated"], 0);
@@ -12454,22 +12488,6 @@ fn a_seated_deputy_deactivated_later_is_unseated_by_the_hourly_run() {
         (json!(1), json!([]))
     );
     assert!(k.seated(&tray, SEAT_DEPUTY).is_empty());
-}
-
-#[test]
-fn a_seat_refused_for_a_deactivated_deputy_reads_as_the_modules_error() {
-    let refused = json!({ "error_id": "seat.holder_invalid",
-        "params": { "holder": "e", "reason": "deactivated" } })
-    .to_string();
-    assert_eq!(
-        seat_refused(&refused),
-        Some(("e".to_string(), "deactivated".to_string()))
-    );
-    assert_eq!(
-        seat_refused(&kernel_error("seat.holder_invalid")),
-        Some((String::new(), "unknown".to_string()))
-    );
-    assert_eq!(seat_refused(&kernel_error("rights.denied")), None);
 }
 
 #[test]
@@ -12504,4 +12522,14 @@ fn the_holder_deletes_its_own_absence_and_the_deputy_does_not() {
     sync(&k);
     assert!(k.who("h").may("a1", "delete").unwrap());
     assert!(!k.who("e").may("a1", "delete").unwrap());
+}
+
+#[test]
+fn an_agents_account_without_a_purpose_stands_in() {
+    let k = absent_world();
+    let (tray, _) = k.trays_of("h");
+    agent(&k, "e", None);
+    put_absence(&k, "a1", &tray, "2026-11-27", "2026-11-27", Some("e"));
+    assert_eq!(sync(&k)["seated"], 1);
+    assert_eq!(k.seated(&tray, SEAT_DEPUTY), ["e"]);
 }

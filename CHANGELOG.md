@@ -14,17 +14,35 @@ kernel interface of 0.13.0-beta.6 (adds `room-protection`, not used yet).
     instead of failing in the kernel; once the account is active again it gets its tray from the
     daily `repairTrays` (while it holds open tasks) or at its next assignment. An account deactivated after it got its tray keeps it;
   - refuses a deactivated deputy with `tasks.deputy_invalid` (`reason: deactivated`) when an absence
-    is written, also when the kernel refuses the seat in the same order (switched off in between);
+    is written. A deputy switched off between that check and the seat is refused by the kernel in
+    the same order, and the writer gets the kernel's `seat.holder_invalid`;
   - passes over a deactivated deputy in `syncDeputies` and unseats one seated before.
-- **Deputies are persons' or agents' accounts.** A drone's account, or another account the kernel
-  keeps for its own work, is refused as a deputy (`tasks.deputy_invalid`, `reason: unknown` to the
-  writer) and passed over hourly. Before, the kernel refused its seat for good and aborted every
+- **Deputies are persons' or agents' accounts.** A drone's account (`base:DroneAccount`) and an
+  agent's account with a `purpose` (such as a host's controller account) are refused as a deputy
+  (`tasks.deputy_invalid`, `reason: unknown` to the writer) and passed over hourly. Before, a host's
+  controller account as deputy made the kernel refuse its seat (`grant.reserved`) and abort every
   `syncDeputies` run of the tenant.
+- **`syncDeputies` no longer stops at an ambiguous tray.** A room shown as the task room of more
+  than one holder is named in `failed`; the other trays are reconciled.
 - **Holders delete their own absences.** The profile `tasks:absenceOwner` (seat `holder` of the
   task tray) gives `delete` on `tasks:Absence` too; before, a person could only end an absence by
   changing its dates. Deleting a running absence unseats its deputy at once (`onAbsence`).
 - **An absence placed into a second room** no longer keeps its deputy seated: `syncDeputies` now
   reconciles every tray an absence lies in.
+**Known gaps:**
+
+- A protected room (kernel 0.13.0-beta.6) takes no seat changes: a protected tray whose deputy
+  should go makes `syncDeputies` fail for the tenant until the protection is lifted. Do not
+  protect trays or `tasks-trays`.
+- A person account that is active again gets its tray from the daily `repairTrays` only while it
+  holds open tasks; otherwise at its first assignment. Until then it records no absence.
+- Changing an absence whose deputy was deactivated meanwhile is refused (`tasks.deputy_invalid`);
+  name another deputy, or delete the absence.
+- An absence moved out of its tray by an administrator keeps its deputy seated until another
+  absence in that tray is written or reconciled.
+- A holder deletes any absence that lies in its tray, also one an office recorded or an
+  administrator placed there in addition.
+
 - **Docs.** Fixed four places that contradicted each other: deleting objects with a task (types,
   operations), access of assignees (types, tenant admin), copies and the escalation record (types,
   type declaration), what the module's account does (operator README, module declaration).

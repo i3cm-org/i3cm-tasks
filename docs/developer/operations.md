@@ -881,9 +881,16 @@ local names for every order of a frame and the migration writes several trays in
 
 A holder that already has `tasks:Tray` gets nothing. A delegated account (an agent acting on behalf
 of a person) gets no tray; the kernel keeps such an account where the module's account does not
-read it, and a holder the module's account cannot read gets no tray either. When the kernel refuses
-the order, the hook refuses what caused it with `tasks.tray_failed` (409, `params`: `holder`,
-`error`: the kernel's `error_id`). The kernel writes no rooms and seats inside an explicit
+read it, and a holder the module's account cannot read gets no tray either. Nor does a deactivated
+account (`deactivated` on `base:Account`, from kernel 0.13.0-beta.6 on): it takes no seat it does
+not hold yet. Assigning a task to it goes through and gives it no access; once it is active again
+it gets its tray from the daily `repairTrays` (while it holds open tasks) or at its next assignment.
+An account deactivated after it got its tray keeps it (the kernel keeps a seat it holds).
+
+When the kernel refuses the order, the hook fails. In a hook the kernel answers with the error of
+the order it refused (for example `seat.holder_invalid` or `tx.unsupported`); `tasks.tray_failed`
+(409, `params`: `holder`, `error`: the kernel's `error_id`) is what the module returns, which an
+operation called by route passes on. The kernel writes no rooms and seats inside an explicit
 transaction (`tx.unsupported`): an order in such a transaction that gives a holder its first tray
 fails this way.
 
@@ -891,12 +898,6 @@ fails this way.
   `tasks:system`): the trays of the linked holder.
 - **`trayForAccount`** (object hook, after creating a `base:PersonAccount`, acting as
   `tasks:system`): the trays of the new account. Answers `{tray: "created" | "exists" | "none"}`.
-
-A deactivated account (`deactivated` on its account type) gets no tray, as a delegated one
-(`none`): from kernel 0.13.0-beta.6 on it takes no seat it does not hold yet. Assigning a task to
-it goes through and gives it no access; once it is active again it gets its tray from the daily
-`repairTrays` (while it holds open tasks) or at its next assignment. An
-account deactivated after it got its tray keeps it (the kernel keeps a seat it holds).
 - **`setUpTrays`** (lifecycle hook at `activate` and `upgrade`, after `markOpenTasks`): in sections,
   first every person account, then the holders of open tasks (`@tasks:held`). Each section answers
   `{more: true, state: {phase, after}}` until the last answers `{trays, tasks}`. A holder too big
@@ -923,8 +924,9 @@ tray.
 
 - **`checkTasks`** (transaction hook) also checks every absence created, updated or attached in the
   order: it lies in a person's task tray (`tasks.absence_misplaced`), `until` is not before `from`
-  (`tasks.absence_dates`), the deputy is another person's or agent's account (not a group, not a
-  drone's account) that is neither delegated nor deactivated (`tasks.deputy_invalid`,
+  (`tasks.absence_dates`), the deputy is another person's account or an agent's account (not a
+  group, not a drone's account, not one with a `purpose` such as a host's controller account) that
+  is neither delegated nor deactivated (`tasks.deputy_invalid`,
   `params.reason`: `holder`, `unknown`, `group`, `delegated`, `deactivated`; an object that is no
   person's or agent's account is `unknown`, and so is any refused deputy the writer cannot read; the module's
   account decides, so a person names a deputy whose account it does not read), and no delegated account wrote it (`tasks.deputy_by_agent`). An account that wrote

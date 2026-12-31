@@ -623,7 +623,8 @@ fn next_room(host: &dyn Host, view: &Value, id: &str) -> Result<String, String> 
 pub enum TrayOutcome {
     /// The holder already has its tray; nothing was written.
     Exists,
-    /// The holder gets no tray: `eligible` refuses it (a delegated account).
+    /// The holder gets no tray: `eligible` refuses it (a delegated or deactivated account), or the
+    /// module's account cannot read it.
     None,
     /// The tray was created with its two rooms, and the holder seated.
     Created,
@@ -4731,10 +4732,25 @@ const ACCOUNT_TYPES: [&str; 4] = [
     "base:AgentAccount",
     "base:DroneAccount",
 ];
-/// The types of accounts that may stand in as a deputy: a person's or an agent's account. A
-/// drone's account, or any other account the kernel keeps for its own work, sits on no seat of a
-/// tray (a seat the kernel refuses for good would abort every hourly run).
-const DEPUTY_TYPES: [&str; 2] = ["base:PersonAccount", "base:AgentAccount"];
+/// The account types a deputy may be: a person's account, or an agent's account that is neither a
+/// drone's (`base:DroneAccount`, derived from `base:AgentAccount`) nor kept by the kernel for its
+/// own work (a `purpose`, such as a host's controller account, which the kernel refuses to seat
+/// with `grant.reserved`: such a seat would abort every hourly run).
+const PERSON_ACCOUNT: &str = "base:PersonAccount";
+const AGENT_ACCOUNT: &str = "base:AgentAccount";
+const DRONE_ACCOUNT: &str = "base:DroneAccount";
+
+/// Whether an account (its view) may stand in as a deputy by its kind; see the types above.
+fn deputy_kind(view: &Value) -> bool {
+    if part(view, PERSON_ACCOUNT).is_some() {
+        return true;
+    }
+    part(view, AGENT_ACCOUNT).is_some_and(|a| {
+        a.get("purpose")
+            .and_then(Value::as_str)
+            .is_none_or(|p| p.trim().is_empty())
+    }) && part(view, DRONE_ACCOUNT).is_none()
+}
 /// The kernel's type of groups.
 const GROUP_TYPE: &str = "base:Group";
 /// The kernel's assignments and memberships: those of a seat group end with its room.
@@ -4815,7 +4831,7 @@ fn deputy_fault(host: &dyn Host, deputy: &str, holder: &str) -> Option<&'static 
     if part(&view, GROUP_TYPE).is_some() {
         return Some("group");
     }
-    if !carries_any(&view, &DEPUTY_TYPES) {
+    if !deputy_kind(&view) {
         return Some("not_account");
     }
     if is_delegated(&view) {
@@ -4940,7 +4956,9 @@ fn running_deputies(host: &dyn Host) -> Result<Vec<(String, String)>, String> {
         let Some(deputy) = part(&view, ABSENCE).and_then(|a| text(a, "deputy")) else {
             continue;
         };
-        if let Some((room, _)) = tray_of(host, &view)? {
+        // a room shown as the task room of more than one holder is left out here (the hourly
+        // run names it in `failed`), so that it holds back no other tray
+        if let Ok(Some((room, _))) = tray_of(host, &view) {
             out.push((room, deputy.to_string()));
         }
     }
@@ -5022,36 +5040,12 @@ pub fn on_absence(host: &dyn Host, params: &Value) -> Result<Value, String> {
     let count = |op: &str| ops.iter().filter(|o| o["op"] == op).count();
     let out = json!({ "seated": count("seat"), "unseated": count("unseat") });
     if !ops.is_empty() {
-        // the deputy may be switched off between the check above and the seat: the kernel
-        // refuses it in the same order, and the writer gets the module's error
-        carrier
-            .order(&Value::Array(ops))
-            .map_err(|e| match seat_refused(&e) {
-                Some((d, reason)) => deputy_invalid(id, &d, &reason),
-                None => e,
-            })?;
+        // a deputy switched off between the check above and the seat is refused by the kernel in
+        // the same order; in a hook the kernel answers with the error of that order
+        // (`seat.holder_invalid`), not with the hook's own
+        carrier.order(&Value::Array(ops))?;
     }
     Ok(out)
-}
-
-/// The holder and reason of a seat the kernel refused (`seat.holder_invalid`), if `e` is one:
-/// `deactivated` when the kernel names it, else `unknown`.
-fn seat_refused(e: &str) -> Option<(String, String)> {
-    let v: Value = serde_json::from_str(e).ok()?;
-    if v["error_id"] != "seat.holder_invalid" {
-        return None;
-    }
-    let reason = match v["params"]["reason"].as_str() {
-        Some("deactivated") => "deactivated",
-        _ => "unknown",
-    };
-    Some((
-        v["params"]["holder"]
-            .as_str()
-            .unwrap_or_default()
-            .to_string(),
-        reason.to_string(),
-    ))
 }
 
 /// Schedule `syncDeputies` (hourly, as the module's account; any other identity gets
