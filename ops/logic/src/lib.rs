@@ -4811,11 +4811,6 @@ fn absence_rooms(view: &Value) -> Vec<String> {
     rooms
 }
 
-/// Whether an object view carries one of the types `ts`.
-fn carries_any(view: &Value, ts: &[&str]) -> bool {
-    ts.iter().any(|t| part(view, t).is_some())
-}
-
 /// Why the account `deputy` cannot stand in for the holder of a tray, if it cannot: the holder
 /// itself (`holder`), no account the module's account can read (`unknown`, also a deleted one), a
 /// group (`group`), an object that is no person's or agent's account (`not_account`), an agent a
