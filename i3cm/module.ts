@@ -2,7 +2,7 @@ import type { ProfileDef, RightDef, OperationDef, HookDef, ScheduleDef, CarrierD
 
 /** Mandatory module: delivered with the base and active in every tenant from its creation. Needs a
  *  kernel with room kinds, seats and folders (0.13.0-beta.5). */
-export const module = { name: "tasks", requires: ["base"], mandatory: true, version: "0.9.0-alpha.1", minKernel: "0.13.0-beta.5",
+export const module = { name: "tasks", requires: ["base"], mandatory: true, version: "0.9.0-alpha.2", minKernel: "0.13.0-beta.6",
   kernelFeatures: ["clone", "blockers", "weak-references", "room-kinds", "seats", "folders"] };
 /** The work page `main`: the task calendar (template without `data-name` in `ui/tasks.html`), shown
  *  by the frame with its icon. Without `requires`: listed for everyone who sees the module. */

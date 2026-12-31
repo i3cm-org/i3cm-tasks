@@ -208,7 +208,9 @@ then check:
 
 The module brings one carrier (agent account), `tasks:system`, created in every tenant. It holds the
 profile `tasks:system`: everything `tasks:worker` may on tasks and deadlines, and read on `base:Carrier`.
-It is used only by the schedule `escalate`. It never acts as a guardian and grants no rights.
+It runs the schedules (`escalate`, `freezeClosed`, `syncDeputies`, `repairTrays`) and the hooks that
+set up the trays and seat their holders and deputies. It never acts as a guardian and grants no
+rights beyond the seats of the trays.
 
 - Do not deactivate it: the escalation stops (its generator rests) until it is active again.
 - Do not delete it: purging refuses carriers of modules (`purge.carrier_in_use`).

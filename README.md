@@ -1,6 +1,6 @@
 # i3cm-tasks
 
-**Version 0.9.0-alpha.1 needs kernel 0.13.0-beta.5 or later, with the features `clone`, `blockers`, `weak-references`, `room-kinds`, `seats` and `folders`.** Assigning a task gives access again: the module keeps two rooms per holder of tasks (the trays), the kernel places each task into the trays of its assignees and escalation targets, and absences seat a deputy
+**Version 0.9.0-alpha.2 (unreleased) needs kernel 0.13.0-beta.6 or later, with the features `clone`, `blockers`, `weak-references`, `room-kinds`, `seats` and `folders`.** Assigning a task gives access again: the module keeps two rooms per holder of tasks (the trays), the kernel places each task into the trays of its assignees and escalation targets, and absences seat a deputy
 ([Trays](docs/tenant-admin/README.md#trays-and-absences), [CHANGELOG](CHANGELOG.md)). Versions 0.6.0 to 0.8 gave no access through assigning
 ([Version 0.6.0](#version-060-what-it-did-not-do)). Tasks
 that other modules attach to their objects, with a responsible role, came with 0.7.0

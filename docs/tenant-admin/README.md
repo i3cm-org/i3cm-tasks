@@ -84,8 +84,10 @@ task can give any account or group read and write on it and its subtasks by assi
 whole days in the tenant's time zone, and optionally a `deputy`, the ID of another account)
 in their own task tray. While it runs, the deputy sits on the seat `deputy` of that tray and reads the
 tasks in it, without writing. The module seats and unseats at once when an absence is written and
-checks every hour. The deputy must be another account: not the person themselves, not a group,
-not an account used by an agent on behalf of a person. An agent acting for a person cannot record an
+checks every hour. The deputy must be another person's or agent's account: not the person
+themselves, not a group, not a drone's account, not an account used by an agent on behalf of a
+person, and not a deactivated account (since 0.9.0-alpha.2). A deputy deactivated during an absence
+is unseated within the hour; a deactivated account gets no tray until it is active again. An agent acting for a person cannot record an
 absence. Absences that ended more than 30 days ago are deleted by the module.
 
 **Deleting.** `tasks:worker` deletes only in the room `tasks`. A task in another room (beside a

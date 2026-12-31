@@ -648,10 +648,22 @@ pub fn is_delegated(view: &Value) -> bool {
         .is_some_and(|a| !a.is_empty())
 }
 
+/// Whether an account is switched off: `deactivated` is `true` on its account type
+/// (`base:Account` or a type derived from it; missing or `false` is active). From kernel
+/// 0.13.0-beta.6 on, such an account takes no seat it does not hold yet (`seat.holder_invalid`,
+/// `reason: deactivated`); a seat it holds stays.
+pub fn is_deactivated(view: &Value) -> bool {
+    ACCOUNT_TYPES
+        .iter()
+        .any(|t| part(view, t).is_some_and(|a| a.get("deactivated") == Some(&Value::Bool(true))))
+}
+
 /// Whether a holder of rights (its view as the carrier reads it) gets a tray, and so access to the
-/// tasks assigned to it or escalated to it: every account and group except a delegated account.
+/// tasks assigned to it or escalated to it: every account and group except a delegated account
+/// and a deactivated one. A deactivated account gets its tray once it is active again: from
+/// `repairTrays` while it holds open tasks, else at its next assignment.
 pub fn eligible(holder: &Value) -> bool {
-    !is_delegated(holder)
+    !is_delegated(holder) && !is_deactivated(holder)
 }
 
 /// The room kind of the task tray: a room and a folder at once, seats `holder` and `deputy`.
@@ -4712,13 +4724,17 @@ pub const EXPIRED_WHERE: &str = "until < today() - 30 days";
 pub const ABSENCES_MAX: usize = 2000;
 /// Most expired absences one run of `repairTrays` deletes.
 pub const EXPIRED_MAX: usize = 50;
-/// The kernel's types of accounts; a deputy carries one of them.
+/// The kernel's types of accounts.
 const ACCOUNT_TYPES: [&str; 4] = [
     "base:Account",
     "base:PersonAccount",
     "base:AgentAccount",
     "base:DroneAccount",
 ];
+/// The types of accounts that may stand in as a deputy: a person's or an agent's account. A
+/// drone's account, or any other account the kernel keeps for its own work, sits on no seat of a
+/// tray (a seat the kernel refuses for good would abort every hourly run).
+const DEPUTY_TYPES: [&str; 2] = ["base:PersonAccount", "base:AgentAccount"];
 /// The kernel's type of groups.
 const GROUP_TYPE: &str = "base:Group";
 /// The kernel's assignments and memberships: those of a seat group end with its room.
@@ -4758,12 +4774,7 @@ fn tray_of(host: &dyn Host, view: &Value) -> Result<Option<(String, String)>, St
     let alone = view["parts"]
         .as_array()
         .is_some_and(|p| !p.is_empty() && p.iter().all(|x| x["type"] == ABSENCE));
-    let mut rooms = view_rooms(view).unwrap_or_default();
-    if let Some(r) = view["room"].as_str()
-        && !rooms.iter().any(|x| x == r)
-    {
-        rooms.push(r.to_string());
-    }
+    let rooms = absence_rooms(view);
     let [room] = rooms.as_slice() else {
         return Ok(None);
     };
@@ -4773,6 +4784,17 @@ fn tray_of(host: &dyn Host, view: &Value) -> Result<Option<(String, String)>, St
     Ok(single_end_of(host, room, END_TASK_ROOM_OF)?.map(|holder| (room.clone(), holder)))
 }
 
+/// The rooms an absence lies in, as its view names them.
+fn absence_rooms(view: &Value) -> Vec<String> {
+    let mut rooms = view_rooms(view).unwrap_or_default();
+    if let Some(r) = view["room"].as_str()
+        && !rooms.iter().any(|x| x == r)
+    {
+        rooms.push(r.to_string());
+    }
+    rooms
+}
+
 /// Whether an object view carries one of the types `ts`.
 fn carries_any(view: &Value, ts: &[&str]) -> bool {
     ts.iter().any(|t| part(view, t).is_some())
@@ -4780,8 +4802,9 @@ fn carries_any(view: &Value, ts: &[&str]) -> bool {
 
 /// Why the account `deputy` cannot stand in for the holder of a tray, if it cannot: the holder
 /// itself (`holder`), no account the module's account can read (`unknown`, also a deleted one), a
-/// group (`group`), an object that is no account (`not_account`), or an agent a person invited
-/// (`delegated`), which sits on no seat.
+/// group (`group`), an object that is no person's or agent's account (`not_account`), an agent a
+/// person invited (`delegated`), or a deactivated account (`deactivated`); the last three sit on no
+/// seat.
 fn deputy_fault(host: &dyn Host, deputy: &str, holder: &str) -> Option<&'static str> {
     if deputy == holder {
         return Some("holder");
@@ -4792,11 +4815,14 @@ fn deputy_fault(host: &dyn Host, deputy: &str, holder: &str) -> Option<&'static 
     if part(&view, GROUP_TYPE).is_some() {
         return Some("group");
     }
-    if !carries_any(&view, &ACCOUNT_TYPES) {
+    if !carries_any(&view, &DEPUTY_TYPES) {
         return Some("not_account");
     }
     if is_delegated(&view) {
         return Some("delegated");
+    }
+    if is_deactivated(&view) {
+        return Some("deactivated");
     }
     None
 }
@@ -4996,9 +5022,36 @@ pub fn on_absence(host: &dyn Host, params: &Value) -> Result<Value, String> {
     let count = |op: &str| ops.iter().filter(|o| o["op"] == op).count();
     let out = json!({ "seated": count("seat"), "unseated": count("unseat") });
     if !ops.is_empty() {
-        carrier.order(&Value::Array(ops))?;
+        // the deputy may be switched off between the check above and the seat: the kernel
+        // refuses it in the same order, and the writer gets the module's error
+        carrier
+            .order(&Value::Array(ops))
+            .map_err(|e| match seat_refused(&e) {
+                Some((d, reason)) => deputy_invalid(id, &d, &reason),
+                None => e,
+            })?;
     }
     Ok(out)
+}
+
+/// The holder and reason of a seat the kernel refused (`seat.holder_invalid`), if `e` is one:
+/// `deactivated` when the kernel names it, else `unknown`.
+fn seat_refused(e: &str) -> Option<(String, String)> {
+    let v: Value = serde_json::from_str(e).ok()?;
+    if v["error_id"] != "seat.holder_invalid" {
+        return None;
+    }
+    let reason = match v["params"]["reason"].as_str() {
+        Some("deactivated") => "deactivated",
+        _ => "unknown",
+    };
+    Some((
+        v["params"]["holder"]
+            .as_str()
+            .unwrap_or_default()
+            .to_string(),
+        reason.to_string(),
+    ))
 }
 
 /// Schedule `syncDeputies` (hourly, as the module's account; any other identity gets
@@ -5019,19 +5072,29 @@ pub fn sync_deputies(host: &dyn Host) -> Result<Value, String> {
         ));
     }
     let mut trays: Vec<(String, String)> = vec![];
+    let mut failed = vec![];
     for id in query_ids(host, ABSENCE, BEGUN_WHERE, ABSENCES_MAX)? {
         let Ok(view) = host.get(&id) else {
             continue;
         };
-        if let Some(tray) = tray_of(host, &view)?
-            && !trays.contains(&tray)
-        {
-            trays.push(tray);
+        // every tray the absence lies in, also when it lies in more than one room: an absence
+        // placed into a second room afterwards no longer seats its deputy (`tray_of`), and the
+        // deputy it seated goes here
+        for room in absence_rooms(&view) {
+            match single_end_of(host, &room, END_TASK_ROOM_OF) {
+                Ok(Some(holder)) => {
+                    let tray = (room, holder);
+                    if !trays.contains(&tray) {
+                        trays.push(tray);
+                    }
+                }
+                Ok(None) => {}
+                Err(e) => failed.push(json!({ "room": room, "error": error_id(&e) })),
+            }
         }
     }
     let running = running_deputies(host)?;
     let (mut seated, mut unseated) = (0, 0);
-    let mut failed = vec![];
     for (room, holder) in &trays {
         let ops = match deputy_ops(host, room, holder, &running) {
             Ok(ops) => ops,

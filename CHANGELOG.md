@@ -3,6 +3,29 @@
 Notable changes per version of the `tasks` module, newest first. i3cm is not stable before 1.0;
 read the entry of every version you skip.
 
+## 0.9.0-alpha.2 (unreleased) — kernel 0.13.0-beta.6; deactivated accounts
+
+Needs kernel 0.13.0-beta.6 or later (same features as 0.9.0-alpha.1). The component binds the
+kernel interface of 0.13.0-beta.6 (adds `room-protection`, not used yet).
+
+- **Deactivated accounts.** From kernel 0.13.0-beta.6 on a deactivated account takes no seat it does
+  not hold yet. The module reads `deactivated` on the account and:
+  - gives a deactivated account no tray (as an invited agent): assigning a task to it goes through
+    instead of failing in the kernel; once the account is active again it gets its tray from the
+    daily `repairTrays` (while it holds open tasks) or at its next assignment. An account deactivated after it got its tray keeps it;
+  - refuses a deactivated deputy with `tasks.deputy_invalid` (`reason: deactivated`) when an absence
+    is written, also when the kernel refuses the seat in the same order (switched off in between);
+  - passes over a deactivated deputy in `syncDeputies` and unseats one seated before.
+- **Deputies are persons' or agents' accounts.** A drone's account, or another account the kernel
+  keeps for its own work, is refused as a deputy (`tasks.deputy_invalid`, `reason: unknown` to the
+  writer) and passed over hourly. Before, the kernel refused its seat for good and aborted every
+  `syncDeputies` run of the tenant.
+- **An absence placed into a second room** no longer keeps its deputy seated: `syncDeputies` now
+  reconciles every tray an absence lies in.
+- **Docs.** Fixed four places that contradicted each other: deleting objects with a task (types,
+  operations), access of assignees (types, tenant admin), copies and the escalation record (types,
+  type declaration), what the module's account does (operator README, module declaration).
+
 ## 0.9.0-alpha.1 (2026-12-29) — trays: assigning gives access again; absences with a deputy
 
 Needs kernel 0.13.0-beta.5 or later with the features `clone`, `blockers`, `weak-references`,

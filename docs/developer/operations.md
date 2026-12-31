@@ -891,6 +891,12 @@ fails this way.
   `tasks:system`): the trays of the linked holder.
 - **`trayForAccount`** (object hook, after creating a `base:PersonAccount`, acting as
   `tasks:system`): the trays of the new account. Answers `{tray: "created" | "exists" | "none"}`.
+
+A deactivated account (`deactivated` on its account type) gets no tray, as a delegated one
+(`none`): from kernel 0.13.0-beta.6 on it takes no seat it does not hold yet. Assigning a task to
+it goes through and gives it no access; once it is active again it gets its tray from the daily
+`repairTrays` (while it holds open tasks) or at its next assignment. An
+account deactivated after it got its tray keeps it (the kernel keeps a seat it holds).
 - **`setUpTrays`** (lifecycle hook at `activate` and `upgrade`, after `markOpenTasks`): in sections,
   first every person account, then the holders of open tasks (`@tasks:held`). Each section answers
   `{more: true, state: {phase, after}}` until the last answers `{trays, tasks}`. A holder too big
@@ -917,9 +923,10 @@ tray.
 
 - **`checkTasks`** (transaction hook) also checks every absence created, updated or attached in the
   order: it lies in a person's task tray (`tasks.absence_misplaced`), `until` is not before `from`
-  (`tasks.absence_dates`), the deputy is another account (not a group) that is not delegated
-  (`tasks.deputy_invalid`, `params.reason`: `holder`, `unknown`, `group`, `delegated`; an object
-  that is no account is `unknown`, and so is any refused deputy the writer cannot read; the module's
+  (`tasks.absence_dates`), the deputy is another person's or agent's account (not a group, not a
+  drone's account) that is neither delegated nor deactivated (`tasks.deputy_invalid`,
+  `params.reason`: `holder`, `unknown`, `group`, `delegated`, `deactivated`; an object that is no
+  person's or agent's account is `unknown`, and so is any refused deputy the writer cannot read; the module's
   account decides, so a person names a deputy whose account it does not read), and no delegated account wrote it (`tasks.deputy_by_agent`). An account that wrote
   it and that `tasks:system` cannot read counts as delegated: the kernel keeps an invited agent's
   account where module accounts do not read it.
@@ -928,11 +935,15 @@ tray.
   Answers `{seated, unseated}`, or `{skipped: "gone" | "no_tray"}`. The kernel lets the hook read
   an absence deleted in the order, so deleting one unseats its deputy at once.
 - **`syncDeputies`** (schedule, hourly, as `tasks:system` only, else `tasks.module_account_only`):
-  for every tray with an absence that has begun and is not deleted, seats whoever should sit and
-  unseats whoever should not, one order per tray in the open order: seats are memberships, which
-  the kernel does not write inside an explicit transaction. A refusal aborts the run; the next run
-  repeats it. It reads at most 2,000 running absences. Answers `{trays, seated, unseated, failed}`
-  (`failed`: trays whose deputies could not be read).
+  for every tray an absence that has begun and is not deleted lies in (also when it lies in more
+  than one room: such an absence seats no deputy, and the one it seated goes), seats whoever should
+  sit and unseats whoever should not, one order per tray in the open order: seats are memberships,
+  which the kernel does not write inside an explicit transaction. Deputies that may not stand in
+  (see `checkTasks` above, deactivated ones included) are passed over before any seat is written,
+  so a refusal is left only for an account switched off in between; it aborts the run, and the next
+  run passes it over. It reads at most 2,000 running absences. Answers
+  `{trays, seated, unseated, failed}` (`failed`: trays whose deputies could not be read, and rooms
+  shown as the task room of more than one holder).
 
 The seats are read through the kernel's host function `seat-holders` (the direct holders of the
 seat `deputy`; the module's account reads every tray).
