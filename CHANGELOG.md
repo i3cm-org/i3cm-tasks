@@ -3,7 +3,7 @@
 Notable changes per version of the `tasks` module, newest first. i3cm is not stable before 1.0;
 read the entry of every version you skip.
 
-## 0.9.0-alpha.3 (unreleased) — kernel 0.13.0-beta.7; protected tasks hold no upgrade back
+## 0.9.0-alpha.3 (2027-01-02) — kernel 0.13.0-beta.7; protected tasks hold no upgrade back
 
 Needs kernel 0.13.0-beta.7 or later, with the feature `object-protected-by` in addition to those of
 0.9.0-alpha.2. The component binds the same kernel interface as before (unchanged since
