@@ -58,8 +58,9 @@ it, and the kernel names the protecting room as `protectedBy`.
   `series` and `current` at the task, a link at `occurrences` or `currentOf` at the other task. A
   write-protected task keeps `series` and `current` and loses its other links; a link written at a
   write-protected other task stays (`protected: [{id, end, task, room}]`).
-- `escalate` lists its candidates first and, for more than 50, begins at a point that moves on each
-  hour, so that write-protected tasks at the start of the list do not hold back the rest.
+- `escalate` lists its candidates first (for at most 1.5 s of each pass, so that a slow listing
+  leaves time for the work) and, for more than 50, begins at a point that moves on each hour, so
+  that write-protected tasks at the start of the list do not hold back the rest.
 - Assigning a task to a write-protected account or group goes through without a tray (`ensureTray`
   answers `none`); the daily `repairTrays` gives the trays once the protection is lifted.
 - The module declares `object-protected-by` among its kernel features.
@@ -68,8 +69,9 @@ it, and the kernel names the protecting room as `protectedBy`.
 
 - **`repairTrays` gives trays to person accounts without open tasks.** Before, an account that
   was active again, or one `setUpTrays` passed over, got its tray only while it held open tasks or
-  at its first assignment, and could not record an absence until then. The run cleans up only on a
-  day it gave no tray.
+  at its first assignment, and could not record an absence until then. The pass reads at most
+  5,000 accounts and nothing after 4.5 s of the call (`accounts.truncated`; the next day goes on).
+  The run cleans up only on a day it gave no tray.
 - **An invited agent deletes no absence.** The holder's profile gave an agent a person invited
   `delete` on absences: deleting a future absence went through, deleting a running one failed with
   the kernel's `grant.reserved`. Both are now refused up front with `tasks.deputy_by_agent`, as

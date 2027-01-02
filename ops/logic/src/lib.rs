@@ -2476,6 +2476,9 @@ pub const LEGACY_ESCALATED: &str = "escalatedAt.exists() and _frozen = false";
 /// order, end), measured at well under a second. Escalation comes first; the migration has the
 /// rest of the call.
 pub const ESCALATE_UNTIL_MS: u64 = 4_000;
+/// Milliseconds from the start of a pass of `escalate` after which it lists no more candidates and
+/// works on those it listed, within `ESCALATE_UNTIL_MS` of the call.
+pub const ESCALATE_LIST_MS: u64 = 1_500;
 /// Most candidates `escalate` lists per pass; the rest follows once those are escalated.
 pub const ESCALATE_SCAN_MAX: usize = 5_000;
 /// Candidate lists longer than this begin at a point that moves on each hour
@@ -2867,8 +2870,9 @@ impl Capped {
 /// the next run. What can be told before writing is skipped: a task gone since the query, a frozen
 /// one, a write-protected one (`protected`, with the protecting `room`; tried again each run until
 /// the protection is lifted, without a transaction) and one the module's account may not write.
-/// Each pass lists its candidates first (the first `ESCALATE_SCAN_MAX` by id, and none after
-/// `ESCALATE_UNTIL_MS`; those beyond follow once earlier ones are escalated); a list longer than
+/// Each pass lists its candidates first (the first `ESCALATE_SCAN_MAX` by id, for at most
+/// `ESCALATE_LIST_MS` from the start of the pass; those beyond follow once earlier ones are
+/// escalated) and then works on them; a list longer than
 /// `ESCALATE_ROTATE_MIN` begins at a point that moves on each hour (`FREEZE_ROTATION`), so that
 /// tasks held back for good at its start do not take up every run. The run begins no task after
 /// `ESCALATE_UNTIL_MS` (`stopped: "deadline"`); the rest follows in a later run, which finds it by
@@ -2910,8 +2914,10 @@ pub fn escalate(host: &dyn Host) -> Result<Value, String> {
         // the candidates first, ids only; a refused query ends the list where it was refused
         let mut candidates: Vec<String> = vec![];
         let mut after = Value::Null;
-        // listing stops at the deadline too: the loop below then answers `stopped: "deadline"`
-        while candidates.len() < ESCALATE_SCAN_MAX && host.elapsed_ms() < ESCALATE_UNTIL_MS {
+        // listing has a slice of its own, so that a slow listing leaves time for the work on what
+        // it listed; the rest is listed by a later run
+        let list_until = (host.elapsed_ms() + ESCALATE_LIST_MS).min(ESCALATE_UNTIL_MS);
+        while candidates.len() < ESCALATE_SCAN_MAX && host.elapsed_ms() < list_until {
             let page = match host.query(t, &json!({ "where": wh, "after": after, "limit": 100 })) {
                 Ok(p) => p,
                 Err(e) => {
@@ -4211,6 +4217,9 @@ pub const ACCOUNT: &str = "base:PersonAccount";
 pub const ACCOUNTS_WHERE: &str = "login.exists()";
 /// Most person accounts the daily `repairTrays` goes through for trays they lack.
 pub const ACCOUNT_HITS_MAX: usize = 5_000;
+/// Milliseconds into the call of `repairTrays` after which its pass over person accounts reads no
+/// more (`accounts.truncated`): the tray writes, the clean-up and the expired absences follow.
+pub const REPAIR_ACCOUNTS_UNTIL_MS: u64 = 4_500;
 /// The first version that keeps trays: an upgrade from it on finds them set up.
 pub const TRAYS_SINCE: &str = "0.9.0-alpha.1";
 /// Errors with which a kernel refuses the named filter in a query; then the scan goes over all
@@ -4603,6 +4612,12 @@ impl<'a> Sweep<'a> {
         let mut after = after.map(Value::String).unwrap_or(Value::Null);
         let mut hits = 0;
         loop {
+            // the tray writes, the clean-up and the expired absences still need the rest of the
+            // call
+            if host.elapsed_ms() >= REPAIR_ACCOUNTS_UNTIL_MS {
+                self.stop = Stop::Cap;
+                return Ok(());
+            }
             let page = host.query(
                 ACCOUNT,
                 &json!({ "where": ACCOUNTS_WHERE, "after": after, "limit": 100 }),
@@ -4616,7 +4631,7 @@ impl<'a> Sweep<'a> {
                     return Ok(());
                 }
                 hits += 1;
-                if hits > ACCOUNT_HITS_MAX {
+                if hits > ACCOUNT_HITS_MAX || host.elapsed_ms() >= REPAIR_ACCOUNTS_UNTIL_MS {
                     self.stop = Stop::Cap;
                     return Ok(());
                 }
@@ -4894,8 +4909,9 @@ pub fn repair_trays(host: &dyn Host) -> Result<Value, String> {
 ///   no tray is named in `failed` and the run goes on. A failed order ends the run: the kernel
 ///   aborts the whole open order anyway.
 /// - When those are through, gives trays to person accounts that lack one also without open
-///   tasks (`run_missing_accounts`, from the same start point, at most `ACCOUNT_HITS_MAX` hits,
-///   within what is left of the reads and the budget): a tray `setUpTrays` could not give, for
+///   tasks (`run_missing_accounts`, from the same start point, at most `ACCOUNT_HITS_MAX` hits and
+///   none after `REPAIR_ACCOUNTS_UNTIL_MS` of the call, within what is left of the reads and the
+///   budget): a tray `setUpTrays` could not give, for
 ///   example while `tasks-trays` was protected. `accounts: {truncated, queryFailed?}` only when
 ///   that pass did not get through.
 /// - With `teardown`, a holder `eligible` refuses loses its tray (both ends unlinked, then detached,

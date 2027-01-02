@@ -492,6 +492,8 @@ struct Kernel {
     refs_block_at_end: bool,
     /// Milliseconds each read of a task by id takes on the clock of a call.
     get_ms: u64,
+    /// Milliseconds each query takes on the clock of a call.
+    query_ms: u64,
     /// The objects the running order deleted.
     deleted_in_order: RefCell<Vec<String>>,
     /// Opening a transaction is refused (`server.busy`).
@@ -2969,6 +2971,7 @@ impl Host for As<'_> {
     /// that follows a reference end is refused as the kernel refuses it (`follows_reference`); a
     /// named filter alone may follow references. Only what the identity may read.
     fn query(&self, t: &str, filter: &Value) -> Result<Value, String> {
+        self.k.clock.set(self.k.clock.get() + self.k.query_ms);
         let limit = filter["limit"].as_u64().unwrap_or(100) as usize;
         let after = filter["after"].as_str().unwrap_or("").to_string();
         let wh = filter["where"].as_str().unwrap_or("").to_string();
@@ -13339,4 +13342,41 @@ fn the_repair_gives_trays_to_person_accounts_without_open_tasks() {
         k.request(SYSTEM, "repairTrays", &json!({})).unwrap()["created"],
         0
     );
+}
+
+#[test]
+fn a_slow_listing_of_escalation_candidates_leaves_time_for_the_work() {
+    let tasks: Vec<Value> = (0..300)
+        .map(|i| {
+            task_view(
+                &format!("t{i:03}"),
+                json!({ "status": "open", "eligible": true }),
+            )
+        })
+        .collect();
+    let mut k = Kernel::with(tasks);
+    // a page takes a second: the pass lists two pages in its slice and escalates them; listing
+    // the third as well would leave nothing of the 4 s for the work
+    k.query_ms = 1_000;
+    let r = run_escalate(&k);
+    assert_eq!(r["escalated"].as_array().unwrap().len(), 200, "{r}");
+}
+
+#[test]
+fn the_pass_over_person_accounts_stops_at_its_time() {
+    let mut k = world();
+    for i in 0..300 {
+        let id = format!("pa{i:03}");
+        k.add_holder(&id, false);
+        person(&k, &id);
+    }
+    // each page of accounts takes a second: the pass stops before the rest of the call needs it
+    k.query_ms = 1_000;
+    let r = k.request(SYSTEM, "repairTrays", &json!({})).unwrap();
+    assert_eq!(r["accounts"]["truncated"], true, "{r}");
+    assert!(r["created"].as_u64().unwrap() < 300, "{r}");
+    // without the slow queries one run gives them all (within its budget) or goes on the next day
+    k.query_ms = 0;
+    let r = k.request(SYSTEM, "repairTrays", &json!({})).unwrap();
+    assert!(r["created"].as_u64().unwrap() > 0, "{r}");
 }

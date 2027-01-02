@@ -628,7 +628,9 @@ task again.
   needs no right of the module's account). Frozen tasks are no candidates at all: a frozen overdue
   task or deadline is neither escalated nor named, in any run.
 - **The start moves on.** Each pass (deadlines, then tasks) lists its candidates first (ids only,
-  the first 5,000 by id, `ESCALATE_SCAN_MAX`, and no more once the deadline below has passed). A
+  the first 5,000 by id, `ESCALATE_SCAN_MAX`, for at most 1.5 s from the start of the pass,
+  `ESCALATE_LIST_MS`, so that a slow listing leaves time for the work on what it listed; the rest
+  is listed by a later run). A
   list of more than 50 (`ESCALATE_ROTATE_MIN`) begins at a point that moves on by a 24th of the
   list each hour, as in `freezeClosed`: tasks held back for good at its start (write-protected
   ones, which stay candidates) do not take up every run, and every listed candidate is reached
@@ -1018,8 +1020,9 @@ fails this way.
   Once the holders of open tasks are through, it also gives trays to person accounts that lack
   one without holding open tasks (an account active again, a tray `setUpTrays` could not give
   while `tasks-trays` was protected), from the day's start point, at most 5,000 accounts
-  (`ACCOUNT_HITS_MAX`; an account whose query hit shows its tray costs no read) within what is left
-  of the reads and the budget. `accounts: {truncated, queryFailed?}` is answered only when that
+  (`ACCOUNT_HITS_MAX`; an account whose query hit shows its tray costs no read) and nothing after
+  4.5 s of the call (`REPAIR_ACCOUNTS_UNTIL_MS`, so that the tray writes, the clean-up and the
+  expired absences keep the rest of the call), within what is left of the reads and the budget. `accounts: {truncated, queryFailed?}` is answered only when that
   pass did not get through; the next day goes on. Only a run that gave no tray cleans up.
 
   Answers `{created, removed, rooms, expired, expiredFailed, scanned, truncated, roomsMore,
