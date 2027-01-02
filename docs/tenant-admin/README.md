@@ -88,9 +88,12 @@ checks every hour. The deputy must be another person's or agent's account: not t
 themselves, not a group, not a drone's account, not a host's controller account, not an account used by an agent on behalf of a
 person, and not a deactivated account (since 0.9.0-alpha.2). A deputy deactivated during an absence
 is unseated within the hour. A deactivated account gets no tray; once it is active again it gets
-one from the daily repair while it holds open tasks, otherwise at its first assignment, and only
-then can it record an absence. An agent acting for a person cannot record an
-absence. Absences that ended more than 30 days ago are deleted by the module.
+one from the daily repair (since 0.9.0-alpha.3 also without open tasks; before, only while it
+held open tasks, otherwise at its first assignment), and only then can it record an absence. An agent acting for a person cannot record, change or delete an
+absence (deleting since 0.9.0-alpha.3; before, it could delete one that had not begun yet).
+A deputy that may not stand in is named every hour in the answer of `syncDeputies`
+(`passedOver`, with the reason) while the absence runs. Absences that ended more than 30 days ago
+are deleted by the module.
 
 **Deleting.** `tasks:worker` deletes only in the room `tasks`. A task in another room (beside a
 document, in a project's room) is deleted by someone with a right to delete at that room; since

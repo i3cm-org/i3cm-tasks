@@ -3,6 +3,119 @@
 Notable changes per version of the `tasks` module, newest first. i3cm is not stable before 1.0;
 read the entry of every version you skip.
 
+## 0.9.0-alpha.3 (2027-01-02) — kernel 0.13.0-beta.7; protected tasks hold no upgrade back
+
+Needs kernel 0.13.0-beta.7 or later, with the feature `object-protected-by` in addition to those of
+0.9.0-alpha.2. The component binds the same kernel interface as before (unchanged since
+0.13.0-beta.6) and now also calls its `room-protection`. From kernel 0.13.0-beta.7 on an object that lies only in protected rooms is
+write-protected also where a placement rule put it into a tray: it takes no write, no attached type
+(the marker `tasks:Open`, the record `tasks:Escalation`, `tasks:Tray`), no freeze of a whole above
+it, and the kernel names the protecting room as `protectedBy`.
+
+**Added**
+
+- **Lifecycle hooks pass over write-protected tasks.** `unlinkRoleSeries`, `markOpenTasks`,
+  `setUpTrays` (holders) and `migrateEscalations` read a task before they write it and leave a
+  write-protected one out, named in `protected` (`[{id, room}]`, holders `[{holder, room}]`, at
+  most 50 with `protectedCount`). Before, a protected task failed the section of `markOpenTasks`
+  (and of `unlinkRoleSeries` in the open order) and left the module held in the tenant
+  (`module.upgrade_pending`) until the protection was lifted.
+- **Hook reports** (kernel feature `hook-report`). The last answer of each of these hooks carries
+  `report`, its totals over all sections (carried in `state.report`) with the ids it passed over;
+  the kernel logs it and shows it in the sync report.
+- **`repairTrays` catches up on tasks** (answered as `tasks: {scanned, marked, unlinked, window,
+  windows, truncated, protected, failed, stopped?, queryFailed?}`): it sets a missing `tasks:Open`
+  on open tasks and tasks with a role and unlinks series links of tasks with a role, as the hooks
+  do, one transaction per task. It runs first with a budget of its own and fails no run (a refused
+  query is `stopped: "query"`). Each day it reads one window of the id space of about 2,500 query
+  hits (at most 5,000 hits, 200 tasks read one by one and 20 written, 2.5 s), so a window normally
+  comes every ⌈hits / 2,500⌉ days; each visit starts further on in the window, so tasks that make
+  no progress delay the rest but do not hold it back for good. A task still protected is named and waits. A write-protected
+  holder gets no tray and is named in `protected`.
+- **Protected trays and `tasks-trays`.** `syncDeputies` leaves a write-protected tray whose seats
+  would change as it is and names it in `protectedRooms` (`[{room, protectedBy}]`) instead of
+  failing for the tenant. While `tasks-trays` is protected, `setUpTrays` sets up nothing and ends
+  at once, `ensureTray` and `trayForAccount` answer `none`, and `repairTrays` sets up, takes down
+  and cleans up no tray; a protected tray room is not deleted. Both name the room in
+  `protectedRooms`.
+- **`syncDeputies` names the deputies it passes over:** `passedOver: [{room, absence, deputy,
+  reason}]` (`reason` one of `holder`, `unknown`, `group`, `not_account`, `delegated`,
+  `deactivated`), every hour while the absence runs; at most 50, `passedOverCount` when there are
+  more. Before, they were passed over silently.
+
+**Changed**
+
+- `escalate` skips a write-protected task without opening a transaction for it: `skipped` with
+  `reason: "protected"` and `room`, tried again each hour until the protection is lifted. The
+  conversion of the old escalation form names such tasks in `migration.protected`.
+- `freezeClosed` skips a tree whose top task or any task read in it is write-protected
+  (`reason: "protected"`, `room`, and `task` when it is not the top task).
+- `advance` waits for a write-protected template or current occurrence: a success with
+  `pending: true`, `reason: "protected"` and `room`, so the generator does not count a failed run.
+  Completing the current occurrence as the owner of the generator and `adoptSeries` answer the
+  same instead of failing the order with `room.protected`.
+- `unlinkRoleSeries` and the task pass of `repairTrays` end a series link where it is written:
+  `series` and `current` at the task, a link at `occurrences` or `currentOf` at the other task. A
+  write-protected task keeps `series` and `current` and loses its other links; a link written at a
+  write-protected other task stays (`protected: [{id, end, task, room}]`).
+- `escalate` lists its candidates first (for at most 1.5 s of each pass, so that a slow listing
+  leaves time for the work) and, for more than 50, begins at a point that moves on each hour, so
+  that write-protected tasks at the start of the list do not hold back the rest.
+- Assigning a task to a write-protected account or group goes through without a tray (`ensureTray`
+  answers `none`); the daily `repairTrays` gives the trays once the protection is lifted.
+- The module declares `object-protected-by` among its kernel features.
+
+**Fixed**
+
+- **`repairTrays` gives trays to person accounts without open tasks.** Before, an account that
+  was active again, or one `setUpTrays` passed over, got its tray only while it held open tasks or
+  at its first assignment, and could not record an absence until then. The pass reads at most
+  5,000 accounts and nothing after 4.5 s of the call (`accounts.truncated`; the next day goes on).
+  The run cleans up only on a day it gave no tray.
+- **An invited agent deletes no absence.** The holder's profile gave an agent a person invited
+  `delete` on absences: deleting a future absence went through, deleting a running one failed with
+  the kernel's `grant.reserved`. Both are now refused up front with `tasks.deputy_by_agent`, as
+  writing one already was.
+- **The end-of-order check of an absence tells the writer no more than it reads.** `checkTasks`
+  reads as the module's account; a refused deputy is now `reason: "unknown"` to the writer unless
+  it named itself (`holder`). The detailed reason still comes from `onAbsence`, which reads as the
+  writer. Before, a writer could learn `deactivated`, `group` or `delegated` of an account it does
+  not read, for example when the deputy was switched off inside an explicit transaction.
+
+**Docs**
+
+- Operations: skip reasons `protected` of `escalate`, `freezeClosed` and `advance`; `protected`
+  and `report` of the lifecycle hooks (new section "Hook reports"); the task pass of
+  `repairTrays`; `passedOver` of `syncDeputies`; `tasks.deputy_by_agent` for deletes; the reasons
+  the end check tells.
+- Operator README: new section "Protected rooms". Tenant admin: agents delete no absences,
+  `passedOver`.
+
+**Known gaps:**
+
+- The module's named filters that feed its automatic work (the candidates of `freezeClosed` and
+  `escalate`, the templates of running series) are not marked as open work yet: the kernel offers
+  that marking only in a later version. Until then the schedules pass over protected tasks as
+  described above.
+- A protected tray keeps its deputies until the protection is lifted: a deputy who should go stays
+  seated meanwhile.
+- The task pass of `repairTrays` comes to each window normally every ⌈hits / 2,500⌉ days (hits:
+  open tasks and tasks with a role; every fourth day for 10,000); a window with more work than one
+  run does (200 reads, 20 writes) is finished over several visits. A changed estimate of the hits
+  can shift the windows between days.
+- `escalate` lists the first 5,000 candidates by id per pass; with more than 5,000 tasks held back
+  for good (write-protected) the candidates beyond them are not reached.
+- A protection set between the module's check and its write is refused by the kernel
+  (`room.protected`): completing a task as the owner of its generator then fails as a whole.
+- The report of a lifecycle hook names each protected task once among its 50 entries; beyond
+  them `protectedCount` may count a task again that a later section met.
+- Changing an absence whose deputy was deactivated meanwhile is refused (`tasks.deputy_invalid`);
+  name another deputy, or delete the absence.
+- An absence moved out of its tray by an administrator keeps its deputy seated until another
+  absence in that tray is written or reconciled.
+- A holder deletes any absence that lies in its tray, also one an office recorded or an
+  administrator placed there in addition.
+
 ## 0.9.0-alpha.2 (2026-12-31) — kernel 0.13.0-beta.6; deactivated accounts
 
 Needs kernel 0.13.0-beta.6 or later (same features as 0.9.0-alpha.1). The component binds the

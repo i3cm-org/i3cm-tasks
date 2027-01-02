@@ -492,6 +492,8 @@ struct Kernel {
     refs_block_at_end: bool,
     /// Milliseconds each read of a task by id takes on the clock of a call.
     get_ms: u64,
+    /// Milliseconds each query takes on the clock of a call.
+    query_ms: u64,
     /// The objects the running order deleted.
     deleted_in_order: RefCell<Vec<String>>,
     /// Opening a transaction is refused (`server.busy`).
@@ -521,6 +523,54 @@ struct Kernel {
     deleted_ends_shown: bool,
     /// (room, seat) of every `seat_holders` call.
     seat_reads: RefCell<Vec<(String, String)>>,
+    /// Write-protected objects and the protected room that keeps each from being written (kernel
+    /// 0.13.0-beta.7): `get` names it as `protectedBy` (a query does not), every write of the
+    /// object (update, attach, detach, link or unlink from it, freeze, delete) is refused with 403
+    /// `room.protected`, and `may` answers `false` for every art but `read`.
+    protected: RefCell<HashMap<String, String>>,
+}
+
+/// Lookup ends: their links are written at the other object (`series`, `current`, the trays'
+/// room ends, `parent`, `assignees`, `escalateTo`).
+const LOOKUP_ENDS: [&str; 7] = [
+    "occurrences",
+    "currentOf",
+    "subtasks",
+    "assignedTasks",
+    "escalationTasks",
+    "taskRoomOf",
+    "watchRoomOf",
+];
+
+impl Kernel {
+    /// The objects an operation writes, for the protection check: the datum end of a link or an
+    /// unlink, the room of a seat, an unseat or a create, else `id`.
+    fn written_by(&self, op: &Value) -> Vec<String> {
+        let s = |k: &str| op[k].as_str().map(String::from);
+        match op["op"].as_str() {
+            Some("link") => s("from").into_iter().collect(),
+            Some("unlink") => match op["end"].as_str() {
+                Some(end) if LOOKUP_ENDS.contains(&end) => {
+                    if let Some(t) = s("target") {
+                        return vec![t];
+                    }
+                    let id = s("id").unwrap_or_default();
+                    self.objects.borrow().get(&id).map_or(vec![], |o| {
+                        o["references"][end]
+                            .as_array()
+                            .into_iter()
+                            .flatten()
+                            .filter_map(|x| x.as_str().map(String::from))
+                            .collect()
+                    })
+                }
+                _ => s("id").into_iter().collect(),
+            },
+            Some("seat" | "unseat") => s("room").into_iter().collect(),
+            Some("create") => s("room").into_iter().collect(),
+            _ => s("id").into_iter().collect(),
+        }
+    }
 }
 
 /// The facets of the module: they never count for the transition rule of deleting.
@@ -1755,6 +1805,17 @@ impl<'a> As<'a> {
             self.k.give_tray(&h);
         }
         for op in ops.as_array().unwrap() {
+            // like the kernel: a write-protected object refuses being written; a link or an unlink
+            // writes the object at the datum end only (for an unlink at a lookup end, each linked
+            // object), seating and creating write the room
+            for written in self.k.written_by(op) {
+                let room = self.k.protected.borrow().get(&written).cloned();
+                if let Some(room) = room {
+                    return Err(json!({ "error_id": "room.protected", "status": 403,
+                        "params": { "room": room, "art": "write", "id": written } })
+                    .to_string());
+                }
+            }
             for key in ["id", "from"] {
                 if let Some(e) = op[key].as_str().and_then(|id| self.k.refuse.get(id)) {
                     if self.k.refuse_anonymous {
@@ -2897,6 +2958,9 @@ impl Host for As<'_> {
             *k.freeze_after_get.borrow_mut() = None;
             k.freeze(id);
         }
+        if let Some(room) = k.protected.borrow().get(id) {
+            o["protectedBy"] = json!(room);
+        }
         Ok(o)
     }
 
@@ -2907,6 +2971,7 @@ impl Host for As<'_> {
     /// that follows a reference end is refused as the kernel refuses it (`follows_reference`); a
     /// named filter alone may follow references. Only what the identity may read.
     fn query(&self, t: &str, filter: &Value) -> Result<Value, String> {
+        self.k.clock.set(self.k.clock.get() + self.k.query_ms);
         let limit = filter["limit"].as_u64().unwrap_or(100) as usize;
         let after = filter["after"].as_str().unwrap_or("").to_string();
         let wh = filter["where"].as_str().unwrap_or("").to_string();
@@ -3059,7 +3124,13 @@ impl Host for As<'_> {
         let clock = self.k.clock.get();
         for (id, raw) in candidates {
             let view = if self.k.objects.borrow().contains_key(&id) {
-                self.get(&id).ok()
+                // like the kernel: a query's hits name no protection
+                self.get(&id).ok().map(|mut v| {
+                    if let Some(m) = v.as_object_mut() {
+                        m.remove("protectedBy");
+                    }
+                    v
+                })
             } else {
                 Some(raw)
             };
@@ -3225,6 +3296,9 @@ impl Host for As<'_> {
         };
         if a == "create" {
             return Ok(self.may_create(id, t.unwrap()));
+        }
+        if a != "read" && self.k.protected.borrow().contains_key(id) {
+            return Ok(false);
         }
         if self.k.world && a == "delete" && self.k.is_room(id) {
             // assumed: the kernel's answer for a room also sees content the identity cannot read
@@ -3441,6 +3515,14 @@ impl Host for As<'_> {
     /// list, what the order deleted) that are not frozen and point into them, sorted by field and
     /// object, at most 100 of those the identity may read; an id deleted in this order needs no
     /// read right, any other unreadable one is `object.not_found`.
+    /// A room protected itself (an entry of `protected`); rooms below it are not derived.
+    fn room_protection(&self, room: &str) -> Result<Value, String> {
+        let by = self.k.protected.borrow().get(room).cloned();
+        Ok(
+            json!({ "id": room, "protected": by.is_some(), "protectedBy": by, "_may": { "protect": true } }),
+        )
+    }
+
     fn seat_holders(&self, room: &str, seat: &str) -> Result<Vec<String>, String> {
         let k = self.k;
         k.seat_reads
@@ -5727,6 +5809,7 @@ fn upgrade(k: &Kernel, from: Value, state: Value) -> Result<Value, String> {
         "setUpTrays",
         &json!({ "on": "upgrade", "module": "tasks", "from": from, "to": "0.6.0", "state": state }),
     )
+    .map(bare)
 }
 
 fn activate(k: &Kernel) -> Result<Value, String> {
@@ -5735,6 +5818,18 @@ fn activate(k: &Kernel) -> Result<Value, String> {
         "setUpTrays",
         &json!({ "on": "activate", "module": "tasks", "version": "0.6.0" }),
     )
+    .map(bare)
+}
+
+/// A lifecycle hook's answer without its running totals (`report`, `state.report`).
+fn bare(mut v: Value) -> Value {
+    if let Some(m) = v.as_object_mut() {
+        m.remove("report");
+    }
+    if let Some(m) = v.get_mut("state").and_then(Value::as_object_mut) {
+        m.remove("report");
+    }
+    v
 }
 
 /// Runs the upgrade section by section; the trays each section created.
@@ -11819,6 +11914,7 @@ fn set_up_all(k: &Kernel, on: &str, from: Value) -> Vec<Value> {
                 "setUpTrays",
                 &json!({ "on": on, "module": "tasks", "from": from, "state": state }),
             )
+            .map(bare)
             .unwrap();
         out.push(r.clone());
         if r["more"] != json!(true) {
@@ -12101,14 +12197,21 @@ fn an_absence_lies_in_a_persons_tray_and_names_a_deputy_who_may_stand_in() {
         err_id(check_absence_entry(&k, "reversed", "h")),
         "tasks.absence_dates"
     );
+    // at the end of the order the writer learns only that it named itself, or `unknown`: the
+    // check reads as the module's account, not as the writer
     for (id, reason) in [
         ("self", "holder"),
-        ("group", "group"),
-        ("agent", "delegated"),
+        ("group", "unknown"),
+        ("agent", "unknown"),
         ("unknown", "unknown"),
     ] {
         let e = err(check_absence_entry(&k, id, "h"));
         assert_eq!(e["error_id"], "tasks.deputy_invalid", "{id}");
+        assert_eq!(e["params"]["reason"], reason, "{id}");
+    }
+    // the module's own writes are told the reason
+    for (id, reason) in [("group", "group"), ("agent", "delegated")] {
+        let e = err(check_absence_entry(&k, id, SYSTEM));
         assert_eq!(e["params"]["reason"], reason, "{id}");
     }
     // an invited agent writes no absence, also a valid one
@@ -12223,6 +12326,10 @@ fn a_deputy_the_writer_cannot_read_is_unknown_to_it() {
 #[test]
 fn the_repair_deletes_expired_absences_and_the_trays_of_holders_that_are_gone() {
     let k = absent_world();
+    // every person has its trays: a run that gives trays cleans up nothing
+    for p in ["e", "m", "n"] {
+        k.give_tray(p);
+    }
     let (tray, _) = k.trays_of("h");
     put_absence(&k, "old", &tray, "2026-10-01", "2026-10-27", Some("e"));
     put_absence(&k, "recent", &tray, "2026-10-01", "2026-10-28", None);
@@ -12533,4 +12640,743 @@ fn an_agents_account_with_a_label_as_purpose_stands_in() {
     put_absence(&k, "a1", &tray, "2026-11-27", "2026-11-27", Some("e"));
     assert_eq!(sync(&k)["seated"], 1);
     assert_eq!(k.seated(&tray, SEAT_DEPUTY), ["e"]);
+}
+
+// ---------- kernel 0.13.0-beta.7: invited agents, passed-over deputies, protected objects ----------
+
+#[test]
+fn an_invited_agent_deletes_no_absence() {
+    let k = absent_world();
+    delegated(&k, "n");
+    let (tray, _) = k.trays_of("h");
+    put_absence(&k, "later", &tray, "2026-12-01", "2026-12-05", Some("e"));
+    put_absence(&k, "now", &tray, "2026-11-27", "2026-11-28", Some("e"));
+    sync(&k);
+    assert_eq!(k.seated(&tray, SEAT_DEPUTY), ["e"]);
+    // a future and a running absence alike: refused up front, not by the kernel's seat check
+    for id in ["later", "now"] {
+        let params = json!({ "phase": "after", "on": "delete", "type": ABSENCE, "id": id });
+        assert_eq!(
+            err_id(k.hook("n", "onAbsence", &params)),
+            "tasks.deputy_by_agent",
+            "{id}"
+        );
+    }
+    assert_eq!(k.seated(&tray, SEAT_DEPUTY), ["e"]);
+    // the holder still deletes its own absence
+    let params = json!({ "phase": "after", "on": "delete", "type": ABSENCE, "id": "later" });
+    assert!(k.hook("h", "onAbsence", &params).is_ok());
+}
+
+#[test]
+fn sync_deputies_names_the_deputies_it_passes_over() {
+    let k = absent_world();
+    delegated(&k, "n");
+    deactivate(&k, "m");
+    let (tray, _) = k.trays_of("h");
+    for (id, deputy) in [
+        ("a1", "gone"),
+        ("a2", "g"),
+        ("a3", "h"),
+        ("a4", "n"),
+        ("a5", "m"),
+        ("a6", "t"),
+        ("a7", "e"),
+    ] {
+        put_absence(&k, id, &tray, "2026-11-27", "2026-11-27", Some(deputy));
+    }
+    let r = sync(&k);
+    assert_eq!(r["seated"], 1);
+    assert_eq!(k.seated(&tray, SEAT_DEPUTY), ["e"]);
+    let named = |absence: &str, deputy: &str, reason: &str| json!({ "room": tray, "absence": absence, "deputy": deputy, "reason": reason });
+    assert_eq!(
+        r["passedOver"],
+        json!([
+            named("a1", "gone", "unknown"),
+            named("a2", "g", "group"),
+            named("a3", "h", "holder"),
+            named("a4", "n", "delegated"),
+            named("a5", "m", "deactivated"),
+            named("a6", "t", "not_account"),
+        ])
+    );
+    assert!(r.get("passedOverCount").is_none());
+    // nothing passed over: an empty list
+    let k = absent_world();
+    assert_eq!(sync(&k)["passedOver"], json!([]));
+    // capped like the other lists
+    let k = absent_world();
+    let (tray, _) = k.trays_of("h");
+    for i in 0..REPORT_MAX + 10 {
+        put_absence(
+            &k,
+            &format!("b{i:03}"),
+            &tray,
+            "2026-11-27",
+            "2026-11-27",
+            Some("gone"),
+        );
+    }
+    let r = sync(&k);
+    assert_eq!(r["passedOver"].as_array().unwrap().len(), REPORT_MAX);
+    assert_eq!(r["passedOverCount"], REPORT_MAX + 10);
+}
+
+#[test]
+fn the_end_check_does_not_tell_a_person_why_a_deputy_it_cannot_read_is_refused() {
+    let mut k = absent_world();
+    k.hidden.entry("h").or_default().insert("e".to_string());
+    let (tray, _) = k.trays_of("h");
+    put_absence(&k, "a", &tray, "2026-11-27", "2026-11-30", Some("e"));
+    // switched off after the write (inside an explicit transaction, say): the end of the order
+    // refuses it without naming why
+    deactivate(&k, "e");
+    let e = err(check_absence_entry(&k, "a", "h"));
+    assert_eq!(
+        (e["error_id"].clone(), e["params"]["reason"].clone()),
+        (json!("tasks.deputy_invalid"), json!("unknown"))
+    );
+    // naming itself is told as such
+    put_absence(&k, "s", &tray, "2026-11-27", "2026-11-30", Some("h"));
+    assert_eq!(
+        err(check_absence_entry(&k, "s", "h"))["params"]["reason"],
+        "holder"
+    );
+}
+
+#[test]
+fn escalation_skips_a_protected_task_without_a_transaction() {
+    let k = three_overdue();
+    k.protected
+        .borrow_mut()
+        .insert("b".into(), "archive".into());
+    let r = run_escalate(&k);
+    assert_eq!(
+        r,
+        json!({ "escalated": ["a", "c"],
+            "skipped": [{ "id": "b", "reason": "protected", "room": "archive" }],
+            "failed": [], "stopped": null })
+    );
+    assert_eq!(escalation(&k, "b"), Value::Null);
+    assert_eq!(k.txs.borrow().len(), 2);
+    // once the protection is lifted, the next run escalates it
+    k.protected.borrow_mut().clear();
+    assert_eq!(run_escalate(&k)["escalated"], json!(["b"]));
+}
+
+#[test]
+fn a_tree_with_a_protected_task_is_not_frozen() {
+    let k = Kernel::with(vec![
+        done_task("a", LONG_AGO, None),
+        done_task("a1", LONG_AGO, Some("a")),
+        done_task("b", LONG_AGO, None),
+        done_task("c", LONG_AGO, None),
+    ]);
+    k.protected.borrow_mut().extend([
+        ("a1".into(), "archive".into()),
+        ("b".into(), "vault".into()),
+    ]);
+    let r = run_freeze(&k);
+    assert_eq!(r["frozen"], json!(["c"]));
+    assert_eq!(
+        sorted(&r["skipped"]),
+        sorted(&json!([
+            { "id": "a", "reason": "protected", "task": "a1", "room": "archive" },
+            { "id": "b", "reason": "protected", "room": "vault" },
+        ]))
+    );
+    assert_eq!(r["failed"], json!([]));
+    assert!(!is_frozen_in(&k, "a") && !is_frozen_in(&k, "b"));
+    k.protected.borrow_mut().clear();
+    assert_eq!(sorted(&run_freeze(&k)["frozen"]), json!(["a", "b"]));
+}
+
+#[test]
+fn a_protected_template_holds_its_series_without_failing() {
+    let k = started();
+    k.who("worker")
+        .order(&json!([{ "op": "update", "id": "t1", "types": { TASK: { "status": "done" } } }]))
+        .unwrap();
+    k.protected
+        .borrow_mut()
+        .insert("t1".into(), "archive".into());
+    let r = advance(&k.who("owner"), &json!({ "series": "t1" })).unwrap();
+    assert_eq!(
+        r,
+        json!({ "series": "t1", "changed": false, "next": null, "pending": true,
+            "reason": "protected", "room": "archive" })
+    );
+    assert!(k.occurrences("t1").is_empty());
+    assert_eq!(k.generators_of("t1").len(), 1);
+    k.protected.borrow_mut().clear();
+    let r = advance(&k.who("owner"), &json!({ "series": "t1" })).unwrap();
+    assert_eq!(r["changed"], true, "{r}");
+    assert_eq!(k.occurrences("t1").len(), 1);
+}
+
+#[test]
+fn marking_open_tasks_passes_over_a_protected_task_and_reports_it() {
+    let k = Kernel::with(vec![
+        legacy(task_view("a", json!({ "subject": "s", "status": "open" }))),
+        legacy(task_view("b", json!({ "subject": "s", "status": "open" }))),
+    ]);
+    k.protected
+        .borrow_mut()
+        .insert("a".into(), "archive".into());
+    // as the kernel runs it: a refused attach would fail the whole section
+    let r = k
+        .hook(SYSTEM, "markOpenTasks", &upgrade_from("0.7.0-alpha.12"))
+        .unwrap();
+    assert_eq!(r["marked"], json!(["b"]));
+    assert_eq!(r["protected"], json!([{ "id": "a", "room": "archive" }]));
+    assert_eq!(r["failed"], json!([]));
+    assert_eq!(
+        r["report"],
+        json!({ "marked": 1, "failed": 0, "frozen": 0,
+            "protected": [{ "id": "a", "room": "archive" }] })
+    );
+    assert!(part(&k.obj("a"), OPEN).is_none());
+    assert!(part(&k.obj("b"), OPEN).is_some());
+}
+
+#[test]
+fn the_report_of_a_hook_in_sections_carries_the_totals() {
+    let objects: Vec<Value> = (0..30)
+        .map(|i| {
+            legacy(task_view(
+                &format!("t{i:03}"),
+                json!({ "subject": "s", "status": "open" }),
+            ))
+        })
+        .collect();
+    let k = Kernel::with(objects);
+    k.protected.borrow_mut().extend([
+        ("t005".into(), "archive".into()),
+        ("t025".into(), "archive".into()),
+    ]);
+    let answers = run_sections(&k, "markOpenTasks", &upgrade_from("0.7.0-alpha.12"));
+    assert!(answers.len() >= 3, "{answers:?}");
+    for a in &answers[..answers.len() - 1] {
+        assert!(a.get("report").is_none(), "{a}");
+        assert!(a["state"]["report"].is_object(), "{a}");
+    }
+    let report = &answers.last().unwrap()["report"];
+    assert_eq!(report["marked"], 28);
+    assert_eq!(
+        report["protected"],
+        json!([{ "id": "t005", "room": "archive" }, { "id": "t025", "room": "archive" }])
+    );
+    assert!(report.get("protectedCount").is_none());
+}
+
+#[test]
+fn unlinking_role_series_passes_over_a_protected_task_also_in_the_open_order() {
+    for refuse_tx in [false, true] {
+        // a link at `occurrences` is written at the occurrence: a protected template loses it
+        let mut k = role_series_stock(3);
+        k.refuse_tx_hooks = refuse_tx;
+        k.protected
+            .borrow_mut()
+            .insert("r001".into(), "archive".into());
+        let a = k
+            .hook(SYSTEM, "unlinkRoleSeries", &upgrade_from("0.7.0-alpha.9"))
+            .unwrap();
+        assert!(a.get("more").is_none(), "{a}");
+        assert_eq!(a["unlinked"].as_array().unwrap().len(), 3, "{a}");
+        assert!(a.get("protected").is_none(), "{a}");
+        assert_eq!(still_linked(&k), 0);
+        // a protected occurrence keeps its link, and the template its end
+        let mut k = role_series_stock(3);
+        k.refuse_tx_hooks = refuse_tx;
+        {
+            let mut objects = k.objects.borrow_mut();
+            objects.get_mut("r001").unwrap()["references"]["occurrences"] = json!(["o1"]);
+            let mut o = task_view("o1", json!({ "subject": "s", "status": "open" }));
+            o["references"] = json!({ "series": ["r001"] });
+            objects.insert("o1".into(), o);
+        }
+        k.protected
+            .borrow_mut()
+            .insert("o1".into(), "archive".into());
+        let a = k
+            .hook(SYSTEM, "unlinkRoleSeries", &upgrade_from("0.7.0-alpha.9"))
+            .unwrap();
+        assert!(a.get("more").is_none(), "{a}");
+        assert_eq!(
+            a["unlinked"],
+            json!([{ "id": "r000", "ends": ["occurrences"] }, { "id": "r002", "ends": ["occurrences"] }]),
+            "{refuse_tx}"
+        );
+        assert_eq!(
+            a["protected"],
+            json!([{ "id": "r001", "end": "occurrences", "task": "o1", "room": "archive" }])
+        );
+        assert_eq!(a["report"]["unlinked"], 2);
+        assert_eq!(still_linked(&k), 1);
+    }
+}
+
+#[test]
+fn a_protected_task_keeps_the_links_written_at_it_and_loses_the_others() {
+    // `series` is written at the task, `occurrences` at the other task
+    let r = attached(
+        "r",
+        "backup:Run",
+        json!({ "subject": "s", "status": "open", "role": "backup:operator" }),
+        json!({ "occurrences": ["x"], "series": ["y"] }),
+    );
+    let k = Kernel::with(vec![r]);
+    k.protected
+        .borrow_mut()
+        .insert("r".into(), "archive".into());
+    let a = k
+        .hook(SYSTEM, "unlinkRoleSeries", &upgrade_from("0.7.0-alpha.9"))
+        .unwrap();
+    assert_eq!(
+        a["unlinked"],
+        json!([{ "id": "r", "ends": ["occurrences"] }]),
+        "{a}"
+    );
+    assert_eq!(
+        a["protected"],
+        json!([{ "id": "r", "end": "series", "room": "archive" }])
+    );
+    assert_eq!(k.obj("r")["references"]["series"], json!(["y"]));
+    assert_eq!(still_linked(&k), 0);
+    // the kernel (as the mock) refuses the unlink at the datum end, not at the lookup end
+    let h = k.handle(SYSTEM, declared("unlinkRoleSeries"));
+    let e = h
+        .order(&json!([{ "op": "unlink", "id": "r", "end": "series" }]))
+        .unwrap_err();
+    assert!(e.contains("room.protected"), "{e}");
+}
+
+#[test]
+fn the_upgrade_migration_passes_over_a_protected_task_and_reports_it_once() {
+    let k = escalated_stock(3);
+    k.protected
+        .borrow_mut()
+        .insert("e001".into(), "archive".into());
+    let answers = run_sections(&k, "migrateEscalations", &upgrade_from("0.7.0"));
+    let last = answers.last().unwrap();
+    assert!(last.get("more").is_none(), "{last}");
+    assert_eq!(
+        answers[1]["migration"]["protected"],
+        json!([{ "id": "e001", "room": "archive" }])
+    );
+    assert_eq!(last["report"]["migrated"], 2);
+    assert_eq!(
+        last["report"]["protected"],
+        json!([{ "id": "e001", "room": "archive" }])
+    );
+    assert_eq!(legacy_count(&k), 1);
+    // the hourly run converts it once the protection is lifted
+    k.protected.borrow_mut().clear();
+    assert_eq!(run_escalate(&k)["migration"]["migrated"], 1);
+    assert_eq!(legacy_count(&k), 0);
+}
+
+#[test]
+fn setting_up_trays_passes_over_a_protected_holder_and_the_repair_catches_up() {
+    let k = holders_with_one_task(3);
+    k.protected
+        .borrow_mut()
+        .insert("p01".into(), "archive".into());
+    let r = k
+        .hook(
+            SYSTEM,
+            "setUpTrays",
+            &json!({ "on": "activate", "module": "tasks", "version": "0.6.0" }),
+        )
+        .unwrap();
+    assert!(r.get("more").is_none(), "{r}");
+    assert_eq!(
+        r["protected"],
+        json!([{ "holder": "p01", "room": "archive" }])
+    );
+    assert_eq!(r["report"]["trays"], 2);
+    assert_eq!(
+        r["report"]["protected"],
+        json!([{ "holder": "p01", "room": "archive" }])
+    );
+    assert!(part(&k.obj("p01"), TRAY).is_none());
+    // an assignment meanwhile goes through without a tray
+    let link = json!({ "phase": "after", "on": "link", "type": TASK, "id": "t01",
+        "end": "assignees", "other": "p01" });
+    assert_eq!(
+        k.hook("worker", "ensureTray", &link).unwrap(),
+        json!({ "tray": "none" })
+    );
+    let r = k.request(SYSTEM, "repairTrays", &json!({})).unwrap();
+    assert_eq!(r["created"], 0);
+    assert_eq!(
+        r["protected"],
+        json!([{ "holder": "p01", "room": "archive" }])
+    );
+    k.protected.borrow_mut().clear();
+    let r = k.request(SYSTEM, "repairTrays", &json!({})).unwrap();
+    assert_eq!(r["created"], 1);
+    assert!(part(&k.obj("p01"), TRAY).is_some());
+}
+
+#[test]
+fn the_repair_marks_open_tasks_and_unlinks_role_series_the_hooks_passed_over() {
+    let k = role_series_stock(2);
+    k.objects.borrow_mut().extend([
+        (
+            "a".to_string(),
+            legacy(task_view("a", json!({ "subject": "s", "status": "open" }))),
+        ),
+        (
+            "p".to_string(),
+            legacy(task_view("p", json!({ "subject": "s", "status": "open" }))),
+        ),
+        (
+            "d".to_string(),
+            legacy(task_view("d", json!({ "subject": "s", "status": "done" }))),
+        ),
+    ]);
+    k.objects.borrow_mut().get_mut("r001").unwrap()["references"]["series"] = json!(["y"]);
+    k.protected.borrow_mut().extend([
+        ("p".into(), "archive".into()),
+        ("r001".into(), "archive".into()),
+    ]);
+    let h = k.handle(SYSTEM, declared("repairTrays"));
+    let r = k.atomic(|| Ok(repair_tasks(&h))).unwrap();
+    // the protected r001 loses its link at `occurrences` (written at the occurrence), not `series`
+    assert_eq!(
+        r,
+        json!({ "scanned": 4, "marked": 1, "unlinked": 2, "truncated": false, "failed": [],
+            "window": 0, "windows": 1,
+            "protected": [{ "id": "p", "room": "archive" },
+                { "id": "r001", "end": "series", "room": "archive" }] })
+    );
+    assert!(part(&k.obj("a"), OPEN).is_some());
+    assert!(part(&k.obj("d"), OPEN).is_none());
+    assert_eq!(still_linked(&k), 0);
+    assert_eq!(k.obj("r001")["references"]["series"], json!(["y"]));
+    // each task in a transaction of its own; again: nothing to do
+    assert_eq!(k.txs_in("committed"), 3);
+    let r = k.atomic(|| Ok(repair_tasks(&h))).unwrap();
+    assert_eq!(
+        (r["marked"].clone(), r["unlinked"].clone()),
+        (json!(0), json!(0))
+    );
+    // lifted: done the next day
+    k.protected.borrow_mut().clear();
+    let r = k.atomic(|| Ok(repair_tasks(&h))).unwrap();
+    assert_eq!(
+        (r["marked"].clone(), r["unlinked"].clone()),
+        (json!(1), json!(1))
+    );
+    assert!(
+        k.obj("r001")["references"]["series"]
+            .as_array()
+            .is_none_or(|a| a.is_empty())
+    );
+}
+
+#[test]
+fn the_repair_of_tasks_keeps_to_its_limits_and_runs_in_the_daily_schedule() {
+    let objects: Vec<Value> = (0..REPAIR_TASK_WRITES + 5)
+        .map(|i| {
+            legacy(task_view(
+                &format!("t{i:03}"),
+                json!({ "subject": "s", "status": "open" }),
+            ))
+        })
+        .collect();
+    let k = Kernel::with(objects);
+    let h = k.handle(SYSTEM, declared("repairTrays"));
+    let r = k.atomic(|| Ok(repair_tasks(&h))).unwrap();
+    assert_eq!(r["marked"], REPAIR_TASK_WRITES);
+    assert_eq!(r["truncated"], true);
+    // the daily schedule answers the pass as `tasks`
+    let k = holders_with_one_task(2);
+    {
+        let mut objects = k.objects.borrow_mut();
+        let t = objects.get_mut("t00").unwrap();
+        *t = legacy(t.clone());
+    }
+    let r = k.request(SYSTEM, "repairTrays", &json!({})).unwrap();
+    assert_eq!(r["tasks"]["marked"], 1, "{r}");
+    assert!(part(&k.obj("t00"), OPEN).is_some());
+}
+
+#[test]
+fn the_owner_completing_the_occurrence_of_a_protected_template_gets_pending() {
+    let k = started();
+    complete(&k.who("owner"), &json!({ "id": "t1" })).unwrap();
+    // creating the next one would write `current` at the template
+    k.protected
+        .borrow_mut()
+        .insert("t1".into(), "archive".into());
+    let r = complete(&k.who("owner"), &json!({ "id": "new-1" })).unwrap();
+    assert_eq!(r["changed"], true, "{r}");
+    assert_eq!(r["pending"], true, "{r}");
+    assert_eq!(r["reason"], "protected", "{r}");
+    assert_eq!(r["room"], "archive", "{r}");
+    assert_eq!(k.occurrences("t1"), vec!["new-1"]);
+    assert_eq!(k.refs("t1", "current"), json!(["new-1"]));
+    // the generator goes on once the protection is lifted
+    k.protected.borrow_mut().clear();
+    let r = advance(&k.who("owner"), &json!({ "series": "t1" })).unwrap();
+    assert_eq!(r["changed"], true, "{r}");
+    assert_eq!(k.occurrences("t1").len(), 2);
+}
+
+#[test]
+fn escalation_moves_its_start_on_past_protected_tasks() {
+    let n = 200;
+    let tasks: Vec<Value> = (0..n)
+        .map(|i| {
+            task_view(
+                &format!("t{i:03}"),
+                json!({ "status": "open", "eligible": true }),
+            )
+        })
+        .collect();
+    let mut k = Kernel::with(tasks);
+    // the first 150 are protected for good; each takes a read, and a run reads only 80
+    for i in 0..150 {
+        k.protected
+            .borrow_mut()
+            .insert(format!("t{i:03}"), "archive".into());
+    }
+    k.get_ms = 50;
+    let midnight = midnight();
+    let mut escalated = std::collections::HashSet::new();
+    for h in 0..FREEZE_ROTATION {
+        *k.today.borrow_mut() = Some(midnight + Duration::hours(h));
+        let r = run_escalate(&k);
+        for e in r["escalated"].as_array().unwrap() {
+            escalated.insert(e.as_str().unwrap().to_string());
+        }
+    }
+    assert_eq!(escalated.len(), 50, "{escalated:?}");
+}
+
+#[test]
+fn the_repair_of_tasks_goes_through_a_large_stock_in_windows() {
+    // ids spread over the id space, as the kernel's random ids are
+    let n = 6 * REPAIR_SCAN_MAX / 2;
+    let objects: Vec<Value> = (0..n)
+        .map(|i| {
+            let id = format!(
+                "{:08x}-0000-4000-8000-000000000000",
+                (i as u64 * 4_294_967_295 / n as u64) as u32 + 1
+            );
+            opened(task_view(&id, json!({ "subject": "s", "status": "open" })))
+        })
+        .collect();
+    let k = Kernel::with(objects);
+    let h = k.handle(SYSTEM, declared("repairTrays"));
+    let midnight = midnight();
+    let mut seen = 0;
+    let mut windows = std::collections::HashSet::new();
+    let r0 = k.atomic(|| Ok(repair_tasks(&h))).unwrap();
+    let count = r0["windows"].as_u64().unwrap();
+    assert!((6..=8).contains(&count), "{r0}");
+    for d in 0..count as i64 {
+        *k.today.borrow_mut() = Some(midnight + Duration::days(d));
+        let r = k.atomic(|| Ok(repair_tasks(&h))).unwrap();
+        assert_eq!(r["truncated"], false, "{r}");
+        windows.insert(r["window"].as_u64().unwrap());
+        seen += r["scanned"].as_u64().unwrap();
+    }
+    assert_eq!(windows.len() as u64, count);
+    assert_eq!(seen as usize, n);
+}
+
+#[test]
+fn a_refused_query_does_not_fail_the_repair() {
+    let mut k = Kernel::with(vec![legacy(task_view(
+        "a",
+        json!({ "subject": "s", "status": "open" }),
+    ))]);
+    k.refuse_query = Some(TASK);
+    let h = k.handle(SYSTEM, declared("repairTrays"));
+    let r = k.atomic(|| Ok(repair_tasks(&h))).unwrap();
+    assert_eq!(r["stopped"], "query", "{r}");
+    assert_eq!(r["queryFailed"], "query.bad_filter", "{r}");
+    assert_eq!(r["scanned"], 0);
+}
+
+#[test]
+fn trays_in_a_protected_room_are_left_and_named() {
+    // `tasks-trays` protected: the upgrade sets up nothing and does not fail
+    let k = holders_with_one_task(2);
+    let trays = ROOM_TRAYS.to_string();
+    k.protected
+        .borrow_mut()
+        .insert(trays.clone(), trays.clone());
+    let r = k
+        .hook(
+            SYSTEM,
+            "setUpTrays",
+            &json!({ "on": "activate", "module": "tasks", "version": "0.6.0" }),
+        )
+        .unwrap();
+    assert!(r.get("more").is_none(), "{r}");
+    assert_eq!(
+        r["protectedRooms"],
+        json!([{ "room": trays, "protectedBy": trays }])
+    );
+    let r = k.request(SYSTEM, "repairTrays", &json!({})).unwrap();
+    assert_eq!(r["created"], 0, "{r}");
+    assert_eq!(
+        r["protectedRooms"],
+        json!([{ "room": trays, "protectedBy": trays }])
+    );
+    let link = json!({ "phase": "after", "on": "link", "type": TASK, "id": "t00",
+        "end": "assignees", "other": "p00" });
+    assert_eq!(
+        k.hook("worker", "ensureTray", &link).unwrap(),
+        json!({ "tray": "none" })
+    );
+    k.protected.borrow_mut().clear();
+    let r = k.request(SYSTEM, "repairTrays", &json!({})).unwrap();
+    assert_eq!(r["created"], 2, "{r}");
+    assert!(r.get("protectedRooms").is_none(), "{r}");
+}
+
+#[test]
+fn sync_deputies_leaves_a_protected_tray_and_seats_the_others() {
+    let k = absent_world();
+    k.give_tray("e");
+    let (tray_h, _) = k.trays_of("h");
+    let (tray_e, _) = k.trays_of("e");
+    put_absence(&k, "a1", &tray_h, "2026-11-27", "2026-11-27", Some("e"));
+    put_absence(&k, "a2", &tray_e, "2026-11-27", "2026-11-27", Some("m"));
+    k.protected
+        .borrow_mut()
+        .insert(tray_h.clone(), "archive".into());
+    let r = sync(&k);
+    assert_eq!(
+        r["protectedRooms"],
+        json!([{ "room": tray_h, "protectedBy": "archive" }]),
+        "{r}"
+    );
+    assert!(k.seated(&tray_h, SEAT_DEPUTY).is_empty());
+    assert_eq!(k.seated(&tray_e, SEAT_DEPUTY), ["m"]);
+    // lifted: the next run seats the deputy there as well
+    k.protected.borrow_mut().clear();
+    let r = sync(&k);
+    assert!(r.get("protectedRooms").is_none(), "{r}");
+    assert_eq!(k.seated(&tray_h, SEAT_DEPUTY), ["e"]);
+}
+
+/// `n` legacy open tasks (no marker) with hex ids spread over the id space, in id order.
+fn spread_legacy(n: usize) -> (Kernel, Vec<String>) {
+    let ids: Vec<String> = (0..n)
+        .map(|i| {
+            format!(
+                "{:08x}-0000-4000-8000-000000000000",
+                (i as u64 * 4_294_967_295 / n as u64) as u32 + 1
+            )
+        })
+        .collect();
+    let objects = ids
+        .iter()
+        .map(|id| legacy(task_view(id, json!({ "subject": "s", "status": "open" }))))
+        .collect();
+    (Kernel::with(objects), ids)
+}
+
+#[test]
+fn protected_tasks_at_the_start_of_a_window_hold_back_the_rest_for_some_days_only() {
+    // more protected tasks at the start than a run reads one by one
+    let (k, ids) = spread_legacy(300);
+    for id in &ids[..REPAIR_TASK_READS + 20] {
+        k.protected
+            .borrow_mut()
+            .insert(id.clone(), "archive".into());
+    }
+    let h = k.handle(SYSTEM, declared("repairTrays"));
+    let midnight = midnight();
+    for d in 0..REPAIR_STARTS as i64 {
+        *k.today.borrow_mut() = Some(midnight + Duration::days(d));
+        let r = k.atomic(|| Ok(repair_tasks(&h))).unwrap();
+        assert_eq!(r["windows"], 1, "{r}");
+    }
+    for id in &ids[REPAIR_TASK_READS + 20..] {
+        assert!(part(&k.obj(id), OPEN).is_some(), "{id}");
+    }
+}
+
+#[test]
+fn a_protected_task_is_named_once_by_the_repair() {
+    let q = legacy(attached(
+        "q",
+        "backup:Run",
+        json!({ "subject": "s", "status": "open", "role": "backup:operator" }),
+        json!({ "series": ["y"] }),
+    ));
+    let k = Kernel::with(vec![q]);
+    k.protected
+        .borrow_mut()
+        .insert("q".into(), "archive".into());
+    let h = k.handle(SYSTEM, declared("repairTrays"));
+    let r = k.atomic(|| Ok(repair_tasks(&h))).unwrap();
+    assert_eq!(
+        r["protected"],
+        json!([{ "id": "q", "end": "series", "room": "archive" }]),
+        "{r}"
+    );
+    assert!(r.get("protectedCount").is_none());
+}
+
+#[test]
+fn the_repair_gives_trays_to_person_accounts_without_open_tasks() {
+    let k = world();
+    k.add_holder("pa", false);
+    person(&k, "pa");
+    k.add_holder("pb", false);
+    person(&k, "pb");
+    k.give_tray("pb");
+    let r = k.request(SYSTEM, "repairTrays", &json!({})).unwrap();
+    assert_eq!(r["created"], 1, "{r}");
+    assert!(part(&k.obj("pa"), TRAY).is_some());
+    assert!(r.get("accounts").is_none(), "{r}");
+    assert_eq!(
+        k.request(SYSTEM, "repairTrays", &json!({})).unwrap()["created"],
+        0
+    );
+}
+
+#[test]
+fn a_slow_listing_of_escalation_candidates_leaves_time_for_the_work() {
+    let tasks: Vec<Value> = (0..300)
+        .map(|i| {
+            task_view(
+                &format!("t{i:03}"),
+                json!({ "status": "open", "eligible": true }),
+            )
+        })
+        .collect();
+    let mut k = Kernel::with(tasks);
+    // a page takes a second: the pass lists two pages in its slice and escalates them; listing
+    // the third as well would leave nothing of the 4 s for the work
+    k.query_ms = 1_000;
+    let r = run_escalate(&k);
+    assert_eq!(r["escalated"].as_array().unwrap().len(), 200, "{r}");
+}
+
+#[test]
+fn the_pass_over_person_accounts_stops_at_its_time() {
+    let mut k = world();
+    for i in 0..300 {
+        let id = format!("pa{i:03}");
+        k.add_holder(&id, false);
+        person(&k, &id);
+    }
+    // each page of accounts takes a second: the pass stops before the rest of the call needs it
+    k.query_ms = 1_000;
+    let r = k.request(SYSTEM, "repairTrays", &json!({})).unwrap();
+    assert_eq!(r["accounts"]["truncated"], true, "{r}");
+    assert!(r["created"].as_u64().unwrap() < 300, "{r}");
+    // without the slow queries one run gives them all (within its budget) or goes on the next day
+    k.query_ms = 0;
+    let r = k.request(SYSTEM, "repairTrays", &json!({})).unwrap();
+    assert!(r["created"].as_u64().unwrap() > 0, "{r}");
 }
