@@ -426,7 +426,8 @@ Run hourly by the series generator in the owner's identity, with `{"series": "<t
   answer the same `pending` with `reason: "protected"` and `room` when the owner of the generator
   would create the successor at once: creating it writes `current` at the template and
   `advancedAt` at the occurrence, and a refused write would fail the whole order the task was
-  closed in. A protection set between that check and the write is answered the same way.
+  closed in. A protection set between that check and the write is refused with `room.protected`,
+  and with it the whole order, as any refused write is.
 - Refusals the module cannot foresee stay errors (for example `rights.denied` from gap 2 below or a
   timeout; a lock or `version.changed` counted as such only on kernel 0.12.0, from 0.12.1 they are
   conflicts that count as no failure). The kernel rests a generator after three failed runs in a
@@ -627,10 +628,12 @@ task again.
   needs no right of the module's account). Frozen tasks are no candidates at all: a frozen overdue
   task or deadline is neither escalated nor named, in any run.
 - **The start moves on.** Each pass (deadlines, then tasks) lists its candidates first (ids only,
-  at most 5,000, `ESCALATE_SCAN_MAX`). A list of more than 50 (`ESCALATE_ROTATE_MIN`) begins at a
-  point that moves on by a 24th of the list each hour, as in `freezeClosed`: tasks held back for
-  good at its start (write-protected ones, which stay candidates) do not take up every run, and
-  every candidate is reached within a day of hourly runs.
+  the first 5,000 by id, `ESCALATE_SCAN_MAX`, and no more once the deadline below has passed). A
+  list of more than 50 (`ESCALATE_ROTATE_MIN`) begins at a point that moves on by a 24th of the
+  list each hour, as in `freezeClosed`: tasks held back for good at its start (write-protected
+  ones, which stay candidates) do not take up every run, and every listed candidate is reached
+  within a day of hourly runs. Candidates beyond the first 5,000 follow once earlier ones are
+  escalated; with more than 5,000 tasks held back for good the run may not reach them.
 - **No budget, a deadline instead.** The run begins no task once 4 s of the call's 10 s have passed
   (`ESCALATE_UNTIL_MS`) and answers `stopped: "deadline"`; the next run goes on with what is left,
   found by the same condition. A run whose transactions cannot be opened at all (the account's
@@ -946,11 +949,12 @@ of a person) gets no tray; the kernel keeps such an account where the module's a
 read it, and a holder the module's account cannot read gets no tray either. Nor does a deactivated
 account (`deactivated` on `base:Account`, from kernel 0.13.0-beta.6 on): it takes no seat it does
 not hold yet. Assigning a task to it goes through and gives it no access; once it is active again
-it gets its tray from the daily `repairTrays` (while it holds open tasks) or at its next assignment.
+it gets its tray from the daily `repairTrays` (since 0.9.0-alpha.3 also without open tasks) or at
+its next assignment.
 An account deactivated after it got its tray keeps it (the kernel keeps a seat it holds). Nor does
 a write-protected holder (`protectedBy`, since 0.9.0-alpha.3), which takes no attached type: the
 assignment goes through, and the daily `repairTrays` gives it its trays once the protection is
-lifted (while it holds open tasks). While the module's room `tasks-trays` is write-protected
+lifted. While the module's room `tasks-trays` is write-protected
 (`room-protection` of the kernel names it or a room above it), no holder gets a tray: the hooks
 answer `{tray: "none"}` and the assignment goes through; `repairTrays` catches up once the
 protection is lifted.
@@ -998,17 +1002,28 @@ fails this way.
   query alone, at most 5,000 per run (`REPAIR_SCAN_MAX`); only a task that needs work is read one
   by one (at most 200, `REPAIR_TASK_READS`) and written in a transaction of its own (at most 20,
   `REPAIR_TASK_WRITES`), and nothing begins after 2.5 s from the start of the pass
-  (`REPAIR_TASKS_MS`). The id space is cut into windows of about 2,500 hits each (estimated from
-  the first page of the query; ids are random), and each day reads the next window: every task is
-  read within ⌈hits / 2,500⌉ days, at most 4,096 windows (one day up to 2,500 hits, four days for
-  10,000). A window with more than 20 tasks to write is finished only in part (`truncated`); its
-  rest comes again when the window does. A frozen task is left alone; a write-protected one is read
+  (`REPAIR_TASKS_MS`). The id space is cut into windows of about 2,500 hits each (estimated anew
+  each day from the first page of the query; ids are random), at most 4,096, and each day reads
+  the next window: a window normally comes every ⌈hits / 2,500⌉ days (every day up to 2,500 hits,
+  every fourth for 10,000); an estimate that changes between days can shift the windows. A window
+  with more tasks to work on than a run may read (200) or write (20) is finished only in part
+  (`truncated`). So that tasks which never make progress (write-protected ones, refused ones) do
+  not hold back those behind them for good, each visit of a window starts a 16th of it further on
+  (`REPAIR_STARTS`) and wraps around to its beginning: such tasks delay the rest by some visits,
+  not for good. A frozen task is left alone; a write-protected one is read
   before it is written, passed over and named in `tasks.protected`; one the kernel refuses in
   `tasks.failed`. A refused query ends the pass with `stopped: "query"` and `queryFailed`, and the
   run goes on with the trays. Running it again changes nothing.
 
+  Once the holders of open tasks are through, it also gives trays to person accounts that lack
+  one without holding open tasks (an account active again, a tray `setUpTrays` could not give
+  while `tasks-trays` was protected), from the day's start point, at most 5,000 accounts
+  (`ACCOUNT_HITS_MAX`; an account whose query hit shows its tray costs no read) within what is left
+  of the reads and the budget. `accounts: {truncated, queryFailed?}` is answered only when that
+  pass did not get through; the next day goes on. Only a run that gave no tray cleans up.
+
   Answers `{created, removed, rooms, expired, expiredFailed, scanned, truncated, roomsMore,
-  oversized, notEmpty, failed, protected?, protectedRooms?, tasks}`, with `tasks: {scanned,
+  oversized, notEmpty, failed, accounts?, protected?, protectedRooms?, tasks}`, with `tasks: {scanned,
   marked, unlinked, window, windows, truncated, protected: [{id, end?, task?, room}], failed: [{id,
   error}], stopped?, queryFailed?}` (lists of at most 50 entries, `protectedCount` and
   `failedCount` when there were more; `stopped` `query` or the error id when no transaction

@@ -338,8 +338,11 @@ What is still refused is listed at the end of this section.
   role and unlinks series links of tasks with a role (its answer reports them under `tasks`), and
   gives a holder its trays; the hourly `escalate` converts escalations of the old form. The task
   part runs first with a budget of its own and reads one window of about 2,500 open tasks and
-  tasks with a role a day (at most 200 read one by one and 20 written): every task is reached
-  within ⌈tasks / 2,500⌉ days, one day for up to 2,500, four days for 10,000.
+  tasks with a role a day (at most 200 read one by one and 20 written): a window normally comes
+  every ⌈tasks / 2,500⌉ days, every day for up to 2,500. A window with more work than one run does
+  is finished over several visits; each visit starts further on in it, so protected tasks delay
+  the others but do not hold them back for good. Person accounts without a tray get theirs from
+  the same run, also without open tasks.
 - **Schedules.** `escalate` names a write-protected task in `skipped` with the reason `protected`
   and the room, without opening a transaction for it, and moves its start on each hour so that
   such tasks do not hold back the others; `freezeClosed` skips a tree with a write-protected task
@@ -353,8 +356,9 @@ What is still refused is listed at the end of this section.
   `protectedRooms` and catches up once it is lifted.
 - **Still refused.** What a user or agent writes themselves on a protected object is refused by
   the kernel as always (`room.protected`), for example completing a write-protected task. A
-  protection set between the module's check and its write is refused as well; a schedule then
-  names the task in `failed` and tries again at its next run.
+  protection set between the module's check and its write is refused with `room.protected`: an
+  order that completes a task then fails as a whole; a schedule names the task in `failed` and
+  tries again at its next run.
 
 ## Trays (0.9.0-alpha.1)
 

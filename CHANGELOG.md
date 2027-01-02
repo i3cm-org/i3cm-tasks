@@ -28,8 +28,9 @@ it, and the kernel names the protecting room as `protectedBy`.
   on open tasks and tasks with a role and unlinks series links of tasks with a role, as the hooks
   do, one transaction per task. It runs first with a budget of its own and fails no run (a refused
   query is `stopped: "query"`). Each day it reads one window of the id space of about 2,500 query
-  hits (at most 5,000 hits, 200 tasks read one by one and 20 written, 2.5 s), so every task is
-  reached within ⌈hits / 2,500⌉ days. A task still protected is named and waits. A write-protected
+  hits (at most 5,000 hits, 200 tasks read one by one and 20 written, 2.5 s), so a window normally
+  comes every ⌈hits / 2,500⌉ days; each visit starts further on in the window, so tasks that make
+  no progress delay the rest but do not hold it back for good. A task still protected is named and waits. A write-protected
   holder gets no tray and is named in `protected`.
 - **Protected trays and `tasks-trays`.** `syncDeputies` leaves a write-protected tray whose seats
   would change as it is and names it in `protectedRooms` (`[{room, protectedBy}]`) instead of
@@ -65,6 +66,10 @@ it, and the kernel names the protecting room as `protectedBy`.
 
 **Fixed**
 
+- **`repairTrays` gives trays to person accounts without open tasks.** Before, an account that
+  was active again, or one `setUpTrays` passed over, got its tray only while it held open tasks or
+  at its first assignment, and could not record an absence until then. The run cleans up only on a
+  day it gave no tray.
 - **An invited agent deletes no absence.** The holder's profile gave an agent a person invited
   `delete` on absences: deleting a future absence went through, deleting a running one failed with
   the kernel's `grant.reserved`. Both are now refused up front with `tasks.deputy_by_agent`, as
@@ -92,13 +97,16 @@ it, and the kernel names the protecting room as `protectedBy`.
   described above.
 - A protected tray keeps its deputies until the protection is lifted: a deputy who should go stays
   seated meanwhile.
-- The task pass of `repairTrays` reaches every task within ⌈hits / 2,500⌉ days (hits: open tasks
-  and tasks with a role; four days for 10,000). A window with more than 20 tasks to write is
-  finished in part, and its rest waits until the window comes again.
+- The task pass of `repairTrays` comes to each window normally every ⌈hits / 2,500⌉ days (hits:
+  open tasks and tasks with a role; every fourth day for 10,000); a window with more work than one
+  run does (200 reads, 20 writes) is finished over several visits. A changed estimate of the hits
+  can shift the windows between days.
+- `escalate` lists the first 5,000 candidates by id per pass; with more than 5,000 tasks held back
+  for good (write-protected) the candidates beyond them are not reached.
+- A protection set between the module's check and its write is refused by the kernel
+  (`room.protected`): completing a task as the owner of its generator then fails as a whole.
 - The report of a lifecycle hook names each protected task once among its 50 entries; beyond
   them `protectedCount` may count a task again that a later section met.
-- A person account that is active again gets its tray from the daily `repairTrays` only while it
-  holds open tasks; otherwise at its first assignment. Until then it records no absence.
 - Changing an absence whose deputy was deactivated meanwhile is refused (`tasks.deputy_invalid`);
   name another deputy, or delete the absence.
 - An absence moved out of its tray by an administrator keeps its deputy seated until another
