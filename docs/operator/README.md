@@ -318,29 +318,43 @@ of each series generator catches up on what is due.
 ## Protected rooms (0.9.0-alpha.3)
 
 0.9.0-alpha.3 needs the kernel 0.13.0-beta.7 or later with the feature `object-protected-by`: the
-kernel names the protected room that keeps an object from being written (`protectedBy`). Rooms
-someone protected never hold an upgrade of the module back and never fail a schedule on a task
-every hour:
+kernel names the protected room that keeps an object from being written (`protectedBy`). Tasks
+and holders in rooms someone protected do not hold an upgrade of the module back and do not fail
+a schedule; the module passes over them, names them and catches up once the protection is lifted.
+What is still refused is listed at the end of this section.
 
 - **Lifecycle hooks.** `unlinkRoleSeries`, `markOpenTasks`, `setUpTrays` and `migrateEscalations`
   read each task (or holder) before they write it and pass over a write-protected one, instead of
   failing their section and leaving the module held in the tenant (`module.upgrade_pending`). The
   last answer of each hook carries a `report` (kernel feature `hook-report`) with its totals and
   the ids it passed over, with the protecting room (`protected: [{id, room}]`, holders as
-  `{holder, room}`; at most 50, `protectedCount` when there were more). The kernel logs it at
-  `info` (`lifecycle hook report`) and shows it in the sync report under `modules`.
+  `{holder, room}`, series links as `{id, end, task?, room}`; at most 50, `protectedCount` when
+  there were more, which may count a task twice). The kernel logs it at `info` (`lifecycle hook
+  report`) and shows it in the sync report under `modules`. A series link is written at one end
+  only: a protected task keeps its own `series` and `current` but loses the links at
+  `occurrences` and `currentOf`, which are written at the other task.
 - **Catching up.** What the hooks passed over is done once the protection is lifted, without a new
   version: the daily `repairTrays` sets the marker `tasks:Open` on open tasks and tasks with a
-  role, unlinks series links of tasks with a role (up to 300 tasks read and 20 written per run,
-  from a start point that moves with the day; its answer reports them under `tasks`) and gives a
-  holder its trays; the hourly `escalate` converts escalations of the old form.
+  role and unlinks series links of tasks with a role (its answer reports them under `tasks`), and
+  gives a holder its trays; the hourly `escalate` converts escalations of the old form. The task
+  part runs first with a budget of its own and reads one window of about 2,500 open tasks and
+  tasks with a role a day (at most 200 read one by one and 20 written): every task is reached
+  within ⌈tasks / 2,500⌉ days, one day for up to 2,500, four days for 10,000.
 - **Schedules.** `escalate` names a write-protected task in `skipped` with the reason `protected`
-  and the room, without opening a transaction for it; `freezeClosed` skips a tree with a
-  write-protected task (`protected`); a series whose template or current occurrence is
-  write-protected waits (`advance` answers `pending` with the reason `protected`), and its
+  and the room, without opening a transaction for it, and moves its start on each hour so that
+  such tasks do not hold back the others; `freezeClosed` skips a tree with a write-protected task
+  (`protected`); a series whose template or current occurrence is write-protected waits
+  (`advance`, `complete` and `adoptSeries` answer `pending` with the reason `protected`), and its
   generator does not count a failed run.
-- Do not protect a task tray or `tasks-trays` itself: seats cannot change in a protected room, so a
-  deputy who should go makes `syncDeputies` fail for the tenant until the protection is lifted.
+- **Trays.** A write-protected tray keeps its deputies as they are: `syncDeputies` names it in
+  `protectedRooms` and goes on with the other trays. While `tasks-trays` itself is protected no
+  tray is set up or taken down: `setUpTrays` ends at once naming it, assignments go through
+  without a tray (`ensureTray` answers `{tray: "none"}`), and `repairTrays` names it in
+  `protectedRooms` and catches up once it is lifted.
+- **Still refused.** What a user or agent writes themselves on a protected object is refused by
+  the kernel as always (`room.protected`), for example completing a write-protected task. A
+  protection set between the module's check and its write is refused as well; a schedule then
+  names the task in `failed` and tries again at its next run.
 
 ## Trays (0.9.0-alpha.1)
 

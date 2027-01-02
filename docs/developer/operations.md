@@ -422,6 +422,11 @@ Run hourly by the series generator in the owner's identity, with `{"series": "<t
   occurrence is write-protected, `protectedBy` of the kernel; the answer names that room as
   `room`). The kernel does not count them as failed runs, so the generator stays active and
   creates the successor at its first run after the rights fit or the protection is lifted.
+  Completing the current occurrence (`complete`, or any other way of closing it) and `adoptSeries`
+  answer the same `pending` with `reason: "protected"` and `room` when the owner of the generator
+  would create the successor at once: creating it writes `current` at the template and
+  `advancedAt` at the occurrence, and a refused write would fail the whole order the task was
+  closed in. A protection set between that check and the write is answered the same way.
 - Refusals the module cannot foresee stay errors (for example `rights.denied` from gap 2 below or a
   timeout; a lock or `version.changed` counted as such only on kernel 0.12.0, from 0.12.1 they are
   conflicts that count as no failure). The kernel rests a generator after three failed runs in a
@@ -621,6 +626,11 @@ task again.
   (`not_writable`; only `write@tasks:Task` is asked, so a type of another module on the same task
   needs no right of the module's account). Frozen tasks are no candidates at all: a frozen overdue
   task or deadline is neither escalated nor named, in any run.
+- **The start moves on.** Each pass (deadlines, then tasks) lists its candidates first (ids only,
+  at most 5,000, `ESCALATE_SCAN_MAX`). A list of more than 50 (`ESCALATE_ROTATE_MIN`) begins at a
+  point that moves on by a 24th of the list each hour, as in `freezeClosed`: tasks held back for
+  good at its start (write-protected ones, which stay candidates) do not take up every run, and
+  every candidate is reached within a day of hourly runs.
 - **No budget, a deadline instead.** The run begins no task once 4 s of the call's 10 s have passed
   (`ESCALATE_UNTIL_MS`) and answers `stopped: "deadline"`; the next run goes on with what is left,
   found by the same condition. A run whose transactions cannot be opened at all (the account's
@@ -808,15 +818,21 @@ of such a task. The hook removes these links:
 - a frozen task keeps its links and is counted in `frozen`. It cannot be changed anyway;
 - a link to a task the carrier cannot see (hidden) is not found and stays; `checkTasks` does not
   see it either, so the task can still be changed;
-- a write-protected task (`protectedBy`, since 0.9.0-alpha.3) keeps its links and is named in
-  `protected` (`{id, room}`), so that a protection never fails a section or holds the upgrade
-  back, also in `mode: "order"`. The daily [`repairTrays`](#trays-since-090-alpha1) unlinks it
-  once the protection is lifted.
+- a link the kernel would refuse to end because of a protection (`protectedBy`, since
+  0.9.0-alpha.3) stays and is named in `protected` (`{id, end, task?, room}`), so that a
+  protection never fails a section or holds the upgrade back, also in `mode: "order"`. Ending a
+  link needs write at its datum end only: the ends `series` and `current` are written at the task
+  itself, a link at `occurrences` at the occurrence (its `series`) and one at `currentOf` at the
+  template (its `current`). So a write-protected task keeps `series` and `current` but loses its
+  links at `occurrences` and `currentOf`, each ended on its own (`target`), and a link written at a
+  write-protected other task (`task`) stays. A link at a frozen other task stays too and is named
+  in `failed` with `object.frozen`. The daily [`repairTrays`](#trays-since-090-alpha1) ends what is
+  left once the protection is lifted.
 
 It answers `{unlinked: [{id, ends}], failed: [{id, error}], frozen, protected?, mode}` for its
 section (`mode` `transaction` or `order`), with `more: true` and `state: {after, direct?, report}`
 while tasks are left. Its last answer carries `report` (see [Hook reports](#hook-reports)):
-`{unlinked, failed, frozen, protected: [{id, room}], protectedCount?}` over all sections. Tasks
+`{unlinked, failed, frozen, protected: [{id, end, task?, room}], protectedCount?}` over all sections. Tasks
 without a role are not touched, series included.
 
 ## `markOpenTasks` (lifecycle hook)
@@ -889,7 +905,10 @@ Since 0.9.0-alpha.3 (kernel feature `hook-report`) the last answer of the lifecy
 `unlinkRoleSeries`, `markOpenTasks`, `setUpTrays` and `migrateEscalations` (the one without
 `more`) carries `report`: the totals of the hook over all its sections, carried from section to
 section in `state.report`, with the write-protected tasks or holders it passed over (`protected`,
-at most 50 entries, each once; `protectedCount` when there were more). The kernel logs it at
+at most 50 entries, none twice; `protectedCount` when there were more). Only the 50 entries kept
+are compared: beyond them a task met again in a later section (the escalation migration reads a
+task it passed over again) counts again, so `protectedCount` may count a task more than once. The
+kernel logs it at
 `info` and puts it into the tenant's sync report under `modules`. A hook that ends at once
 (`{skipped: "current"}`, `{migration: "none"}`) reports nothing. The reports hold ids and counts
 only, no names.
@@ -931,7 +950,10 @@ it gets its tray from the daily `repairTrays` (while it holds open tasks) or at 
 An account deactivated after it got its tray keeps it (the kernel keeps a seat it holds). Nor does
 a write-protected holder (`protectedBy`, since 0.9.0-alpha.3), which takes no attached type: the
 assignment goes through, and the daily `repairTrays` gives it its trays once the protection is
-lifted (while it holds open tasks).
+lifted (while it holds open tasks). While the module's room `tasks-trays` is write-protected
+(`room-protection` of the kernel names it or a room above it), no holder gets a tray: the hooks
+answer `{tray: "none"}` and the assignment goes through; `repairTrays` catches up once the
+protection is lifted.
 
 When the kernel refuses the order, the hook fails. In a hook the kernel answers with the error of
 the order it refused (for example `seat.holder_invalid` or `tx.unsupported`); `tasks.tray_failed`
@@ -950,9 +972,11 @@ fails this way.
   for one order (`OVERSIZED` placements) is left out and named in `oversized` (`[{holder,
   placements}]`), one the module's account cannot read in `failed` (`[{holder, error}]`), a
   write-protected one in `protected` (`[{holder, room}]`, since 0.9.0-alpha.3): a failed
-  lifecycle hook would lock the module in the tenant. Its last answer carries `report` (`{trays,
-  failed, oversized, protected, protectedCount?}` over all sections, see [Hook
-  reports](#hook-reports)). An upgrade from 0.9.0-alpha.1 or later answers `{skipped: "current"}`
+  lifecycle hook would lock the module in the tenant. While `tasks-trays` is write-protected it
+  sets up nothing and ends at once with `{trays: 0, tasks: 0, protectedRooms: [{room,
+  protectedBy}]}`; `repairTrays` sets the trays up once the protection is lifted. Its last answer
+  carries `report` (`{trays, failed, oversized, protected, protectedCount?, protectedRooms?}` over
+  all sections, see [Hook reports](#hook-reports)). An upgrade from 0.9.0-alpha.1 or later answers `{skipped: "current"}`
   without reading.
 - **`repairTrays`** (schedule, daily, as `tasks:system` only, else `tasks.module_account_only`):
   gives trays to holders that miss one, deletes tray rooms whose holder is gone (together with the
@@ -961,23 +985,34 @@ fails this way.
   (`blockers`) found nothing in the way, since a room cannot be deleted inside an explicit
   transaction; a room that holds anything else is named in `notEmpty`. It looks at the first 500
   rooms below `tasks-trays` only (the kernel lists no more). A write-protected holder gets no tray
-  and is named in `protected` (`[{holder, room}]`, only when not empty).
+  and is named in `protected` (`[{holder, room}]`, only when not empty). While `tasks-trays` is
+  write-protected it sets up, takes down and cleans up no tray; a write-protected tray room is not
+  deleted. Both are named in `protectedRooms` (`[{room, protectedBy}]`, only when not empty), and
+  the run goes on with the rest.
 
   Since 0.9.0-alpha.3 it also does on tasks what the lifecycle hooks passed over (a write-protected
-  task, one they could not read or write): it reads up to 300 open tasks and tasks with a role
-  (`REPAIR_TASKS_MAX`) from the day's start point on, wrapping around, attaches the marker
-  `tasks:Open` where it is missing and unlinks the series ends of tasks with a role, each task in a
-  transaction of its own, at most 20 per run (`REPAIR_TASK_WRITES`) and none after 6 s of the call
-  (`REPAIR_TASKS_UNTIL_MS`). A frozen task is left alone; a write-protected one is read before it
-  is written, passed over and named in `tasks.protected`; one the kernel refuses in
-  `tasks.failed`. Running it again changes nothing. A tenant with many tasks is gone through over
-  several days.
+  task, one they could not read or write), first and with a budget of its own, so that the tray
+  work can neither starve nor fail it: it attaches the marker `tasks:Open` where it is missing and
+  ends the series links of tasks with a role (as `unlinkRoleSeries` does, protected links
+  excepted). The query hits over open tasks and tasks with a role are cheap and read from the
+  query alone, at most 5,000 per run (`REPAIR_SCAN_MAX`); only a task that needs work is read one
+  by one (at most 200, `REPAIR_TASK_READS`) and written in a transaction of its own (at most 20,
+  `REPAIR_TASK_WRITES`), and nothing begins after 2.5 s from the start of the pass
+  (`REPAIR_TASKS_MS`). The id space is cut into windows of about 2,500 hits each (estimated from
+  the first page of the query; ids are random), and each day reads the next window: every task is
+  read within ⌈hits / 2,500⌉ days, at most 4,096 windows (one day up to 2,500 hits, four days for
+  10,000). A window with more than 20 tasks to write is finished only in part (`truncated`); its
+  rest comes again when the window does. A frozen task is left alone; a write-protected one is read
+  before it is written, passed over and named in `tasks.protected`; one the kernel refuses in
+  `tasks.failed`. A refused query ends the pass with `stopped: "query"` and `queryFailed`, and the
+  run goes on with the trays. Running it again changes nothing.
 
   Answers `{created, removed, rooms, expired, expiredFailed, scanned, truncated, roomsMore,
-  oversized, notEmpty, failed, protected?, tasks}`, with `tasks: {scanned, marked, unlinked,
-  truncated, protected: [{id, room}], failed: [{id, error}], stopped?}` (lists of at most 50
-  entries, `protectedCount` and `failedCount` when there were more; `stopped` the error id when no
-  transaction opens).
+  oversized, notEmpty, failed, protected?, protectedRooms?, tasks}`, with `tasks: {scanned,
+  marked, unlinked, window, windows, truncated, protected: [{id, end?, task?, room}], failed: [{id,
+  error}], stopped?, queryFailed?}` (lists of at most 50 entries, `protectedCount` and
+  `failedCount` when there were more; `stopped` `query` or the error id when no transaction
+  opens).
 
 ## Absences (since 0.9.0-alpha.1)
 
@@ -1017,9 +1052,12 @@ tray.
   sit and unseats whoever should not, one order per tray in the open order: seats are memberships,
   which the kernel does not write inside an explicit transaction. Deputies that may not stand in
   (see `checkTasks` above, deactivated ones included) are passed over before any seat is written,
-  so a refusal is left for an account switched off in between (the next run passes it over) and
-  for a protected tray (until the protection is lifted); either aborts the run. It reads at most 2,000 running absences. Answers
-  `{trays, seated, unseated, failed, passedOver}` (`failed`: trays whose deputies could not be
+  so a refusal is left only for an account switched off in between (the next run passes it over),
+  which aborts the run. A tray whose room is write-protected (`room-protection` of the kernel, the
+  room itself or one above it) and whose seats would change is left as it is and named in
+  `protectedRooms` (`{room, protectedBy}`, since 0.9.0-alpha.3) until the protection is lifted;
+  the other trays go on. It reads at most 2,000 running absences. Answers
+  `{trays, seated, unseated, failed, passedOver, protectedRooms?}` (`failed`: trays whose deputies could not be
   read, and rooms shown as the task room of more than one holder; `passedOver`, since
   0.9.0-alpha.3: every running absence whose deputy may not stand in, as `{room, absence, deputy,
   reason}` with `room` the tray and `reason` one of `holder`, `unknown` (gone, or not readable by

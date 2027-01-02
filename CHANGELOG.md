@@ -7,7 +7,7 @@ read the entry of every version you skip.
 
 Needs kernel 0.13.0-beta.7 or later, with the feature `object-protected-by` in addition to those of
 0.9.0-alpha.2. The component binds the same kernel interface as before (unchanged since
-0.13.0-beta.6). From kernel 0.13.0-beta.7 on an object that lies only in protected rooms is
+0.13.0-beta.6) and now also calls its `room-protection`. From kernel 0.13.0-beta.7 on an object that lies only in protected rooms is
 write-protected also where a placement rule put it into a tray: it takes no write, no attached type
 (the marker `tasks:Open`, the record `tasks:Escalation`, `tasks:Tray`), no freeze of a whole above
 it, and the kernel names the protecting room as `protectedBy`.
@@ -23,12 +23,20 @@ it, and the kernel names the protecting room as `protectedBy`.
 - **Hook reports** (kernel feature `hook-report`). The last answer of each of these hooks carries
   `report`, its totals over all sections (carried in `state.report`) with the ids it passed over;
   the kernel logs it and shows it in the sync report.
-- **`repairTrays` catches up on tasks** (answered as `tasks: {scanned, marked, unlinked,
-  truncated, protected, failed, stopped?}`): it sets a missing `tasks:Open` on open tasks and tasks
-  with a role and unlinks series links of tasks with a role, as the hooks do, one transaction per
-  task, at most 300 tasks read and 20 written per run from a start point that moves with the day.
-  A task still protected is named and waits. A write-protected holder gets no tray and is named in
-  `protected`.
+- **`repairTrays` catches up on tasks** (answered as `tasks: {scanned, marked, unlinked, window,
+  windows, truncated, protected, failed, stopped?, queryFailed?}`): it sets a missing `tasks:Open`
+  on open tasks and tasks with a role and unlinks series links of tasks with a role, as the hooks
+  do, one transaction per task. It runs first with a budget of its own and fails no run (a refused
+  query is `stopped: "query"`). Each day it reads one window of the id space of about 2,500 query
+  hits (at most 5,000 hits, 200 tasks read one by one and 20 written, 2.5 s), so every task is
+  reached within ⌈hits / 2,500⌉ days. A task still protected is named and waits. A write-protected
+  holder gets no tray and is named in `protected`.
+- **Protected trays and `tasks-trays`.** `syncDeputies` leaves a write-protected tray whose seats
+  would change as it is and names it in `protectedRooms` (`[{room, protectedBy}]`) instead of
+  failing for the tenant. While `tasks-trays` is protected, `setUpTrays` sets up nothing and ends
+  at once, `ensureTray` and `trayForAccount` answer `none`, and `repairTrays` sets up, takes down
+  and cleans up no tray; a protected tray room is not deleted. Both name the room in
+  `protectedRooms`.
 - **`syncDeputies` names the deputies it passes over:** `passedOver: [{room, absence, deputy,
   reason}]` (`reason` one of `holder`, `unknown`, `group`, `not_account`, `delegated`,
   `deactivated`), every hour while the absence runs; at most 50, `passedOverCount` when there are
@@ -43,6 +51,14 @@ it, and the kernel names the protecting room as `protectedBy`.
   (`reason: "protected"`, `room`, and `task` when it is not the top task).
 - `advance` waits for a write-protected template or current occurrence: a success with
   `pending: true`, `reason: "protected"` and `room`, so the generator does not count a failed run.
+  Completing the current occurrence as the owner of the generator and `adoptSeries` answer the
+  same instead of failing the order with `room.protected`.
+- `unlinkRoleSeries` and the task pass of `repairTrays` end a series link where it is written:
+  `series` and `current` at the task, a link at `occurrences` or `currentOf` at the other task. A
+  write-protected task keeps `series` and `current` and loses its other links; a link written at a
+  write-protected other task stays (`protected: [{id, end, task, room}]`).
+- `escalate` lists its candidates first and, for more than 50, begins at a point that moves on each
+  hour, so that write-protected tasks at the start of the list do not hold back the rest.
 - Assigning a task to a write-protected account or group goes through without a tray (`ensureTray`
   answers `none`); the daily `repairTrays` gives the trays once the protection is lifted.
 - The module declares `object-protected-by` among its kernel features.
@@ -74,12 +90,13 @@ it, and the kernel names the protecting room as `protectedBy`.
   `escalate`, the templates of running series) are not marked as open work yet: the kernel offers
   that marking only in a later version. Until then the schedules pass over protected tasks as
   described above.
-- A protected room takes no seat changes: a protected tray whose deputy should go makes
-  `syncDeputies` fail for the tenant until the protection is lifted. Do not protect trays or
-  `tasks-trays`.
-- The task pass of `repairTrays` reads 300 tasks a day from a moving start point: in a tenant with
-  many open tasks, a task passed over by an upgrade may wait some days after its protection is
-  lifted before it gets its marker.
+- A protected tray keeps its deputies until the protection is lifted: a deputy who should go stays
+  seated meanwhile.
+- The task pass of `repairTrays` reaches every task within ⌈hits / 2,500⌉ days (hits: open tasks
+  and tasks with a role; four days for 10,000). A window with more than 20 tasks to write is
+  finished in part, and its rest waits until the window comes again.
+- The report of a lifecycle hook names each protected task once among its 50 entries; beyond
+  them `protectedCount` may count a task again that a later section met.
 - A person account that is active again gets its tray from the daily `repairTrays` only while it
   holds open tasks; otherwise at its first assignment. Until then it records no absence.
 - Changing an absence whose deputy was deactivated meanwhile is refused (`tasks.deputy_invalid`);
