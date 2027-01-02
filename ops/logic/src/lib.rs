@@ -927,14 +927,6 @@ fn foreseen_reason(e: &str) -> Option<&'static str> {
 /// next run tries again.
 fn or_pending(next: Result<Value, String>) -> Result<Value, String> {
     match next {
-        // a protection the check before writing did not see (set meanwhile): the order the
-        // kernel refused still fails the whole order, as any refused order does
-        Err(e) if error_id(&e).as_deref() == Some("room.protected") => {
-            let room = serde_json::from_str::<Value>(&e)
-                .ok()
-                .and_then(|v| v["params"]["room"].as_str().map(String::from));
-            Ok(pending_protected(room.as_deref().unwrap_or_default()))
-        }
         Err(e) if e.contains("\"tasks.parent_not_writable\"") => {
             Ok(json!({ "next": null, "pending": true, "reason": "parent_not_writable" }))
         }
@@ -2875,7 +2867,8 @@ impl Capped {
 /// the next run. What can be told before writing is skipped: a task gone since the query, a frozen
 /// one, a write-protected one (`protected`, with the protecting `room`; tried again each run until
 /// the protection is lifted, without a transaction) and one the module's account may not write.
-/// Each pass lists its candidates first (at most `ESCALATE_SCAN_MAX`); a list longer than
+/// Each pass lists its candidates first (the first `ESCALATE_SCAN_MAX` by id, and none after
+/// `ESCALATE_UNTIL_MS`; those beyond follow once earlier ones are escalated); a list longer than
 /// `ESCALATE_ROTATE_MIN` begins at a point that moves on each hour (`FREEZE_ROTATION`), so that
 /// tasks held back for good at its start do not take up every run. The run begins no task after
 /// `ESCALATE_UNTIL_MS` (`stopped: "deadline"`); the rest follows in a later run, which finds it by
@@ -2917,7 +2910,8 @@ pub fn escalate(host: &dyn Host) -> Result<Value, String> {
         // the candidates first, ids only; a refused query ends the list where it was refused
         let mut candidates: Vec<String> = vec![];
         let mut after = Value::Null;
-        while candidates.len() < ESCALATE_SCAN_MAX {
+        // listing stops at the deadline too: the loop below then answers `stopped: "deadline"`
+        while candidates.len() < ESCALATE_SCAN_MAX && host.elapsed_ms() < ESCALATE_UNTIL_MS {
             let page = match host.query(t, &json!({ "where": wh, "after": after, "limit": 100 })) {
                 Ok(p) => p,
                 Err(e) => {
@@ -2948,6 +2942,10 @@ pub fn escalate(host: &dyn Host) -> Result<Value, String> {
             let from = (hour.rem_euclid(FREEZE_ROTATION) as usize * candidates.len())
                 / FREEZE_ROTATION as usize;
             candidates.rotate_left(from);
+        }
+        if host.elapsed_ms() >= ESCALATE_UNTIL_MS {
+            stopped = Some("deadline".into());
+            break 'scan;
         }
         for id in &candidates {
             let id = id.as_str();
@@ -4211,6 +4209,8 @@ pub const HELD_FILTER: &str = "@tasks:held";
 pub const ACCOUNT: &str = "base:PersonAccount";
 /// The condition that lists every person account (`login` is required).
 pub const ACCOUNTS_WHERE: &str = "login.exists()";
+/// Most person accounts the daily `repairTrays` goes through for trays they lack.
+pub const ACCOUNT_HITS_MAX: usize = 5_000;
 /// The first version that keeps trays: an upgrade from it on finds them set up.
 pub const TRAYS_SINCE: &str = "0.9.0-alpha.1";
 /// Errors with which a kernel refuses the named filter in a query; then the scan goes over all
@@ -4238,6 +4238,8 @@ pub const REPAIR_TASK_READS: usize = 200;
 pub const REPAIR_TASK_WRITES: usize = 20;
 /// Milliseconds the pass may take from its own start; it runs first in `repairTrays`.
 pub const REPAIR_TASKS_MS: u64 = 2_500;
+/// Start points within a window: each time a window comes again its start moves on by one.
+pub const REPAIR_STARTS: usize = 16;
 /// Most windows the id space is cut into for the pass.
 pub const REPAIR_WINDOWS_MAX: usize = 4_096;
 
@@ -4572,6 +4574,71 @@ impl<'a> Sweep<'a> {
         out
     }
 
+    /// Reads person accounts from `after` on (with `until`, only those before it) and plans trays
+    /// for those that lack one: a hit that shows `tasks:Tray` costs no read and counts against
+    /// `ACCOUNT_HITS_MAX` only, so the accounts that have their trays are gone through cheaply.
+    /// Only reads; ends at the reads, the budget or the hits.
+    fn run_missing_accounts(
+        &mut self,
+        host: &dyn Host,
+        after: Option<String>,
+        until: Option<&str>,
+    ) -> Result<(), String> {
+        let reads = std::cell::Cell::new(self.reads.get());
+        let counted = Counted {
+            inner: host,
+            reads: &reads,
+        };
+        let out = self.missing_accounts_counted(&counted, after, until);
+        self.reads.set(reads.get());
+        out
+    }
+
+    fn missing_accounts_counted(
+        &mut self,
+        host: &Counted,
+        after: Option<String>,
+        until: Option<&str>,
+    ) -> Result<(), String> {
+        let mut after = after.map(Value::String).unwrap_or(Value::Null);
+        let mut hits = 0;
+        loop {
+            let page = host.query(
+                ACCOUNT,
+                &json!({ "where": ACCOUNTS_WHERE, "after": after, "limit": 100 }),
+            )?;
+            for item in page["items"].as_array().into_iter().flatten() {
+                let Some(id) = item["id"].as_str() else {
+                    continue;
+                };
+                if until.is_some_and(|u| id >= u) {
+                    self.stop = Stop::Exhausted;
+                    return Ok(());
+                }
+                hits += 1;
+                if hits > ACCOUNT_HITS_MAX {
+                    self.stop = Stop::Cap;
+                    return Ok(());
+                }
+                if part(item, TRAY).is_some() {
+                    continue;
+                }
+                if host.reads.get() >= READ_BUDGET {
+                    self.stop = Stop::Reads;
+                    return Ok(());
+                }
+                if !self.holder(host, id.to_string())? {
+                    return Ok(());
+                }
+            }
+            after = page["next"].clone();
+            if after.is_null() {
+                self.stop = Stop::Exhausted;
+                return Ok(());
+            }
+        }
+    }
+
     fn run_accounts_counted(
         &mut self,
         host: &Counted,
@@ -4826,6 +4893,11 @@ pub fn repair_trays(host: &dyn Host) -> Result<Value, String> {
 ///   above `OVERSIZED` is named in `oversized`, not tried; a holder that cannot be read or takes
 ///   no tray is named in `failed` and the run goes on. A failed order ends the run: the kernel
 ///   aborts the whole open order anyway.
+/// - When those are through, gives trays to person accounts that lack one also without open
+///   tasks (`run_missing_accounts`, from the same start point, at most `ACCOUNT_HITS_MAX` hits,
+///   within what is left of the reads and the budget): a tray `setUpTrays` could not give, for
+///   example while `tasks-trays` was protected. `accounts: {truncated, queryFailed?}` only when
+///   that pass did not get through.
 /// - With `teardown`, a holder `eligible` refuses loses its tray (both ends unlinked, then detached,
 ///   in one order; the rules take its placements back; the three ops fit in `TRAY_COST`); its rooms, with the assignments that lie in them, go with the clean-up of a
 ///   later run. This path is tested only against the test kernel so far.
@@ -4852,7 +4924,7 @@ pub fn repair_trays(host: &dyn Host) -> Result<Value, String> {
 ///   protectedBy}]`, only when not empty).
 ///
 /// Answers `{created, removed, rooms, expired, expiredFailed, scanned, truncated, roomsMore,
-/// oversized, notEmpty, failed, tasks, protected?, protectedRooms?}`.
+/// oversized, notEmpty, failed, tasks, accounts?, protected?, protectedRooms?}`.
 pub fn repair_trays_with(host: &dyn Host, policy: &Repair) -> Result<Value, String> {
     // `may(…, "create@base:Room")` is false for the carrier although it creates rooms there: the
     // identity decides, as for the other schedules
@@ -4877,14 +4949,30 @@ pub fn repair_trays_with(host: &dyn Host, policy: &Repair) -> Result<Value, Stri
     let start = repair_start(host.now());
     let mut sweep = Sweep::new(policy.eligible, SCAN_CAP, CHUNK_COST);
     let mut created = 0;
+    let mut truncated = false;
+    let mut accounts = json!({ "truncated": false });
     if trays_locked.is_none() {
         sweep.run(host, Some(start.clone()), None)?;
         if sweep.stop == Stop::Exhausted {
             sweep.run(host, None, Some(&start))?;
         }
+        truncated = sweep.stop != Stop::Exhausted;
+        // then, with what is left of the budget, person accounts that hold no open task and lack
+        // their trays (a tray `setUpTrays` could not give, a deleted one): only reads, so a
+        // refusal there leaves the trays planned so far
+        if !truncated {
+            let mut pass = sweep.run_missing_accounts(host, Some(start.clone()), None);
+            if pass.is_ok() && sweep.stop == Stop::Exhausted {
+                pass = sweep.run_missing_accounts(host, None, Some(&start));
+            }
+            accounts["truncated"] = json!(sweep.stop != Stop::Exhausted);
+            if let Err(e) = pass {
+                accounts["truncated"] = json!(true);
+                accounts["queryFailed"] = error_id_of(e);
+            }
+        }
         created = sweep.write(host, true)?;
     }
-    let mut truncated = sweep.stop != Stop::Exhausted;
     let mut spent = sweep.cost;
 
     let mut removed = 0;
@@ -5016,6 +5104,10 @@ pub fn repair_trays_with(host: &dyn Host, policy: &Repair) -> Result<Value, Stri
     if !sweep.protected.is_empty() {
         sweep.protected.put(&mut out, "protected");
     }
+    // the pass over person accounts is named only when it did not get through
+    if accounts != json!({ "truncated": false }) {
+        out["accounts"] = accounts;
+    }
     if !protected_rooms.is_empty() {
         protected_rooms.put(&mut out, "protectedRooms");
     }
@@ -5063,14 +5155,16 @@ fn task_repairs(host: &dyn Host, item: &Value, id: &str) -> Result<(bool, bool),
 /// and tasks with a role and no series links on tasks with a role.
 ///
 /// The query hits (`MARK_FILTER` with references; all tasks on a kernel that refuses it) are
-/// cheap; a run reads at most `REPAIR_SCAN_MAX` of them. So that every task is read within a known
-/// time, the id space is cut into windows of about `REPAIR_SCAN_MAX / 2` hits each, estimated from
-/// the first page (the ids are random), and each day's run reads one window after the other:
-/// every task is read within `⌈hits / (REPAIR_SCAN_MAX / 2)⌉` days (one day up to that many
-/// hits). The costly steps are capped apart from that: a task that needs work is read (`get`,
-/// at most `REPAIR_TASK_READS`) and written in a transaction of its own (at most
-/// `REPAIR_TASK_WRITES`), and nothing begins after `REPAIR_TASKS_MS` from the start of the pass.
-/// A window left unfinished (`truncated`) comes again after the other windows.
+/// cheap; a run reads at most `REPAIR_SCAN_MAX` of them. The id space is cut into windows of about
+/// `REPAIR_SCAN_MAX / 2` hits each, estimated from the first page (the ids are random), and each
+/// day's run reads the next window, so a window normally comes every `⌈hits / (REPAIR_SCAN_MAX /
+/// 2)⌉` days (the estimate may change from day to day). The costly steps are capped apart from
+/// that: a task that needs work is read (`get`, at most `REPAIR_TASK_READS`) and written in a
+/// transaction of its own (at most `REPAIR_TASK_WRITES`), and nothing begins after
+/// `REPAIR_TASKS_MS` from the start of the pass. A window is read from a start that moves on by a
+/// `REPAIR_STARTS`th of it each time it comes again, wrapping to its beginning: tasks that use up
+/// a run's reads or writes without progress (protected ones, refused ones) hold back those behind
+/// them for some visits at most, not for good.
 ///
 /// A write-protected task, or a series link written at one (`series_unlink`), is left and named in
 /// `protected`; one the kernel refuses in `failed` (`{id, error}`); both capped (`REPORT_MAX`, with
@@ -5104,11 +5198,11 @@ fn repair_tasks(host: &dyn Host) -> Value {
         }
     };
     // the windows, from the first page: a first page that ends the hits is one window
-    let (window, windows, first, last) = match page_of(&Value::Null) {
+    let (window, windows, cycle) = match page_of(&Value::Null) {
         Err(e) => {
             stopped = Some("query".into());
             query_failed = error_id_of(e);
-            (0, 0, None, None)
+            (0, 0, 0)
         }
         Ok(page) => {
             let items = page["items"].as_array().cloned().unwrap_or_default();
@@ -5124,107 +5218,138 @@ fn repair_tasks(host: &dyn Host) -> Value {
                 }
                 _ => 1,
             };
-            let window = repair_day(host.now()) % windows;
-            let first = (window > 0).then(|| id_at(window as f64 / windows as f64));
-            let last = (window + 1 < windows).then(|| id_at((window + 1) as f64 / windows as f64));
-            (window, windows, first, last)
+            let day = repair_day(host.now());
+            let window = day % windows;
+            (window, windows, day / windows)
         }
     };
-    let mut after = first.map(Value::from).unwrap_or(Value::Null);
-    'scan: while stopped.is_none() {
-        let page = match page_of(&after) {
-            Ok(p) => p,
-            Err(e) => {
-                stopped = Some("query".into());
-                query_failed = error_id_of(e);
-                break;
-            }
-        };
-        for item in page["items"].as_array().into_iter().flatten() {
-            let Some(id) = item["id"].as_str() else {
-                continue;
-            };
-            if last
-                .as_deref()
-                .is_some_and(|l| id.to_ascii_lowercase().as_str() >= l)
-            {
-                break 'scan;
-            }
-            if scanned >= REPAIR_SCAN_MAX
-                || reads >= REPAIR_TASK_READS
-                || writes >= REPAIR_TASK_WRITES
-                || host.elapsed_ms() >= until
-            {
-                truncated = true;
-                break 'scan;
-            }
-            scanned += 1;
-            let (mut mark, series) = match task_repairs(host, item, id) {
-                Ok(x) => x,
+    // the window [lo, hi) of the id space, read from a start that moves on by a
+    // `REPAIR_STARTS`th of the window each time the window comes again, wrapping to its
+    // beginning: tasks a run cannot get past (protected, refused) do not hold back those behind
+    // them for good
+    let (lo, hi) = (
+        window as f64 / windows.max(1) as f64,
+        (window + 1) as f64 / windows.max(1) as f64,
+    );
+    let sub = cycle % REPAIR_STARTS;
+    let from = lo + (hi - lo) * sub as f64 / REPAIR_STARTS as f64;
+    let bound = |f: f64| (f < 1.0).then(|| id_at(f));
+    let after_of = |f: f64| {
+        if f > 0.0 {
+            Value::from(id_at(f))
+        } else {
+            Value::Null
+        }
+    };
+    let mut ranges = vec![(after_of(from), bound(hi))];
+    if sub > 0 {
+        ranges.push((after_of(lo), bound(from)));
+    }
+    'scan: for (start, last) in ranges {
+        let mut after = start;
+        'range: while stopped.is_none() {
+            let page = match page_of(&after) {
+                Ok(p) => p,
                 Err(e) => {
-                    failed.push(json!({ "id": id, "error": error_id_of(e) }));
-                    continue;
+                    stopped = Some("query".into());
+                    query_failed = error_id_of(e);
+                    break 'scan;
                 }
             };
-            if !mark && !series {
-                continue;
-            }
-            // a query names no protection: the task is read first
-            reads += 1;
-            let view = match host.get(id) {
-                Ok(v) => v,
-                Err(e) => {
-                    failed.push(json!({ "id": id, "error": error_id_of(e) }));
+            for item in page["items"].as_array().into_iter().flatten() {
+                let Some(id) = item["id"].as_str() else {
                     continue;
+                };
+                if last
+                    .as_deref()
+                    .is_some_and(|l| id.to_ascii_lowercase().as_str() >= l)
+                {
+                    break 'range;
                 }
-            };
-            if mark && let Some(room) = protected_by(&view) {
-                protected.push(json!({ "id": id, "room": room }));
-                mark = false;
-            }
-            let plan = if series {
-                match series_unlink(host, &view, id) {
-                    Ok(p) => p,
+                if scanned >= REPAIR_SCAN_MAX
+                    || reads >= REPAIR_TASK_READS
+                    || writes >= REPAIR_TASK_WRITES
+                    || host.elapsed_ms() >= until
+                {
+                    truncated = true;
+                    break 'scan;
+                }
+                scanned += 1;
+                let (mut mark, series) = match task_repairs(host, item, id) {
+                    Ok(x) => x,
                     Err(e) => {
                         failed.push(json!({ "id": id, "error": error_id_of(e) }));
                         continue;
                     }
+                };
+                if !mark && !series {
+                    continue;
                 }
-            } else {
-                SeriesUnlink::default()
-            };
-            for p in plan.protected {
-                protected.push(p);
-            }
-            for f in plan.frozen {
-                failed.push(merge(f, json!({ "error": "object.frozen" })));
-            }
-            let unlinks = !plan.ops.is_empty();
-            let mut ops = plan.ops;
-            if mark {
-                ops.push(json!({ "op": "attach", "id": id, "type": OPEN, "values": {} }));
-            }
-            if ops.is_empty() {
-                continue;
-            }
-            writes += 1;
-            match write_alone(host, ops) {
-                Ok(()) => {
-                    marked += usize::from(mark);
-                    unlinked += usize::from(unlinks);
+                // a query names no protection: the task is read first
+                reads += 1;
+                let view = match host.get(id) {
+                    Ok(v) => v,
+                    Err(e) => {
+                        failed.push(json!({ "id": id, "error": error_id_of(e) }));
+                        continue;
+                    }
+                };
+                let own = protected_by(&view);
+                let plan = if series {
+                    match series_unlink(host, &view, id) {
+                        Ok(p) => p,
+                        Err(e) => {
+                            failed.push(json!({ "id": id, "error": error_id_of(e) }));
+                            continue;
+                        }
+                    }
+                } else {
+                    SeriesUnlink::default()
+                };
+                // a protected task is named once: by the end it keeps, else for its marker
+                if mark && let Some(room) = own {
+                    mark = false;
+                    if !plan
+                        .protected
+                        .iter()
+                        .any(|p| p["id"] == json!(id) && p.get("task").is_none())
+                    {
+                        protected.push(json!({ "id": id, "room": room }));
+                    }
                 }
-                Err(TxFailure::Write(e)) => {
-                    failed.push(json!({ "id": id, "error": error_id_of(e) }))
+                for p in plan.protected {
+                    protected.push(p);
                 }
-                Err(TxFailure::Begin(e)) => {
-                    stopped = Some(error_id(&e).unwrap_or(e));
-                    break 'scan;
+                for f in plan.frozen {
+                    failed.push(merge(f, json!({ "error": "object.frozen" })));
+                }
+                let unlinks = !plan.ops.is_empty();
+                let mut ops = plan.ops;
+                if mark {
+                    ops.push(json!({ "op": "attach", "id": id, "type": OPEN, "values": {} }));
+                }
+                if ops.is_empty() {
+                    continue;
+                }
+                writes += 1;
+                match write_alone(host, ops) {
+                    Ok(()) => {
+                        marked += usize::from(mark);
+                        unlinked += usize::from(unlinks);
+                    }
+                    Err(TxFailure::Write(e)) => {
+                        failed.push(json!({ "id": id, "error": error_id_of(e) }))
+                    }
+                    Err(TxFailure::Begin(e)) => {
+                        stopped = Some(error_id(&e).unwrap_or(e));
+                        break 'scan;
+                    }
                 }
             }
-        }
-        after = page["next"].clone();
-        if after.is_null() {
-            break;
+            after = page["next"].clone();
+            if after.is_null() {
+                break;
+            }
         }
     }
     let mut out = json!({ "scanned": scanned, "marked": marked, "unlinked": unlinked,

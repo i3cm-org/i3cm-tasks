@@ -12323,6 +12323,10 @@ fn a_deputy_the_writer_cannot_read_is_unknown_to_it() {
 #[test]
 fn the_repair_deletes_expired_absences_and_the_trays_of_holders_that_are_gone() {
     let k = absent_world();
+    // every person has its trays: a run that gives trays cleans up nothing
+    for p in ["e", "m", "n"] {
+        k.give_tray(p);
+    }
     let (tray, _) = k.trays_of("h");
     put_absence(&k, "old", &tray, "2026-10-01", "2026-10-27", Some("e"));
     put_absence(&k, "recent", &tray, "2026-10-01", "2026-10-28", None);
@@ -13119,17 +13123,6 @@ fn the_owner_completing_the_occurrence_of_a_protected_template_gets_pending() {
 }
 
 #[test]
-fn a_protection_the_check_did_not_see_is_answered_as_pending() {
-    let e = json!({ "error_id": "room.protected", "status": 403,
-        "params": { "room": "archive", "art": "write", "id": "t1" } })
-    .to_string();
-    assert_eq!(
-        or_pending(Err(e)).unwrap(),
-        json!({ "next": null, "pending": true, "reason": "protected", "room": "archive" })
-    );
-}
-
-#[test]
 fn escalation_moves_its_start_on_past_protected_tasks() {
     let n = 200;
     let tasks: Vec<Value> = (0..n)
@@ -13242,4 +13235,108 @@ fn trays_in_a_protected_room_are_left_and_named() {
     let r = k.request(SYSTEM, "repairTrays", &json!({})).unwrap();
     assert_eq!(r["created"], 2, "{r}");
     assert!(r.get("protectedRooms").is_none(), "{r}");
+}
+
+#[test]
+fn sync_deputies_leaves_a_protected_tray_and_seats_the_others() {
+    let k = absent_world();
+    k.give_tray("e");
+    let (tray_h, _) = k.trays_of("h");
+    let (tray_e, _) = k.trays_of("e");
+    put_absence(&k, "a1", &tray_h, "2026-11-27", "2026-11-27", Some("e"));
+    put_absence(&k, "a2", &tray_e, "2026-11-27", "2026-11-27", Some("m"));
+    k.protected
+        .borrow_mut()
+        .insert(tray_h.clone(), "archive".into());
+    let r = sync(&k);
+    assert_eq!(
+        r["protectedRooms"],
+        json!([{ "room": tray_h, "protectedBy": "archive" }]),
+        "{r}"
+    );
+    assert!(k.seated(&tray_h, SEAT_DEPUTY).is_empty());
+    assert_eq!(k.seated(&tray_e, SEAT_DEPUTY), ["m"]);
+    // lifted: the next run seats the deputy there as well
+    k.protected.borrow_mut().clear();
+    let r = sync(&k);
+    assert!(r.get("protectedRooms").is_none(), "{r}");
+    assert_eq!(k.seated(&tray_h, SEAT_DEPUTY), ["e"]);
+}
+
+/// `n` legacy open tasks (no marker) with hex ids spread over the id space, in id order.
+fn spread_legacy(n: usize) -> (Kernel, Vec<String>) {
+    let ids: Vec<String> = (0..n)
+        .map(|i| {
+            format!(
+                "{:08x}-0000-4000-8000-000000000000",
+                (i as u64 * 4_294_967_295 / n as u64) as u32 + 1
+            )
+        })
+        .collect();
+    let objects = ids
+        .iter()
+        .map(|id| legacy(task_view(id, json!({ "subject": "s", "status": "open" }))))
+        .collect();
+    (Kernel::with(objects), ids)
+}
+
+#[test]
+fn protected_tasks_at_the_start_of_a_window_hold_back_the_rest_for_some_days_only() {
+    // more protected tasks at the start than a run reads one by one
+    let (k, ids) = spread_legacy(300);
+    for id in &ids[..REPAIR_TASK_READS + 20] {
+        k.protected
+            .borrow_mut()
+            .insert(id.clone(), "archive".into());
+    }
+    let h = k.handle(SYSTEM, declared("repairTrays"));
+    let midnight = midnight();
+    for d in 0..REPAIR_STARTS as i64 {
+        *k.today.borrow_mut() = Some(midnight + Duration::days(d));
+        let r = k.atomic(|| Ok(repair_tasks(&h))).unwrap();
+        assert_eq!(r["windows"], 1, "{r}");
+    }
+    for id in &ids[REPAIR_TASK_READS + 20..] {
+        assert!(part(&k.obj(id), OPEN).is_some(), "{id}");
+    }
+}
+
+#[test]
+fn a_protected_task_is_named_once_by_the_repair() {
+    let q = legacy(attached(
+        "q",
+        "backup:Run",
+        json!({ "subject": "s", "status": "open", "role": "backup:operator" }),
+        json!({ "series": ["y"] }),
+    ));
+    let k = Kernel::with(vec![q]);
+    k.protected
+        .borrow_mut()
+        .insert("q".into(), "archive".into());
+    let h = k.handle(SYSTEM, declared("repairTrays"));
+    let r = k.atomic(|| Ok(repair_tasks(&h))).unwrap();
+    assert_eq!(
+        r["protected"],
+        json!([{ "id": "q", "end": "series", "room": "archive" }]),
+        "{r}"
+    );
+    assert!(r.get("protectedCount").is_none());
+}
+
+#[test]
+fn the_repair_gives_trays_to_person_accounts_without_open_tasks() {
+    let k = world();
+    k.add_holder("pa", false);
+    person(&k, "pa");
+    k.add_holder("pb", false);
+    person(&k, "pb");
+    k.give_tray("pb");
+    let r = k.request(SYSTEM, "repairTrays", &json!({})).unwrap();
+    assert_eq!(r["created"], 1, "{r}");
+    assert!(part(&k.obj("pa"), TRAY).is_some());
+    assert!(r.get("accounts").is_none(), "{r}");
+    assert_eq!(
+        k.request(SYSTEM, "repairTrays", &json!({})).unwrap()["created"],
+        0
+    );
 }
