@@ -1,10 +1,11 @@
 import type { ProfileDef, RightDef, OperationDef, HookDef, ScheduleDef, CarrierDef, FilterDef, PageDef, RoomKindDef } from "@i3cm/lib";
 
 /** Mandatory module: delivered with the base and active in every tenant from its creation. Needs a
- *  kernel with room kinds, seats and folders, and one that refuses to seat deactivated accounts
- *  (0.13.0-beta.6). */
-export const module = { name: "tasks", requires: ["base"], mandatory: true, version: "0.9.0-alpha.2", minKernel: "0.13.0-beta.6",
-  kernelFeatures: ["clone", "blockers", "weak-references", "room-kinds", "seats", "folders"] };
+ *  kernel with room kinds, seats and folders, one that refuses to seat deactivated accounts, and
+ *  one that names the room protecting an object (`protectedBy`), so that the schedules and the
+ *  lifecycle hooks pass over write-protected tasks (0.13.0-beta.7). */
+export const module = { name: "tasks", requires: ["base"], mandatory: true, version: "0.9.0-alpha.3", minKernel: "0.13.0-beta.7",
+  kernelFeatures: ["clone", "blockers", "weak-references", "room-kinds", "seats", "folders", "object-protected-by"] };
 /** The work page `main`: the task calendar (template without `data-name` in `ui/tasks.html`), shown
  *  by the frame with its icon. Without `requires`: listed for everyone who sees the module. */
 export const pages: PageDef[] = [
