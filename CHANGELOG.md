@@ -13,6 +13,12 @@ read the entry of every version you skip.
   Escalated to me, Open, Roles and Projects. The frame switches between them with its view
   selector. The views stay in the navigation tree as well.
 
+**Changed**
+
+- The calendar keeps its range and state when an entry is selected in the view tree: it draws anew
+  only when the frame gives a new api, language or texts, not for a new `context`. Its entries still
+  open their object.
+
 ## 0.9.0-alpha.3 (2027-01-02) — kernel 0.13.0-beta.7; protected tasks hold no upgrade back
 
 Needs kernel 0.13.0-beta.7 or later, with the feature `object-protected-by` in addition to those of

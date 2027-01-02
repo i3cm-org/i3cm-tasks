@@ -20,9 +20,17 @@ export class CalendarElement extends I3cmElement {
   hiddenKinds: Set<Kind> = new Set();
   private seq = 0;
   private started = false;
+  private drawnWith: unknown[] = [];
 
+  /**
+   * Draw when the frame gives the api, the language or the texts anew. A new `context` (a
+   * selection in a view tree on the same page), theme or catalog leaves the calendar as it is.
+   */
   override update(): void {
     if (!this.api) return;
+    const inputs = [this.api, this.lang, this.t];
+    if (this.started && inputs.every((v, i) => v === this.drawnWith[i])) return;
+    this.drawnWith = inputs;
     if (!this.started) {
       this.started = true;
       this.view = this.getAttribute("view") === "week" ? "week" : "month";

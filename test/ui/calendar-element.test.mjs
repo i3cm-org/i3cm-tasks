@@ -64,3 +64,16 @@ test("the address of an object opens it in the view _id", { skip }, async () => 
   const { objectAddress } = await setup(() => ({ body: [] }));
   assert.equal(objectAddress("1b2c"), "#a=_id&n=o%3A1b2c");
 });
+
+test("a new context (a selection in the view tree of the page) reads nothing again", { skip }, async () => {
+  let reads = 0;
+  const { c } = await setup((req) => { if (req.method === "GET") reads++; return { body: [] }; });
+  const before = reads;
+  assert.ok(before > 0, "the first drawing read the range");
+  c.context = { id: "x", aspect: "tasks:mine", type: "tasks:Task", node: "o:x", attrs: {} };
+  for (let i = 0; i < 5; i++) await settle();
+  assert.equal(reads, before);
+  c.lang = "de";
+  for (let i = 0; i < 5; i++) await settle();
+  assert.ok(reads > before, "a new language draws anew");
+});
