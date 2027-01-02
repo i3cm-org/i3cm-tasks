@@ -563,6 +563,7 @@ test("the calendar page shows every view of the module below the calendar", () =
   assert.equal(trees.length, 1, "one view tree on the page");
   assert.ok(page.indexOf("<tasks-calendar") < trees[0].index, "the views stand below the calendar");
   assert.match(trees[0][1], /detail="pane"/);
+  assert.match(trees[0][1], /switch="tabs"/, "the views as tabs");
   const shown = trees[0][1].match(/aspect="([^"]+)"/)[1].split(/\s+/);
   const declared = [...readFileSync(root + "i3cm/aspects/tasks.ts", "utf8").matchAll(/aspect\("([A-Za-z]+)"/g)].map((m) => `tasks:${m[1]}`);
   assert.deepEqual([...shown].sort(), [...declared].sort(), "every view, each once");

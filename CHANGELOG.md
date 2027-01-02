@@ -10,8 +10,8 @@ read the entry of every version you skip.
 - The task calendar page shows the module's views below the calendar, in one view tree with the
   detail beside it (the frame's `<base-aspect-tree>`): My tasks, Due and overdue, Upcoming,
   Overdue, Deadline book, Deadline reminders, Resubmissions, Follow-ups, then Escalated,
-  Escalated to me, Open, Roles and Projects. The frame switches between them with its view
-  selector. The views stay in the navigation tree as well.
+  Escalated to me, Open, Roles and Projects, as tabs (`switch="tabs"`); a frame without tabs
+  shows its view selector instead. The views stay in the navigation tree as well.
 
 **Changed**
 
