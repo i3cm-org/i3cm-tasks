@@ -3,6 +3,92 @@
 Notable changes per version of the `tasks` module, newest first. i3cm is not stable before 1.0;
 read the entry of every version you skip.
 
+## 0.9.0-alpha.3 (unreleased) — kernel 0.13.0-beta.7; protected tasks hold no upgrade back
+
+Needs kernel 0.13.0-beta.7 or later, with the feature `object-protected-by` in addition to those of
+0.9.0-alpha.2. The component binds the same kernel interface as before (unchanged since
+0.13.0-beta.6). From kernel 0.13.0-beta.7 on an object that lies only in protected rooms is
+write-protected also where a placement rule put it into a tray: it takes no write, no attached type
+(the marker `tasks:Open`, the record `tasks:Escalation`, `tasks:Tray`), no freeze of a whole above
+it, and the kernel names the protecting room as `protectedBy`.
+
+**Added**
+
+- **Lifecycle hooks pass over write-protected tasks.** `unlinkRoleSeries`, `markOpenTasks`,
+  `setUpTrays` (holders) and `migrateEscalations` read a task before they write it and leave a
+  write-protected one out, named in `protected` (`[{id, room}]`, holders `[{holder, room}]`, at
+  most 50 with `protectedCount`). Before, a protected task failed the section of `markOpenTasks`
+  (and of `unlinkRoleSeries` in the open order) and left the module held in the tenant
+  (`module.upgrade_pending`) until the protection was lifted.
+- **Hook reports** (kernel feature `hook-report`). The last answer of each of these hooks carries
+  `report`, its totals over all sections (carried in `state.report`) with the ids it passed over;
+  the kernel logs it and shows it in the sync report.
+- **`repairTrays` catches up on tasks** (answered as `tasks: {scanned, marked, unlinked,
+  truncated, protected, failed, stopped?}`): it sets a missing `tasks:Open` on open tasks and tasks
+  with a role and unlinks series links of tasks with a role, as the hooks do, one transaction per
+  task, at most 300 tasks read and 20 written per run from a start point that moves with the day.
+  A task still protected is named and waits. A write-protected holder gets no tray and is named in
+  `protected`.
+- **`syncDeputies` names the deputies it passes over:** `passedOver: [{room, absence, deputy,
+  reason}]` (`reason` one of `holder`, `unknown`, `group`, `not_account`, `delegated`,
+  `deactivated`), every hour while the absence runs; at most 50, `passedOverCount` when there are
+  more. Before, they were passed over silently.
+
+**Changed**
+
+- `escalate` skips a write-protected task without opening a transaction for it: `skipped` with
+  `reason: "protected"` and `room`, tried again each hour until the protection is lifted. The
+  conversion of the old escalation form names such tasks in `migration.protected`.
+- `freezeClosed` skips a tree whose top task or any task read in it is write-protected
+  (`reason: "protected"`, `room`, and `task` when it is not the top task).
+- `advance` waits for a write-protected template or current occurrence: a success with
+  `pending: true`, `reason: "protected"` and `room`, so the generator does not count a failed run.
+- Assigning a task to a write-protected account or group goes through without a tray (`ensureTray`
+  answers `none`); the daily `repairTrays` gives the trays once the protection is lifted.
+- The module declares `object-protected-by` among its kernel features.
+
+**Fixed**
+
+- **An invited agent deletes no absence.** The holder's profile gave an agent a person invited
+  `delete` on absences: deleting a future absence went through, deleting a running one failed with
+  the kernel's `grant.reserved`. Both are now refused up front with `tasks.deputy_by_agent`, as
+  writing one already was.
+- **The end-of-order check of an absence tells the writer no more than it reads.** `checkTasks`
+  reads as the module's account; a refused deputy is now `reason: "unknown"` to the writer unless
+  it named itself (`holder`). The detailed reason still comes from `onAbsence`, which reads as the
+  writer. Before, a writer could learn `deactivated`, `group` or `delegated` of an account it does
+  not read, for example when the deputy was switched off inside an explicit transaction.
+
+**Docs**
+
+- Operations: skip reasons `protected` of `escalate`, `freezeClosed` and `advance`; `protected`
+  and `report` of the lifecycle hooks (new section "Hook reports"); the task pass of
+  `repairTrays`; `passedOver` of `syncDeputies`; `tasks.deputy_by_agent` for deletes; the reasons
+  the end check tells.
+- Operator README: new section "Protected rooms". Tenant admin: agents delete no absences,
+  `passedOver`.
+
+**Known gaps:**
+
+- The module's named filters that feed its automatic work (the candidates of `freezeClosed` and
+  `escalate`, the templates of running series) are not marked as open work yet: the kernel offers
+  that marking only in a later version. Until then the schedules pass over protected tasks as
+  described above.
+- A protected room takes no seat changes: a protected tray whose deputy should go makes
+  `syncDeputies` fail for the tenant until the protection is lifted. Do not protect trays or
+  `tasks-trays`.
+- The task pass of `repairTrays` reads 300 tasks a day from a moving start point: in a tenant with
+  many open tasks, a task passed over by an upgrade may wait some days after its protection is
+  lifted before it gets its marker.
+- A person account that is active again gets its tray from the daily `repairTrays` only while it
+  holds open tasks; otherwise at its first assignment. Until then it records no absence.
+- Changing an absence whose deputy was deactivated meanwhile is refused (`tasks.deputy_invalid`);
+  name another deputy, or delete the absence.
+- An absence moved out of its tray by an administrator keeps its deputy seated until another
+  absence in that tray is written or reconciled.
+- A holder deletes any absence that lies in its tray, also one an office recorded or an
+  administrator placed there in addition.
+
 ## 0.9.0-alpha.2 (2026-12-31) — kernel 0.13.0-beta.6; deactivated accounts
 
 Needs kernel 0.13.0-beta.6 or later (same features as 0.9.0-alpha.1). The component binds the

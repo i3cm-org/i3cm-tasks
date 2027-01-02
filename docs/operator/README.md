@@ -21,6 +21,7 @@ how the module is built is in [../architecture.md](../architecture.md).
 | upgrading to 0.7.0-alpha.10 | [Tasks with a role linked into a series](#upgrading-to-070-alpha10-tasks-with-a-role-linked-into-a-series) |
 | checking 0.6.0 on a test instance | [Testing on a server](#testing-on-a-server) |
 | upgrading to 0.9.0-alpha.1: trays and absences | [Trays](#trays-090-alpha1) |
+| protected rooms, hook reports (0.9.0-alpha.3) | [Protected rooms](#protected-rooms-090-alpha3) |
 
 ## Package and versions
 
@@ -313,6 +314,33 @@ of the instance as described in the kernel's
 [tokens-backup-fuse.md](https://github.com/i3cm-org/i3cm-base/blob/main/docs/operator/tokens-backup-fuse.md#backups)
 covers the module. After a restore, missed hourly runs are not made up; the next run of `escalate` and
 of each series generator catches up on what is due.
+
+## Protected rooms (0.9.0-alpha.3)
+
+0.9.0-alpha.3 needs the kernel 0.13.0-beta.7 or later with the feature `object-protected-by`: the
+kernel names the protected room that keeps an object from being written (`protectedBy`). Rooms
+someone protected never hold an upgrade of the module back and never fail a schedule on a task
+every hour:
+
+- **Lifecycle hooks.** `unlinkRoleSeries`, `markOpenTasks`, `setUpTrays` and `migrateEscalations`
+  read each task (or holder) before they write it and pass over a write-protected one, instead of
+  failing their section and leaving the module held in the tenant (`module.upgrade_pending`). The
+  last answer of each hook carries a `report` (kernel feature `hook-report`) with its totals and
+  the ids it passed over, with the protecting room (`protected: [{id, room}]`, holders as
+  `{holder, room}`; at most 50, `protectedCount` when there were more). The kernel logs it at
+  `info` (`lifecycle hook report`) and shows it in the sync report under `modules`.
+- **Catching up.** What the hooks passed over is done once the protection is lifted, without a new
+  version: the daily `repairTrays` sets the marker `tasks:Open` on open tasks and tasks with a
+  role, unlinks series links of tasks with a role (up to 300 tasks read and 20 written per run,
+  from a start point that moves with the day; its answer reports them under `tasks`) and gives a
+  holder its trays; the hourly `escalate` converts escalations of the old form.
+- **Schedules.** `escalate` names a write-protected task in `skipped` with the reason `protected`
+  and the room, without opening a transaction for it; `freezeClosed` skips a tree with a
+  write-protected task (`protected`); a series whose template or current occurrence is
+  write-protected waits (`advance` answers `pending` with the reason `protected`), and its
+  generator does not count a failed run.
+- Do not protect a task tray or `tasks-trays` itself: seats cannot change in a protected room, so a
+  deputy who should go makes `syncDeputies` fail for the tenant until the protection is lifted.
 
 ## Trays (0.9.0-alpha.1)
 
