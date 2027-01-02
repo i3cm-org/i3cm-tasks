@@ -528,6 +528,49 @@ struct Kernel {
     protected: RefCell<HashMap<String, String>>,
 }
 
+/// Lookup ends: their links are written at the other object (`series`, `current`, the trays'
+/// room ends, `parent`, `assignees`, `escalateTo`).
+const LOOKUP_ENDS: [&str; 7] = [
+    "occurrences",
+    "currentOf",
+    "subtasks",
+    "assignedTasks",
+    "escalationTasks",
+    "taskRoomOf",
+    "watchRoomOf",
+];
+
+impl Kernel {
+    /// The objects an operation writes, for the protection check: the datum end of a link or an
+    /// unlink, the room of a seat, an unseat or a create, else `id`.
+    fn written_by(&self, op: &Value) -> Vec<String> {
+        let s = |k: &str| op[k].as_str().map(String::from);
+        match op["op"].as_str() {
+            Some("link") => s("from").into_iter().collect(),
+            Some("unlink") => match op["end"].as_str() {
+                Some(end) if LOOKUP_ENDS.contains(&end) => {
+                    if let Some(t) = s("target") {
+                        return vec![t];
+                    }
+                    let id = s("id").unwrap_or_default();
+                    self.objects.borrow().get(&id).map_or(vec![], |o| {
+                        o["references"][end]
+                            .as_array()
+                            .into_iter()
+                            .flatten()
+                            .filter_map(|x| x.as_str().map(String::from))
+                            .collect()
+                    })
+                }
+                _ => s("id").into_iter().collect(),
+            },
+            Some("seat" | "unseat") => s("room").into_iter().collect(),
+            Some("create") => s("room").into_iter().collect(),
+            _ => s("id").into_iter().collect(),
+        }
+    }
+}
+
 /// The facets of the module: they never count for the transition rule of deleting.
 const FACETS: [&str; 4] = [DEADLINE, OPEN, ESCALATION, TRAY];
 
@@ -1760,15 +1803,18 @@ impl<'a> As<'a> {
             self.k.give_tray(&h);
         }
         for op in ops.as_array().unwrap() {
-            for key in ["id", "from"] {
-                let room = op[key]
-                    .as_str()
-                    .and_then(|id| self.k.protected.borrow().get(id).cloned());
+            // like the kernel: a write-protected object refuses being written; a link or an unlink
+            // writes the object at the datum end only (for an unlink at a lookup end, each linked
+            // object), seating and creating write the room
+            for written in self.k.written_by(op) {
+                let room = self.k.protected.borrow().get(&written).cloned();
                 if let Some(room) = room {
                     return Err(json!({ "error_id": "room.protected", "status": 403,
-                        "params": { "room": room, "art": "write", "id": op[key] } })
+                        "params": { "room": room, "art": "write", "id": written } })
                     .to_string());
                 }
+            }
+            for key in ["id", "from"] {
                 if let Some(e) = op[key].as_str().and_then(|id| self.k.refuse.get(id)) {
                     if self.k.refuse_anonymous {
                         return Err(json!({ "error_id": e, "params": {} }).to_string());
@@ -3466,6 +3512,14 @@ impl Host for As<'_> {
     /// list, what the order deleted) that are not frozen and point into them, sorted by field and
     /// object, at most 100 of those the identity may read; an id deleted in this order needs no
     /// read right, any other unreadable one is `object.not_found`.
+    /// A room protected itself (an entry of `protected`); rooms below it are not derived.
+    fn room_protection(&self, room: &str) -> Result<Value, String> {
+        let by = self.k.protected.borrow().get(room).cloned();
+        Ok(
+            json!({ "id": room, "protected": by.is_some(), "protectedBy": by, "_may": { "protect": true } }),
+        )
+    }
+
     fn seat_holders(&self, room: &str, seat: &str) -> Result<Vec<String>, String> {
         let k = self.k;
         k.seat_reads
@@ -12811,6 +12865,7 @@ fn the_report_of_a_hook_in_sections_carries_the_totals() {
 #[test]
 fn unlinking_role_series_passes_over_a_protected_task_also_in_the_open_order() {
     for refuse_tx in [false, true] {
+        // a link at `occurrences` is written at the occurrence: a protected template loses it
         let mut k = role_series_stock(3);
         k.refuse_tx_hooks = refuse_tx;
         k.protected
@@ -12820,15 +12875,73 @@ fn unlinking_role_series_passes_over_a_protected_task_also_in_the_open_order() {
             .hook(SYSTEM, "unlinkRoleSeries", &upgrade_from("0.7.0-alpha.9"))
             .unwrap();
         assert!(a.get("more").is_none(), "{a}");
+        assert_eq!(a["unlinked"].as_array().unwrap().len(), 3, "{a}");
+        assert!(a.get("protected").is_none(), "{a}");
+        assert_eq!(still_linked(&k), 0);
+        // a protected occurrence keeps its link, and the template its end
+        let mut k = role_series_stock(3);
+        k.refuse_tx_hooks = refuse_tx;
+        {
+            let mut objects = k.objects.borrow_mut();
+            objects.get_mut("r001").unwrap()["references"]["occurrences"] = json!(["o1"]);
+            let mut o = task_view("o1", json!({ "subject": "s", "status": "open" }));
+            o["references"] = json!({ "series": ["r001"] });
+            objects.insert("o1".into(), o);
+        }
+        k.protected
+            .borrow_mut()
+            .insert("o1".into(), "archive".into());
+        let a = k
+            .hook(SYSTEM, "unlinkRoleSeries", &upgrade_from("0.7.0-alpha.9"))
+            .unwrap();
+        assert!(a.get("more").is_none(), "{a}");
         assert_eq!(
             a["unlinked"],
             json!([{ "id": "r000", "ends": ["occurrences"] }, { "id": "r002", "ends": ["occurrences"] }]),
             "{refuse_tx}"
         );
-        assert_eq!(a["protected"], json!([{ "id": "r001", "room": "archive" }]));
+        assert_eq!(
+            a["protected"],
+            json!([{ "id": "r001", "end": "occurrences", "task": "o1", "room": "archive" }])
+        );
         assert_eq!(a["report"]["unlinked"], 2);
         assert_eq!(still_linked(&k), 1);
     }
+}
+
+#[test]
+fn a_protected_task_keeps_the_links_written_at_it_and_loses_the_others() {
+    // `series` is written at the task, `occurrences` at the other task
+    let r = attached(
+        "r",
+        "backup:Run",
+        json!({ "subject": "s", "status": "open", "role": "backup:operator" }),
+        json!({ "occurrences": ["x"], "series": ["y"] }),
+    );
+    let k = Kernel::with(vec![r]);
+    k.protected
+        .borrow_mut()
+        .insert("r".into(), "archive".into());
+    let a = k
+        .hook(SYSTEM, "unlinkRoleSeries", &upgrade_from("0.7.0-alpha.9"))
+        .unwrap();
+    assert_eq!(
+        a["unlinked"],
+        json!([{ "id": "r", "ends": ["occurrences"] }]),
+        "{a}"
+    );
+    assert_eq!(
+        a["protected"],
+        json!([{ "id": "r", "end": "series", "room": "archive" }])
+    );
+    assert_eq!(k.obj("r")["references"]["series"], json!(["y"]));
+    assert_eq!(still_linked(&k), 0);
+    // the kernel (as the mock) refuses the unlink at the datum end, not at the lookup end
+    let h = k.handle(SYSTEM, declared("unlinkRoleSeries"));
+    let e = h
+        .order(&json!([{ "op": "unlink", "id": "r", "end": "series" }]))
+        .unwrap_err();
+    assert!(e.contains("room.protected"), "{e}");
 }
 
 #[test]
@@ -12916,35 +13029,44 @@ fn the_repair_marks_open_tasks_and_unlinks_role_series_the_hooks_passed_over() {
             legacy(task_view("d", json!({ "subject": "s", "status": "done" }))),
         ),
     ]);
+    k.objects.borrow_mut().get_mut("r001").unwrap()["references"]["series"] = json!(["y"]);
     k.protected.borrow_mut().extend([
         ("p".into(), "archive".into()),
         ("r001".into(), "archive".into()),
     ]);
     let h = k.handle(SYSTEM, declared("repairTrays"));
-    let r = k.atomic(|| repair_tasks(&h, "")).unwrap();
+    let r = k.atomic(|| Ok(repair_tasks(&h))).unwrap();
+    // the protected r001 loses its link at `occurrences` (written at the occurrence), not `series`
     assert_eq!(
         r,
-        json!({ "scanned": 4, "marked": 1, "unlinked": 1, "truncated": false, "failed": [],
-            "protected": [{ "id": "p", "room": "archive" }, { "id": "r001", "room": "archive" }] })
+        json!({ "scanned": 4, "marked": 1, "unlinked": 2, "truncated": false, "failed": [],
+            "window": 0, "windows": 1,
+            "protected": [{ "id": "p", "room": "archive" },
+                { "id": "r001", "end": "series", "room": "archive" }] })
     );
     assert!(part(&k.obj("a"), OPEN).is_some());
     assert!(part(&k.obj("d"), OPEN).is_none());
-    assert_eq!(still_linked(&k), 1);
+    assert_eq!(still_linked(&k), 0);
+    assert_eq!(k.obj("r001")["references"]["series"], json!(["y"]));
     // each task in a transaction of its own; again: nothing to do
-    assert_eq!(k.txs_in("committed"), 2);
-    let r = k.atomic(|| repair_tasks(&h, "")).unwrap();
+    assert_eq!(k.txs_in("committed"), 3);
+    let r = k.atomic(|| Ok(repair_tasks(&h))).unwrap();
     assert_eq!(
         (r["marked"].clone(), r["unlinked"].clone()),
         (json!(0), json!(0))
     );
     // lifted: done the next day
     k.protected.borrow_mut().clear();
-    let r = k.atomic(|| repair_tasks(&h, "")).unwrap();
+    let r = k.atomic(|| Ok(repair_tasks(&h))).unwrap();
     assert_eq!(
         (r["marked"].clone(), r["unlinked"].clone()),
         (json!(1), json!(1))
     );
-    assert_eq!(still_linked(&k), 0);
+    assert!(
+        k.obj("r001")["references"]["series"]
+            .as_array()
+            .is_none_or(|a| a.is_empty())
+    );
 }
 
 #[test]
@@ -12959,7 +13081,7 @@ fn the_repair_of_tasks_keeps_to_its_limits_and_runs_in_the_daily_schedule() {
         .collect();
     let k = Kernel::with(objects);
     let h = k.handle(SYSTEM, declared("repairTrays"));
-    let r = k.atomic(|| repair_tasks(&h, "")).unwrap();
+    let r = k.atomic(|| Ok(repair_tasks(&h))).unwrap();
     assert_eq!(r["marked"], REPAIR_TASK_WRITES);
     assert_eq!(r["truncated"], true);
     // the daily schedule answers the pass as `tasks`
@@ -12972,4 +13094,152 @@ fn the_repair_of_tasks_keeps_to_its_limits_and_runs_in_the_daily_schedule() {
     let r = k.request(SYSTEM, "repairTrays", &json!({})).unwrap();
     assert_eq!(r["tasks"]["marked"], 1, "{r}");
     assert!(part(&k.obj("t00"), OPEN).is_some());
+}
+
+#[test]
+fn the_owner_completing_the_occurrence_of_a_protected_template_gets_pending() {
+    let k = started();
+    complete(&k.who("owner"), &json!({ "id": "t1" })).unwrap();
+    // creating the next one would write `current` at the template
+    k.protected
+        .borrow_mut()
+        .insert("t1".into(), "archive".into());
+    let r = complete(&k.who("owner"), &json!({ "id": "new-1" })).unwrap();
+    assert_eq!(r["changed"], true, "{r}");
+    assert_eq!(r["pending"], true, "{r}");
+    assert_eq!(r["reason"], "protected", "{r}");
+    assert_eq!(r["room"], "archive", "{r}");
+    assert_eq!(k.occurrences("t1"), vec!["new-1"]);
+    assert_eq!(k.refs("t1", "current"), json!(["new-1"]));
+    // the generator goes on once the protection is lifted
+    k.protected.borrow_mut().clear();
+    let r = advance(&k.who("owner"), &json!({ "series": "t1" })).unwrap();
+    assert_eq!(r["changed"], true, "{r}");
+    assert_eq!(k.occurrences("t1").len(), 2);
+}
+
+#[test]
+fn a_protection_the_check_did_not_see_is_answered_as_pending() {
+    let e = json!({ "error_id": "room.protected", "status": 403,
+        "params": { "room": "archive", "art": "write", "id": "t1" } })
+    .to_string();
+    assert_eq!(
+        or_pending(Err(e)).unwrap(),
+        json!({ "next": null, "pending": true, "reason": "protected", "room": "archive" })
+    );
+}
+
+#[test]
+fn escalation_moves_its_start_on_past_protected_tasks() {
+    let n = 200;
+    let tasks: Vec<Value> = (0..n)
+        .map(|i| {
+            task_view(
+                &format!("t{i:03}"),
+                json!({ "status": "open", "eligible": true }),
+            )
+        })
+        .collect();
+    let mut k = Kernel::with(tasks);
+    // the first 150 are protected for good; each takes a read, and a run reads only 80
+    for i in 0..150 {
+        k.protected
+            .borrow_mut()
+            .insert(format!("t{i:03}"), "archive".into());
+    }
+    k.get_ms = 50;
+    let midnight = midnight();
+    let mut escalated = std::collections::HashSet::new();
+    for h in 0..FREEZE_ROTATION {
+        *k.today.borrow_mut() = Some(midnight + Duration::hours(h));
+        let r = run_escalate(&k);
+        for e in r["escalated"].as_array().unwrap() {
+            escalated.insert(e.as_str().unwrap().to_string());
+        }
+    }
+    assert_eq!(escalated.len(), 50, "{escalated:?}");
+}
+
+#[test]
+fn the_repair_of_tasks_goes_through_a_large_stock_in_windows() {
+    // ids spread over the id space, as the kernel's random ids are
+    let n = 6 * REPAIR_SCAN_MAX / 2;
+    let objects: Vec<Value> = (0..n)
+        .map(|i| {
+            let id = format!(
+                "{:08x}-0000-4000-8000-000000000000",
+                (i as u64 * 4_294_967_295 / n as u64) as u32 + 1
+            );
+            opened(task_view(&id, json!({ "subject": "s", "status": "open" })))
+        })
+        .collect();
+    let k = Kernel::with(objects);
+    let h = k.handle(SYSTEM, declared("repairTrays"));
+    let midnight = midnight();
+    let mut seen = 0;
+    let mut windows = std::collections::HashSet::new();
+    let r0 = k.atomic(|| Ok(repair_tasks(&h))).unwrap();
+    let count = r0["windows"].as_u64().unwrap();
+    assert!((6..=8).contains(&count), "{r0}");
+    for d in 0..count as i64 {
+        *k.today.borrow_mut() = Some(midnight + Duration::days(d));
+        let r = k.atomic(|| Ok(repair_tasks(&h))).unwrap();
+        assert_eq!(r["truncated"], false, "{r}");
+        windows.insert(r["window"].as_u64().unwrap());
+        seen += r["scanned"].as_u64().unwrap();
+    }
+    assert_eq!(windows.len() as u64, count);
+    assert_eq!(seen as usize, n);
+}
+
+#[test]
+fn a_refused_query_does_not_fail_the_repair() {
+    let mut k = Kernel::with(vec![legacy(task_view(
+        "a",
+        json!({ "subject": "s", "status": "open" }),
+    ))]);
+    k.refuse_query = Some(TASK);
+    let h = k.handle(SYSTEM, declared("repairTrays"));
+    let r = k.atomic(|| Ok(repair_tasks(&h))).unwrap();
+    assert_eq!(r["stopped"], "query", "{r}");
+    assert_eq!(r["queryFailed"], "query.bad_filter", "{r}");
+    assert_eq!(r["scanned"], 0);
+}
+
+#[test]
+fn trays_in_a_protected_room_are_left_and_named() {
+    // `tasks-trays` protected: the upgrade sets up nothing and does not fail
+    let k = holders_with_one_task(2);
+    let trays = ROOM_TRAYS.to_string();
+    k.protected
+        .borrow_mut()
+        .insert(trays.clone(), trays.clone());
+    let r = k
+        .hook(
+            SYSTEM,
+            "setUpTrays",
+            &json!({ "on": "activate", "module": "tasks", "version": "0.6.0" }),
+        )
+        .unwrap();
+    assert!(r.get("more").is_none(), "{r}");
+    assert_eq!(
+        r["protectedRooms"],
+        json!([{ "room": trays, "protectedBy": trays }])
+    );
+    let r = k.request(SYSTEM, "repairTrays", &json!({})).unwrap();
+    assert_eq!(r["created"], 0, "{r}");
+    assert_eq!(
+        r["protectedRooms"],
+        json!([{ "room": trays, "protectedBy": trays }])
+    );
+    let link = json!({ "phase": "after", "on": "link", "type": TASK, "id": "t00",
+        "end": "assignees", "other": "p00" });
+    assert_eq!(
+        k.hook("worker", "ensureTray", &link).unwrap(),
+        json!({ "tray": "none" })
+    );
+    k.protected.borrow_mut().clear();
+    let r = k.request(SYSTEM, "repairTrays", &json!({})).unwrap();
+    assert_eq!(r["created"], 2, "{r}");
+    assert!(r.get("protectedRooms").is_none(), "{r}");
 }

@@ -136,6 +136,10 @@ impl Host for Kernel<'_> {
         Ok(holder_ids(&v, seat))
     }
 
+    fn room_protection(&self, room: &str) -> Result<Value, String> {
+        parse(self.conn().room_protection(room))
+    }
+
     fn elapsed_ms(&self) -> u64 {
         STARTED
             .with(|s| s.get())
