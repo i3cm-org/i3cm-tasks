@@ -555,3 +555,17 @@ test("the work page main has a checked icon, its template and a title in both la
   assert.match(tpl[0][1], new RegExp(`data-title="${rest.match(/title:\s*"([^"]+)"/)[1]}"`));
   assert.match(stripComments(moduleTs), /import type \{[^}]*\bPageDef\b[^}]*\} from "@i3cm\/lib"/);
 });
+
+test("the calendar page shows every view of the module below the calendar", () => {
+  const html = readFileSync(root + "i3cm/ui/tasks.html", "utf8");
+  const page = html.match(/<template data-page="tasks"[^>]*>([\s\S]*?)<\/template>/)[1];
+  const trees = [...page.matchAll(/<base-aspect-tree\b([^>]*)>/g)];
+  assert.equal(trees.length, 1, "one view tree on the page");
+  assert.ok(page.indexOf("<tasks-calendar") < trees[0].index, "the views stand below the calendar");
+  assert.match(trees[0][1], /detail="pane"/);
+  const shown = trees[0][1].match(/aspect="([^"]+)"/)[1].split(/\s+/);
+  const declared = [...readFileSync(root + "i3cm/aspects/tasks.ts", "utf8").matchAll(/aspect\("([A-Za-z]+)"/g)].map((m) => `tasks:${m[1]}`);
+  assert.deepEqual([...shown].sort(), [...declared].sort(), "every view, each once");
+  assert.deepEqual(shown.slice(0, 8), ["tasks:mine", "tasks:due", "tasks:upcoming", "tasks:overdue",
+    "tasks:deadlines", "tasks:deadlineReminders", "tasks:resubmissions", "tasks:followUps"]);
+});

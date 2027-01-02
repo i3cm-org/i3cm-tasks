@@ -3,6 +3,16 @@
 Notable changes per version of the `tasks` module, newest first. i3cm is not stable before 1.0;
 read the entry of every version you skip.
 
+## Unreleased
+
+**Added**
+
+- The task calendar page shows the module's views below the calendar, in one view tree with the
+  detail beside it (the frame's `<base-aspect-tree>`): My tasks, Due and overdue, Upcoming,
+  Overdue, Deadline book, Deadline reminders, Resubmissions, Follow-ups, then Escalated,
+  Escalated to me, Open, Roles and Projects. The frame switches between them with its view
+  selector. The views stay in the navigation tree as well.
+
 ## 0.9.0-alpha.3 (2027-01-02) — kernel 0.13.0-beta.7; protected tasks hold no upgrade back
 
 Needs kernel 0.13.0-beta.7 or later, with the feature `object-protected-by` in addition to those of

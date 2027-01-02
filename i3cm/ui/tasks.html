@@ -125,7 +125,10 @@
     .tasks-cal-resubmission { --tasks-cal-color: var(--colorPaletteYellowBorderActive, #fde300); }
     .tasks-cal-followUp { --tasks-cal-color: var(--colorPaletteTealBorderActive, #038387); }
     .tasks-cal-status, .tasks-cal-hint { color: var(--colorNeutralForeground2, #616161); }
+    .tasks-views { display: block; padding: 0 12px 12px; }
     .tasks-cal-error { color: var(--colorPaletteRedForeground1, #b10e1c); }
   </style>
   <tasks-calendar></tasks-calendar>
+  <base-aspect-tree class="tasks-views" detail="pane"
+    aspect="tasks:mine tasks:due tasks:upcoming tasks:overdue tasks:deadlines tasks:deadlineReminders tasks:resubmissions tasks:followUps tasks:escalated tasks:escalatedToMe tasks:open tasks:roles tasks:projects"></base-aspect-tree>
 </template>
